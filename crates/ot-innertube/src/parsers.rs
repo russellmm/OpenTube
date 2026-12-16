@@ -677,12 +677,31 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
 
     let streaming = player.get("streamingData");
     let mut formats = Vec::new();
+    let mut seen_itags = std::collections::HashSet::new();
     if let Some(sd) = streaming {
         for key in ["formats", "adaptiveFormats"] {
             if let Some(arr) = sd.get(key).and_then(Value::as_array) {
+                // First pass: non-dubbed / default audio tracks and all video tracks.
+                for raw in arr {
+                    let is_non_default_dub = raw
+                        .pointer("/audioTrack/audioIsDefault")
+                        .and_then(Value::as_bool)
+                        == Some(false);
+                    if is_non_default_dub {
+                        continue;
+                    }
+                    if let Some(fmt) = parse_stream_format(raw) {
+                        if seen_itags.insert(fmt.itag) {
+                            formats.push(fmt);
+                        }
+                    }
+                }
+                // Second pass: include any remaining itags if no default audio track existed.
                 for raw in arr {
                     if let Some(fmt) = parse_stream_format(raw) {
-                        formats.push(fmt);
+                        if seen_itags.insert(fmt.itag) {
+                            formats.push(fmt);
+                        }
                     }
                 }
             }
@@ -754,6 +773,8 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
         playability_reason,
         hls_manifest_url,
         sabr,
+        stream_user_agent: String::new(),
+        send_browser_headers: true,
     })
 }
 

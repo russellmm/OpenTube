@@ -11,6 +11,7 @@
     searchResults: null,
     channel: null,
     watch: null,
+    shakaPlayer: null,
     usingFallback: false,
     fallbackResizeObserver: null,
     skippedSegments: new Set(),
@@ -99,6 +100,11 @@
 
   async function cleanupWatchView() {
     await invoke("set_prevent_sleep", { active: false }).catch(() => {});
+    if (state.shakaPlayer) {
+      const p = state.shakaPlayer;
+      state.shakaPlayer = null;
+      await p.destroy().catch(() => {});
+    }
     if (state.usingFallback) {
       state.usingFallback = false;
       await invoke("close_youtube_fallback").catch(() => {});
@@ -500,7 +506,7 @@
 
           <div class="player-toolbar">
             <div class="toolbar-group">
-              <label>Stream: <select id="sel-format">${formatOptions}</select></label>
+              <label>Quality: <select id="sel-format"><option value="auto">Auto (DASH)</option></select></label>
               <label>Speed: <select id="sel-speed">${speedOptions}</select></label>
               <button id="btn-pip" class="btn">PiP</button>
               <button id="btn-reload-watch" class="btn">Reload</button>
@@ -567,24 +573,116 @@
         });
       }
 
-      // Wire initial stream
-      const initialSrc = watch.muxedStreamUrl || watch.formats[0]?.proxyUrl || "";
+      // Wire adaptive DASH playback via Shaka Player (falls back to muxed MP4 if needed)
       videoEl.volume = defaultVol;
       videoEl.playbackRate = defaultRate;
-      if (initialSrc) {
-        videoEl.src = initialSrc;
-        if (startTime > 0) {
-          videoEl.addEventListener(
-            "loadedmetadata",
-            () => {
-              videoEl.currentTime = startTime;
-            },
-            { once: true }
-          );
+
+      const hasAdaptiveDash = watch.formats.some((f) => f.hasVideo && !f.hasAudio) &&
+        watch.formats.some((f) => f.hasAudio && !f.hasVideo);
+
+      let loadedWithShaka = false;
+      if (hasAdaptiveDash && window.shaka && shaka.Player.isBrowserSupported()) {
+        try {
+          shaka.polyfill.installAll();
+          const player = new shaka.Player();
+          await player.attach(videoEl);
+          state.shakaPlayer = player;
+
+          player.addEventListener("error", async (ev) => {
+            console.error("Shaka error", ev.detail);
+            if (state.settings?.useYoutubePlayerFallback && !state.usingFallback) {
+              toast("OpenTube player error — switching to YouTube's player.");
+              await toggleYoutubeFallback(true, Math.floor(videoEl.currentTime || 0));
+            }
+          });
+
+          await player.load(watch.manifestUrl);
+          loadedWithShaka = true;
+
+          // Build deduplicated resolution list from Shaka variant tracks
+          const tracks = player.getVariantTracks();
+          const byHeight = new Map();
+          for (const tr of tracks) {
+            if (!tr.height) continue;
+            const prev = byHeight.get(tr.height);
+            if (!prev || (tr.bandwidth || 0) > (prev.bandwidth || 0)) {
+              byHeight.set(tr.height, tr);
+            }
+          }
+          const sortedHeights = Array.from(byHeight.keys()).sort((a, b) => b - a);
+          formatSel.innerHTML =
+            `<option value="auto">Auto (DASH)</option>` +
+            sortedHeights
+              .map((h) => `<option value="h:${h}">${h}p</option>`)
+              .join("");
+
+          // Select user's preferred default quality if available
+          const targetH = parseInt(state.settings?.defaultQuality || "720", 10);
+          if (!Number.isNaN(targetH) && sortedHeights.length > 0) {
+            const bestMatch = sortedHeights.find((h) => h <= targetH) ?? sortedHeights[sortedHeights.length - 1];
+            const chosen = byHeight.get(bestMatch);
+            if (chosen) {
+              player.configure({ abr: { enabled: false } });
+              player.selectVariantTrack(chosen, true);
+              formatSel.value = `h:${bestMatch}`;
+            }
+          }
+
+          formatSel.onchange = () => {
+            if (formatSel.value === "auto") {
+              player.configure({ abr: { enabled: true } });
+            } else if (formatSel.value.startsWith("h:")) {
+              const h = parseInt(formatSel.value.slice(2), 10);
+              const tr = byHeight.get(h);
+              if (tr) {
+                player.configure({ abr: { enabled: false } });
+                player.selectVariantTrack(tr, true);
+              }
+            }
+          };
+
+          if (startTime > 0) {
+            videoEl.currentTime = startTime;
+          }
+          if (state.settings?.autoplayVideos) {
+            videoEl.play().catch(() => {});
+          }
+        } catch (shakaErr) {
+          console.warn("Shaka DASH load failed, falling back to muxed stream:", shakaErr);
+          if (state.shakaPlayer) {
+            await state.shakaPlayer.destroy().catch(() => {});
+            state.shakaPlayer = null;
+          }
         }
-        if (state.settings?.autoplayVideos) {
-          videoEl.play().catch(() => {});
+      }
+
+      if (!loadedWithShaka) {
+        formatSel.innerHTML = formatOptions || `<option value="">No stream</option>`;
+        const initialSrc = watch.muxedStreamUrl || watch.formats[0]?.proxyUrl || "";
+        if (initialSrc) {
+          videoEl.src = initialSrc;
+          if (startTime > 0) {
+            videoEl.addEventListener(
+              "loadedmetadata",
+              () => {
+                videoEl.currentTime = startTime;
+              },
+              { once: true }
+            );
+          }
+          if (state.settings?.autoplayVideos) {
+            videoEl.play().catch(() => {});
+          }
         }
+
+        formatSel.onchange = () => {
+          const cur = videoEl.currentTime;
+          const wasPlaying = !videoEl.paused;
+          videoEl.src = formatSel.value;
+          videoEl.currentTime = cur;
+          videoEl.playbackRate = Number(speedSel.value);
+          if (wasPlaying) videoEl.play().catch(() => {});
+        };
       }
 
       // Record watch history
@@ -647,15 +745,6 @@
           toast("Video stream failed to load. Try another stream or enable YouTube Player Fallback.");
         }
       });
-
-      formatSel.onchange = () => {
-        const cur = videoEl.currentTime;
-        const wasPlaying = !videoEl.paused;
-        videoEl.src = formatSel.value;
-        videoEl.currentTime = cur;
-        videoEl.playbackRate = Number(speedSel.value);
-        if (wasPlaying) videoEl.play().catch(() => {});
-      };
 
       speedSel.onchange = () => {
         videoEl.playbackRate = Number(speedSel.value);

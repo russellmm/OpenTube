@@ -359,7 +359,12 @@ async fn handle_watch(args: &[String]) -> Result<(), String> {
             duration_seconds: payload.details.length_seconds,
             formats: payload.details.formats.clone(),
             captions: payload.details.captions.clone(),
-            user_agent: client.user_agent().to_string(),
+            user_agent: if payload.stream_user_agent.is_empty() {
+                client.user_agent().to_string()
+            } else {
+                payload.stream_user_agent.clone()
+            },
+            send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
         })
         .await;

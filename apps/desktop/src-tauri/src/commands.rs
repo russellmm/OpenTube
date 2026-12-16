@@ -322,6 +322,12 @@ pub async fn prepare_watch(
         .await
         .map_err(|e| e.to_string())?;
 
+    let stream_ua = if payload.stream_user_agent.is_empty() {
+        state.innertube.user_agent().to_string()
+    } else {
+        payload.stream_user_agent.clone()
+    };
+
     let (session_id, manifest_url) = state
         .proxy
         .register_session(RegisteredSession {
@@ -329,7 +335,8 @@ pub async fn prepare_watch(
             duration_seconds: payload.details.length_seconds,
             formats: payload.details.formats.clone(),
             captions: payload.details.captions.clone(),
-            user_agent: state.innertube.user_agent().to_string(),
+            user_agent: stream_ua,
+            send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
         })
         .await;

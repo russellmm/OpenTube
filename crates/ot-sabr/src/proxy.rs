@@ -32,6 +32,7 @@ pub struct RegisteredSession {
     pub formats: Vec<StreamFormat>,
     pub captions: Vec<CaptionTrack>,
     pub user_agent: String,
+    pub send_browser_headers: bool,
     pub cookie_header: Option<String>,
 }
 
@@ -249,9 +250,13 @@ async fn handle_stream(
     let mut upstream_req = state
         .http
         .get(&fmt.url)
-        .header(header::USER_AGENT, &session.user_agent)
-        .header(header::REFERER, "https://www.youtube.com/")
-        .header(header::ORIGIN, "https://www.youtube.com");
+        .header(header::USER_AGENT, &session.user_agent);
+
+    if session.send_browser_headers {
+        upstream_req = upstream_req
+            .header(header::REFERER, "https://www.youtube.com/")
+            .header(header::ORIGIN, "https://www.youtube.com");
+    }
 
     if let Some(range) = req_headers.get(header::RANGE) {
         upstream_req = upstream_req.header(header::RANGE, range);
@@ -378,11 +383,12 @@ mod tests {
                     bitrate: Some(2_500_000),
                     has_video: true,
                     has_audio: false,
-                    init_range: None,
-                    index_range: None,
+                    init_range: Some((0, 740)),
+                    index_range: Some((741, 1064)),
                 }],
                 captions: vec![],
                 user_agent: "OpenTube/0.1".into(),
+                send_browser_headers: false,
                 cookie_header: None,
             })
             .await;

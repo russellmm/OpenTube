@@ -19,6 +19,18 @@ const WEB_CLIENT_VERSION: &str = "2.20261201.00.00";
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const IOS_CLIENT_NAME: &str = "IOS";
+const IOS_CLIENT_NAME_HEADER: &str = "5";
+const IOS_CLIENT_VERSION: &str = "20.10.4";
+const IOS_USER_AGENT: &str =
+    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+
+const ANDROID_VR_CLIENT_NAME: &str = "ANDROID_VR";
+const ANDROID_VR_CLIENT_NAME_HEADER: &str = "28";
+const ANDROID_VR_CLIENT_VERSION: &str = "1.60.19";
+const ANDROID_VR_USER_AGENT: &str =
+    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+
 const ANON_CONSENT_COOKIE: &str = "SOCS=CAI; CONSENT=YES+";
 
 /// Optional credentials snapshot taken from `AccountManager` for outgoing YouTube requests.
@@ -58,6 +70,8 @@ pub struct WatchPayload {
     pub playability_reason: Option<String>,
     pub hls_manifest_url: Option<String>,
     pub sabr: Option<SabrMetadata>,
+    pub stream_user_agent: String,
+    pub send_browser_headers: bool,
 }
 
 /// Paginated YouTube playlist page.
@@ -318,49 +332,184 @@ impl InnerTubeClient {
         Ok(parse_playlist_response(&json, playlist_id))
     }
 
+    async fn post_native_innertube(
+        &self,
+        endpoint: &str,
+        body: &Value,
+        user_agent: &str,
+        client_name_header: &str,
+        client_version: &str,
+        creds: Option<&AccountCredentials>,
+    ) -> Result<Value> {
+        let mut headers = HeaderMap::new();
+        if let Ok(ua) = HeaderValue::from_str(user_agent) {
+            headers.insert(USER_AGENT, ua);
+        }
+        if let Ok(cn) = HeaderValue::from_str(client_name_header) {
+            headers.insert("X-Youtube-Client-Name", cn);
+        }
+        if let Ok(cv) = HeaderValue::from_str(client_version) {
+            headers.insert("X-Youtube-Client-Version", cv);
+        }
+        if let Some(c) = creds {
+            if let (Some(cookie), Some(auth)) = (&c.cookie_header, &c.authorization_header) {
+                if let Ok(v) = HeaderValue::from_str(cookie) {
+                    headers.insert(COOKIE, v);
+                }
+                if let Ok(v) = HeaderValue::from_str(auth) {
+                    headers.insert(AUTHORIZATION, v);
+                }
+            }
+        }
+
+        let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+        let resp = self
+            .http
+            .post(&url)
+            .headers(headers)
+            .json(body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(InnerTubeError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    async fn fetch_ios_visitor_data(&self) -> Option<String> {
+        let body = json!({
+            "context": {
+                "client": {
+                    "clientName": IOS_CLIENT_NAME,
+                    "clientVersion": IOS_CLIENT_VERSION,
+                    "deviceMake": "Apple",
+                    "deviceModel": "iPhone16,2",
+                    "osName": "iPhone",
+                    "osVersion": "18.3.2.22D82",
+                    "hl": "en",
+                    "gl": "US"
+                }
+            }
+        });
+        let resp = self
+            .post_native_innertube(
+                "visitor_id",
+                &body,
+                IOS_USER_AGENT,
+                IOS_CLIENT_NAME_HEADER,
+                IOS_CLIENT_VERSION,
+                None,
+            )
+            .await
+            .ok()?;
+        resp.pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    }
+
     /// Fetches video details and streaming formats directly through `/youtubei/v1/player`
-    /// (with an optional BotGuard `po_token`) plus channel owner metadata from `/youtubei/v1/next`.
+    /// plus channel owner metadata from `/youtubei/v1/next`.
     ///
-    /// When a `po_token` is supplied (or signed-in `WEB` succeeds with playable streams), uses `WEB`;
-    /// otherwise falls back to `ANDROID_VR` which currently provides direct playable muxed + adaptive
-    /// streams without requiring a BotGuard attestation token.
+    /// Works both signed-out (anonymous) and signed-in:
+    /// 1. When a `po_token` is supplied (or signed-in `WEB` returns direct streams), uses `WEB`.
+    /// 2. Otherwise requests `IOS` with a fresh `visitorData` and matching iOS client headers,
+    ///    returning adaptive video+audio streams (up to 4K) without requiring login.
+    /// 3. Falls back to `ANDROID_VR` with matching VR headers if `IOS` does not return playable streams.
     pub async fn watch(
         &self,
         video_id: &str,
         po_token: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<WatchPayload> {
-        let mut web_payload: Option<WatchPayload> = None;
+        let mut resolved: Option<WatchPayload> = None;
 
-        if po_token.is_some() || creds.is_signed_in() {
-            let mut player_body = json!({
+        // 1. Try WEB when a BotGuard PO token is explicitly supplied.
+        if let Some(pot) = po_token {
+            let player_body = json!({
                 "context": self.base_context(),
                 "videoId": video_id,
+                "serviceIntegrityDimensions": { "poToken": pot },
                 "contentCheckOk": true,
                 "racyCheckOk": true,
             });
-            if let Some(pot) = po_token {
-                player_body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
-            }
             if let Ok(player_json) = self.post_innertube("player", &player_body, creds).await {
-                if let Ok(parsed) = parse_watch_payload(&player_json, None) {
-                    let has_playable = parsed.playability_status == "OK"
-                        && parsed.details.formats.iter().any(|f| !f.url.is_empty());
-                    if has_playable {
-                        web_payload = Some(parsed);
+                if let Ok(mut parsed) = parse_watch_payload(&player_json, None) {
+                    if parsed.playability_status == "OK"
+                        && parsed.details.formats.iter().any(|f| !f.url.is_empty())
+                    {
+                        parsed.stream_user_agent = self.user_agent.clone();
+                        parsed.send_browser_headers = true;
+                        resolved = Some(parsed);
                     }
                 }
             }
         }
 
-        let mut payload = match web_payload {
+        // 2. Primary anonymous + signed-in path: IOS client with fresh visitorData & matching headers.
+        if resolved.is_none() {
+            let visitor_data = self.fetch_ios_visitor_data().await;
+            let mut client_obj = json!({
+                "clientName": IOS_CLIENT_NAME,
+                "clientVersion": IOS_CLIENT_VERSION,
+                "deviceMake": "Apple",
+                "deviceModel": "iPhone16,2",
+                "osName": "iPhone",
+                "osVersion": "18.3.2.22D82",
+                "hl": "en",
+                "gl": "US"
+            });
+            if let Some(vd) = &visitor_data {
+                client_obj["visitorData"] = json!(vd);
+            }
+            let ios_body = json!({
+                "context": { "client": client_obj },
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            let ios_creds = if creds.is_signed_in() {
+                Some(creds)
+            } else {
+                None
+            };
+            if let Ok(ios_json) = self
+                .post_native_innertube(
+                    "player",
+                    &ios_body,
+                    IOS_USER_AGENT,
+                    IOS_CLIENT_NAME_HEADER,
+                    IOS_CLIENT_VERSION,
+                    ios_creds,
+                )
+                .await
+            {
+                if let Ok(mut parsed) = parse_watch_payload(&ios_json, None) {
+                    if parsed.playability_status == "OK"
+                        && parsed.details.formats.iter().any(|f| !f.url.is_empty())
+                    {
+                        parsed.stream_user_agent = IOS_USER_AGENT.to_string();
+                        parsed.send_browser_headers = false;
+                        resolved = Some(parsed);
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: ANDROID_VR client with matching VR headers.
+        let mut payload = match resolved {
             Some(p) => p,
             None => {
                 let vr_body = json!({
                     "context": {
                         "client": {
-                            "clientName": "ANDROID_VR",
-                            "clientVersion": "1.60.19",
+                            "clientName": ANDROID_VR_CLIENT_NAME,
+                            "clientVersion": ANDROID_VR_CLIENT_VERSION,
                             "deviceMake": "Oculus",
                             "deviceModel": "Quest 3",
                             "osName": "Android",
@@ -373,8 +522,25 @@ impl InnerTubeClient {
                     "contentCheckOk": true,
                     "racyCheckOk": true,
                 });
-                let vr_json = self.post_innertube("player", &vr_body, creds).await?;
-                parse_watch_payload(&vr_json, None)?
+                let vr_creds = if creds.is_signed_in() {
+                    Some(creds)
+                } else {
+                    None
+                };
+                let vr_json = self
+                    .post_native_innertube(
+                        "player",
+                        &vr_body,
+                        ANDROID_VR_USER_AGENT,
+                        ANDROID_VR_CLIENT_NAME_HEADER,
+                        ANDROID_VR_CLIENT_VERSION,
+                        vr_creds,
+                    )
+                    .await?;
+                let mut parsed = parse_watch_payload(&vr_json, None)?;
+                parsed.stream_user_agent = ANDROID_VR_USER_AGENT.to_string();
+                parsed.send_browser_headers = false;
+                parsed
             }
         };
 

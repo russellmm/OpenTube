@@ -1,32 +1,38 @@
 //! Synthesizes a W3C DASH MPD XML manifest pointing media segments through OpenTube's
 //! authenticated localhost proxy so Shaka Player can play adaptive video + audio cleanly.
 
+use std::collections::BTreeMap;
+
 use ot_domain::StreamFormat;
 
-/// Builds a static DASH MPD XML document for `duration_seconds` and `formats`.
-/// Each representation's `<BaseURL>` points to `stream_url_for(format.itag)`.
+/// Builds a static DASH MPD XML document for `duration_seconds` and `formats`,
+/// grouping `<AdaptationSet>` entries strictly by `(contentType, mimeType)` as required by Shaka Player.
 pub fn build_dash_mpd<F>(duration_seconds: i64, formats: &[StreamFormat], stream_url_for: F) -> String
 where
     F: Fn(u32) -> String,
 {
     let dur = duration_seconds.max(1);
-    let mut video_reps = Vec::new();
-    let mut audio_reps = Vec::new();
+    let mut video_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut audio_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for fmt in formats {
         if fmt.url.is_empty() {
             continue;
         }
+        // Static on-demand DASH representations require initRange + indexRange for MSE seeking.
+        let (Some((is, ie)), Some((xs, xe))) = (fmt.init_range, fmt.index_range) else {
+            continue;
+        };
+
         let (mime, codecs) = split_mime_and_codecs(&fmt.mime_type);
         let bandwidth = fmt.bitrate.unwrap_or(500_000).max(1);
         let base_url = xml_escape(&stream_url_for(fmt.itag));
-
-        let seg_base = match (fmt.init_range, fmt.index_range) {
-            (Some((is, ie)), Some((xs, xe))) => format!(
-                "\n        <SegmentBase indexRange=\"{xs}-{xe}\">\n          <Initialization range=\"{is}-{ie}\"/>\n        </SegmentBase>"
-            ),
-            _ => String::new(),
-        };
+        let codecs_attr = codecs
+            .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
+            .unwrap_or_default();
+        let seg_base = format!(
+            "\n        <SegmentBase indexRange=\"{xs}-{xe}\">\n          <Initialization range=\"{is}-{ie}\"/>\n        </SegmentBase>"
+        );
 
         if fmt.has_video && !fmt.has_audio {
             let w = fmt.width.unwrap_or(1280);
@@ -35,23 +41,19 @@ where
                 .fps
                 .map(|f| format!(" frameRate=\"{f}\""))
                 .unwrap_or_default();
-            let codecs_attr = codecs
-                .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
-                .unwrap_or_default();
-            video_reps.push(format!(
+            let rep = format!(
                 "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\" width=\"{w}\" height=\"{h}\"{fps_attr}>\n        <BaseURL>{base_url}</BaseURL>{seg_base}\n      </Representation>",
                 fmt.itag,
                 xml_escape(mime),
-            ));
+            );
+            video_groups.entry(mime.to_string()).or_default().push(rep);
         } else if fmt.has_audio && !fmt.has_video {
-            let codecs_attr = codecs
-                .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
-                .unwrap_or_default();
-            audio_reps.push(format!(
+            let rep = format!(
                 "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\">\n        <BaseURL>{base_url}</BaseURL>{seg_base}\n      </Representation>",
                 fmt.itag,
                 xml_escape(mime),
-            ));
+            );
+            audio_groups.entry(mime.to_string()).or_default().push(rep);
         }
     }
 
@@ -61,22 +63,31 @@ where
          \x20\x20<Period>\n"
     );
 
-    if !video_reps.is_empty() {
-        xml.push_str("    <AdaptationSet id=\"0\" contentType=\"video\" subsegmentAlignment=\"true\">\n");
-        for rep in &video_reps {
-            xml.push_str(rep);
+    let mut set_id = 0usize;
+    for (mime, reps) in video_groups {
+        xml.push_str(&format!(
+            "    <AdaptationSet id=\"{set_id}\" contentType=\"video\" mimeType=\"{}\" subsegmentAlignment=\"true\">\n",
+            xml_escape(&mime)
+        ));
+        for rep in reps {
+            xml.push_str(&rep);
             xml.push('\n');
         }
         xml.push_str("    </AdaptationSet>\n");
+        set_id += 1;
     }
 
-    if !audio_reps.is_empty() {
-        xml.push_str("    <AdaptationSet id=\"1\" contentType=\"audio\" subsegmentAlignment=\"true\">\n");
-        for rep in &audio_reps {
-            xml.push_str(rep);
+    for (mime, reps) in audio_groups {
+        xml.push_str(&format!(
+            "    <AdaptationSet id=\"{set_id}\" contentType=\"audio\" mimeType=\"{}\" subsegmentAlignment=\"true\">\n",
+            xml_escape(&mime)
+        ));
+        for rep in reps {
+            xml.push_str(&rep);
             xml.push('\n');
         }
         xml.push_str("    </AdaptationSet>\n");
+        set_id += 1;
     }
 
     xml.push_str("  </Period>\n</MPD>\n");
@@ -148,10 +159,11 @@ mod tests {
             format!("http://127.0.0.1:9999/stream/s1/{itag}?token=abc&x=1")
         });
         assert!(mpd.contains("mediaPresentationDuration=\"PT212S\""));
-        assert!(mpd.contains("contentType=\"video\""));
-        assert!(mpd.contains("contentType=\"audio\""));
+        assert!(mpd.contains("contentType=\"video\" mimeType=\"video/webm\""));
+        assert!(mpd.contains("contentType=\"audio\" mimeType=\"audio/webm\""));
         assert!(mpd.contains("codecs=\"vp9\""));
         assert!(mpd.contains("codecs=\"opus\""));
+        assert!(mpd.contains("indexRange=\"741-1064\""));
         assert!(mpd.contains("token=abc&amp;x=1"));
     }
 }
