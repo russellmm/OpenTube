@@ -378,6 +378,8 @@ mod tests {
                     bitrate: Some(2_500_000),
                     has_video: true,
                     has_audio: false,
+                    init_range: None,
+                    index_range: None,
                 }],
                 captions: vec![],
                 user_agent: "OpenTube/0.1".into(),

@@ -320,32 +320,89 @@ impl InnerTubeClient {
 
     /// Fetches video details and streaming formats directly through `/youtubei/v1/player`
     /// (with an optional BotGuard `po_token`) plus channel owner metadata from `/youtubei/v1/next`.
+    ///
+    /// When a `po_token` is supplied (or signed-in `WEB` succeeds with playable streams), uses `WEB`;
+    /// otherwise falls back to `ANDROID_VR` which currently provides direct playable muxed + adaptive
+    /// streams without requiring a BotGuard attestation token.
     pub async fn watch(
         &self,
         video_id: &str,
         po_token: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<WatchPayload> {
-        let mut player_body = json!({
-            "context": self.base_context(),
-            "videoId": video_id,
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-        });
+        let mut web_payload: Option<WatchPayload> = None;
 
-        if let Some(pot) = po_token {
-            player_body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
+        if po_token.is_some() || creds.is_signed_in() {
+            let mut player_body = json!({
+                "context": self.base_context(),
+                "videoId": video_id,
+                "contentCheckOk": true,
+                "racyCheckOk": true,
+            });
+            if let Some(pot) = po_token {
+                player_body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
+            }
+            if let Ok(player_json) = self.post_innertube("player", &player_body, creds).await {
+                if let Ok(parsed) = parse_watch_payload(&player_json, None) {
+                    let has_playable = parsed.playability_status == "OK"
+                        && parsed.details.formats.iter().any(|f| !f.url.is_empty());
+                    if has_playable {
+                        web_payload = Some(parsed);
+                    }
+                }
+            }
         }
 
-        let player_json = self.post_innertube("player", &player_body, creds).await?;
+        let mut payload = match web_payload {
+            Some(p) => p,
+            None => {
+                let vr_body = json!({
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID_VR",
+                            "clientVersion": "1.60.19",
+                            "deviceMake": "Oculus",
+                            "deviceModel": "Quest 3",
+                            "osName": "Android",
+                            "osVersion": "12L",
+                            "hl": "en",
+                            "gl": "US"
+                        }
+                    },
+                    "videoId": video_id,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                });
+                let vr_json = self.post_innertube("player", &vr_body, creds).await?;
+                parse_watch_payload(&vr_json, None)?
+            }
+        };
 
+        // Enrich with channel avatar & subscriber count from `/youtubei/v1/next`.
         let next_body = json!({
             "context": self.base_context(),
             "videoId": video_id,
         });
-        let next_json = self.post_innertube("next", &next_body, creds).await.ok();
+        if let Ok(next_json) = self.post_innertube("next", &next_body, creds).await {
+            if let Ok(enriched) = parse_watch_payload(
+                &json!({
+                    "playabilityStatus": { "status": payload.playability_status },
+                    "videoDetails": {
+                        "videoId": payload.details.video_id,
+                        "title": payload.details.title,
+                        "author": payload.details.author,
+                        "channelId": payload.details.author_id,
+                        "lengthSeconds": payload.details.length_seconds.to_string(),
+                    }
+                }),
+                Some(&next_json),
+            ) {
+                payload.details.author_thumbnail_url = enriched.details.author_thumbnail_url;
+                payload.details.subscriber_count_text = enriched.details.subscriber_count_text;
+            }
+        }
 
-        parse_watch_payload(&player_json, next_json.as_ref())
+        Ok(payload)
     }
 
     /// Fetches the lightweight YouTube Atom RSS feed for a channel ID (`UC...`).

@@ -21,6 +21,13 @@ where
         let bandwidth = fmt.bitrate.unwrap_or(500_000).max(1);
         let base_url = xml_escape(&stream_url_for(fmt.itag));
 
+        let seg_base = match (fmt.init_range, fmt.index_range) {
+            (Some((is, ie)), Some((xs, xe))) => format!(
+                "\n        <SegmentBase indexRange=\"{xs}-{xe}\">\n          <Initialization range=\"{is}-{ie}\"/>\n        </SegmentBase>"
+            ),
+            _ => String::new(),
+        };
+
         if fmt.has_video && !fmt.has_audio {
             let w = fmt.width.unwrap_or(1280);
             let h = fmt.height.unwrap_or(720);
@@ -32,7 +39,7 @@ where
                 .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
                 .unwrap_or_default();
             video_reps.push(format!(
-                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\" width=\"{w}\" height=\"{h}\"{fps_attr}>\n        <BaseURL>{base_url}</BaseURL>\n      </Representation>",
+                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\" width=\"{w}\" height=\"{h}\"{fps_attr}>\n        <BaseURL>{base_url}</BaseURL>{seg_base}\n      </Representation>",
                 fmt.itag,
                 xml_escape(mime),
             ));
@@ -41,7 +48,7 @@ where
                 .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
                 .unwrap_or_default();
             audio_reps.push(format!(
-                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\">\n        <BaseURL>{base_url}</BaseURL>\n      </Representation>",
+                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\">\n        <BaseURL>{base_url}</BaseURL>{seg_base}\n      </Representation>",
                 fmt.itag,
                 xml_escape(mime),
             ));
@@ -118,6 +125,8 @@ mod tests {
                 bitrate: Some(2_500_000),
                 has_video: true,
                 has_audio: false,
+                init_range: Some((0, 740)),
+                index_range: Some((741, 1064)),
             },
             StreamFormat {
                 itag: 251,
@@ -130,6 +139,8 @@ mod tests {
                 bitrate: Some(160_000),
                 has_video: false,
                 has_audio: true,
+                init_range: Some((0, 260)),
+                index_range: Some((261, 610)),
             },
         ];
 

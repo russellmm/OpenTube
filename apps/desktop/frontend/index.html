@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OpenTube</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="top-bar">
+      <div class="brand-group">
+        <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+        <button id="btn-home" class="brand-btn" title="OpenTube Home">
+          <span class="brand-badge">▶</span>
+          <span class="brand-name">OpenTube</span>
+        </button>
+      </div>
+
+      <form id="search-form" class="search-form" autocomplete="off">
+        <input
+          id="search-input"
+          type="search"
+          placeholder="Search YouTube or paste a video URL..."
+          aria-label="Search YouTube"
+        />
+        <button type="submit" class="btn-primary">Search</button>
+        <div id="search-suggestions" class="suggestions-dropdown hidden"></div>
+      </form>
+
+      <div class="top-actions">
+        <span id="account-pill" class="account-pill" title="YouTube Account Status">Signed out</span>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <nav id="sidebar" class="sidebar" aria-label="Primary Navigation">
+        <button class="nav-item active" data-view="subscriptions">
+          <span class="nav-icon">📺</span><span class="nav-label">Subscriptions</span>
+        </button>
+        <button class="nav-item" data-view="channels">
+          <span class="nav-icon">👤</span><span class="nav-label">Channels</span>
+        </button>
+        <button class="nav-item" data-view="playlists">
+          <span class="nav-icon">📑</span><span class="nav-label">Playlists</span>
+        </button>
+        <button class="nav-item" data-view="history">
+          <span class="nav-icon">🕘</span><span class="nav-label">History</span>
+        </button>
+        <div class="nav-spacer"></div>
+        <button class="nav-item" data-view="settings">
+          <span class="nav-icon">⚙️</span><span class="nav-label">Settings</span>
+        </button>
+      </nav>
+
+      <main id="main-content" class="main-content"></main>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

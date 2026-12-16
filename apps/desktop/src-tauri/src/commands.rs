@@ -1,0 +1,780 @@
+//! Tauri v2 IPC command handlers connecting the desktop UI to OpenTube's core crates.
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
+
+use ot_domain::{
+    AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
+    ChannelDetails, HistoryEntry, PlaylistVideo, SearchHistoryEntry, SearchResults,
+    SponsorAction, SponsorCategory, SponsorSegment, StreamFormat, Subscription, UserPlaylist,
+    VideoDetails, VideoSummary,
+};
+use ot_innertube::{AccountCredentials, PlaylistPage};
+use ot_ipc::ImportReport;
+use ot_sabr::RegisteredSession;
+use ot_sponsorblock::SponsorBlockClient;
+use ot_storage::opml::{export_opml, parse_opml};
+
+use crate::power;
+use crate::state::AppState;
+use crate::youtube_fallback;
+
+/// Playable format option exposed to the video player UI with its localhost proxy URL.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxiedFormat {
+    pub itag: u32,
+    pub label: String,
+    pub mime_type: String,
+    pub proxy_url: String,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+/// Proxied caption track exposed to the video player UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxiedCaption {
+    pub language_code: String,
+    pub name: String,
+    pub proxy_url: String,
+    pub is_auto_generated: bool,
+}
+
+/// Complete response returned when opening a video on the Watch page.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchSessionResponse {
+    pub session_id: String,
+    pub details: VideoDetails,
+    pub playability_status: String,
+    pub playability_reason: Option<String>,
+    pub manifest_url: String,
+    pub muxed_stream_url: Option<String>,
+    pub formats: Vec<ProxiedFormat>,
+    pub captions: Vec<ProxiedCaption>,
+    pub sponsor_segments: Vec<SponsorSegment>,
+    pub should_fallback: bool,
+    pub uses_account: bool,
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn snapshot_creds(state: &AppState) -> AccountCredentials {
+    let mut mgr = state.account.lock().expect("account lock");
+    AccountCredentials::from_manager(&mut mgr)
+}
+
+// =============================================================================
+// Settings
+// =============================================================================
+
+#[tauri::command]
+pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.load_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.save_settings(&settings).map_err(|e| e.to_string())?;
+    store.load_settings().map_err(|e| e.to_string())
+}
+
+// =============================================================================
+// Subscriptions & RSS Refresh
+// =============================================================================
+
+#[tauri::command]
+pub fn list_subscriptions(state: State<'_, AppState>) -> Result<Vec<Subscription>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_subscriptions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn subscribe_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+    name: String,
+    thumbnail_url: Option<String>,
+) -> Result<Vec<Subscription>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .upsert_subscription(&Subscription {
+            channel_id,
+            name,
+            thumbnail_url,
+            tags: Vec::new(),
+            subscribed_at: now_millis(),
+        })
+        .map_err(|e| e.to_string())?;
+    store.list_subscriptions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn unsubscribe_channel(
+    state: State<'_, AppState>,
+    channel_id: String,
+) -> Result<Vec<Subscription>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .remove_subscription(&channel_id)
+        .map_err(|e| e.to_string())?;
+    store.list_subscriptions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_subscriptions(
+    state: State<'_, AppState>,
+    force: bool,
+) -> Result<Vec<VideoSummary>, String> {
+    let subs = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.list_subscriptions().map_err(|e| e.to_string())?
+    };
+
+    if subs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    if !force {
+        let cached = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            store.list_cached_feeds().map_err(|e| e.to_string())?
+        };
+        if !cached.is_empty() {
+            return Ok(flatten_cached_feeds(cached));
+        }
+    }
+
+    let mut handles = Vec::new();
+    for sub in subs.into_iter().take(60) {
+        let client = state.innertube.clone();
+        handles.push(tokio::spawn(async move {
+            let videos = client.rss_channel_feed(&sub.channel_id).await.ok()?;
+            Some((sub.channel_id, videos))
+        }));
+    }
+
+    let now = now_millis();
+    let mut feeds = Vec::new();
+    for handle in handles {
+        if let Ok(Some((channel_id, videos))) = handle.await {
+            let cached_items: Vec<CachedVideoItem> = videos
+                .into_iter()
+                .map(|v| CachedVideoItem {
+                    video_id: v.video_id,
+                    title: v.title,
+                    author: v.author,
+                    author_id: v.author_id,
+                    length_seconds: v.length_seconds,
+                    view_count: v.view_count,
+                    published: v.published,
+                    is_live: v.is_live,
+                    is_upcoming: v.is_upcoming,
+                    thumbnail_url: v.thumbnail_url,
+                })
+                .collect();
+
+            let feed = CachedChannelFeed {
+                channel_id,
+                videos: cached_items,
+                videos_timestamp: now,
+            };
+            if let Ok(store) = state.store.lock() {
+                let _ = store.upsert_cached_feed(&feed);
+            }
+            feeds.push(feed);
+        }
+    }
+
+    Ok(flatten_cached_feeds(feeds))
+}
+
+fn flatten_cached_feeds(feeds: Vec<CachedChannelFeed>) -> Vec<VideoSummary> {
+    let mut videos: Vec<VideoSummary> = feeds
+        .into_iter()
+        .flat_map(|f| f.videos)
+        .map(|v| VideoSummary {
+            video_id: v.video_id,
+            title: v.title,
+            author: v.author,
+            author_id: v.author_id,
+            length_seconds: v.length_seconds,
+            view_count: v.view_count,
+            published: v.published,
+            published_text: None,
+            thumbnail_url: v.thumbnail_url,
+            is_live: v.is_live,
+            is_upcoming: v.is_upcoming,
+        })
+        .collect();
+    videos.sort_by_key(|a| std::cmp::Reverse(a.published));
+    videos
+}
+
+// =============================================================================
+// Browse & Search
+// =============================================================================
+
+#[tauri::command]
+pub async fn search_videos(
+    state: State<'_, AppState>,
+    query: String,
+    continuation: Option<String>,
+) -> Result<SearchResults, String> {
+    if continuation.is_none() {
+        let should_save = {
+            let store = state.store.lock().map_err(|e| e.to_string())?;
+            store
+                .load_settings()
+                .map(|s| s.remember_search_history)
+                .unwrap_or(true)
+        };
+        if should_save {
+            if let Ok(store) = state.store.lock() {
+                let _ = store.upsert_search_history(&query, now_millis());
+            }
+        }
+    }
+
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .search(&query, continuation.as_deref(), &creds)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn search_suggestions(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<String>, String> {
+    state
+        .innertube
+        .search_suggestions(&query)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_channel(
+    state: State<'_, AppState>,
+    id_or_handle: String,
+    continuation: Option<String>,
+) -> Result<ChannelDetails, String> {
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .channel(&id_or_handle, continuation.as_deref(), &creds)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    continuation: Option<String>,
+) -> Result<PlaylistPage, String> {
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .playlist(&playlist_id, continuation.as_deref(), &creds)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// =============================================================================
+// Watch & Playback Preparation
+// =============================================================================
+
+#[tauri::command]
+pub async fn prepare_watch(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<WatchSessionResponse, String> {
+    let creds = snapshot_creds(&state);
+    let uses_account = creds.is_signed_in();
+    let settings = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.load_settings().unwrap_or_default()
+    };
+
+    let payload = state
+        .innertube
+        .watch(&video_id, None, &creds)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let (session_id, manifest_url) = state
+        .proxy
+        .register_session(RegisteredSession {
+            video_id: payload.details.video_id.clone(),
+            duration_seconds: payload.details.length_seconds,
+            formats: payload.details.formats.clone(),
+            captions: payload.details.captions.clone(),
+            user_agent: state.innertube.user_agent().to_string(),
+            cookie_header: creds.cookie_header,
+        })
+        .await;
+
+    let formats: Vec<ProxiedFormat> = payload
+        .details
+        .formats
+        .iter()
+        .filter(|f| !f.url.is_empty())
+        .map(|f| ProxiedFormat {
+            itag: f.itag,
+            label: format_label(f),
+            mime_type: f.mime_type.clone(),
+            proxy_url: state.proxy.stream_url(&session_id, f.itag),
+            has_video: f.has_video,
+            has_audio: f.has_audio,
+            width: f.width,
+            height: f.height,
+        })
+        .collect();
+
+    let muxed_stream_url = formats
+        .iter()
+        .find(|f| f.has_video && f.has_audio)
+        .map(|f| f.proxy_url.clone());
+
+    let captions: Vec<ProxiedCaption> = payload
+        .details
+        .captions
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| ProxiedCaption {
+            language_code: c.language_code.clone(),
+            name: c.name.clone(),
+            proxy_url: state.proxy.caption_url(&session_id, idx),
+            is_auto_generated: c.is_auto_generated,
+        })
+        .collect();
+
+    let sponsor_segments = fetch_sponsorblock_if_enabled(&settings, &payload.details).await;
+
+    let should_fallback = payload.playability_status != "OK"
+        || (muxed_stream_url.is_none() && formats.is_empty());
+
+    Ok(WatchSessionResponse {
+        session_id,
+        details: payload.details,
+        playability_status: payload.playability_status,
+        playability_reason: payload.playability_reason,
+        manifest_url,
+        muxed_stream_url,
+        formats,
+        captions,
+        sponsor_segments,
+        should_fallback,
+        uses_account,
+    })
+}
+
+fn format_label(f: &StreamFormat) -> String {
+    if let Some(q) = &f.quality_label {
+        if f.has_video && f.has_audio {
+            return format!("{q} (muxed)");
+        }
+        return q.clone();
+    }
+    if f.has_audio && !f.has_video {
+        let kbps = f.bitrate.unwrap_or(0) / 1000;
+        return format!("Audio {kbps}kbps");
+    }
+    format!("itag {}", f.itag)
+}
+
+async fn fetch_sponsorblock_if_enabled(
+    settings: &AppSettings,
+    details: &VideoDetails,
+) -> Vec<SponsorSegment> {
+    if !settings.use_sponsor_block {
+        return Vec::new();
+    }
+    if settings
+        .sponsor_block_excluded_channels
+        .iter()
+        .any(|c| c == &details.author_id || c.eq_ignore_ascii_case(&details.author))
+    {
+        return Vec::new();
+    }
+
+    let mut categories = Vec::new();
+    let pairs = [
+        (SponsorCategory::Sponsor, settings.sponsor_block_sponsor.skip),
+        (SponsorCategory::Selfpromo, settings.sponsor_block_self_promo.skip),
+        (SponsorCategory::Interaction, settings.sponsor_block_interaction.skip),
+        (SponsorCategory::Intro, settings.sponsor_block_intro.skip),
+        (SponsorCategory::Outro, settings.sponsor_block_outro.skip),
+        (SponsorCategory::Preview, settings.sponsor_block_recap.skip),
+        (SponsorCategory::MusicOfftopic, settings.sponsor_block_music_off_topic.skip),
+        (SponsorCategory::Filler, settings.sponsor_block_filler.skip),
+    ];
+    for (cat, action) in pairs {
+        if action != SponsorAction::DoNothing {
+            categories.push(cat);
+        }
+    }
+
+    if categories.is_empty() {
+        return Vec::new();
+    }
+
+    match SponsorBlockClient::new(&settings.sponsor_block_url) {
+        Ok(client) => client
+            .fetch_segments(&details.video_id, &categories)
+            .await
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+// =============================================================================
+// History & Local Playlists
+// =============================================================================
+
+#[tauri::command]
+pub fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn record_watch_history(
+    state: State<'_, AppState>,
+    entry: HistoryEntry,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let settings = store.load_settings().unwrap_or_default();
+    if !settings.remember_history {
+        return Ok(());
+    }
+    store.upsert_history(&entry).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_watch_progress(
+    state: State<'_, AppState>,
+    video_id: String,
+    watch_progress: f64,
+) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    let _ = store.update_watch_progress(&video_id, watch_progress);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.clear_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_search_history(state: State<'_, AppState>) -> Result<Vec<SearchHistoryEntry>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_search_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_search_history(state: State<'_, AppState>) -> Result<(), String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.clear_search_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_playlists(state: State<'_, AppState>) -> Result<Vec<UserPlaylist>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_playlist(
+    state: State<'_, AppState>,
+    name: String,
+    description: String,
+) -> Result<Vec<UserPlaylist>, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let now = now_millis();
+    let id = format!("pl-{now}");
+    store
+        .upsert_playlist(&UserPlaylist {
+            id,
+            name,
+            description,
+            protected: false,
+            created_at: now,
+            last_updated_at: now,
+            videos: Vec::new(),
+        })
+        .map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<UserPlaylist>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .delete_playlist(&playlist_id)
+        .map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_video_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    video: PlaylistVideo,
+) -> Result<Vec<UserPlaylist>, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .add_video_to_playlist(&playlist_id, &video)
+        .map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_video_from_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    playlist_item_id: String,
+) -> Result<Vec<UserPlaylist>, String> {
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .remove_video_from_playlist(&playlist_id, &playlist_item_id)
+        .map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+// =============================================================================
+// Optional YouTube Account
+// =============================================================================
+
+#[tauri::command]
+pub fn account_status(state: State<'_, AppState>) -> Result<AccountStatus, String> {
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    Ok(mgr.status())
+}
+
+#[tauri::command]
+pub fn account_sign_in(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    mgr.sign_in().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn account_finish_sign_in(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    mgr.finish_sign_in().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn account_set_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<AccountStatus, String> {
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    mgr.set_enabled(enabled).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn account_sign_out(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    mgr.sign_out().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn account_import_cookies_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AccountActionResult, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Select cookies.txt exported from your browser")
+        .add_filter("cookies.txt", &["txt"])
+        .blocking_pick_file();
+
+    let Some(file_path) = picked else {
+        let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+        return Ok(AccountActionResult {
+            status: mgr.status(),
+            message: "Import cancelled.".into(),
+        });
+    };
+
+    let path: PathBuf = file_path.into_path().map_err(|e| e.to_string())?;
+    let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+    mgr.import_cookies_txt(&path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn account_clear_watch_history(state: State<'_, AppState>) -> Result<String, String> {
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .clear_account_watch_history(&creds)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok("Cleared watch history on the signed-in YouTube account.".into())
+}
+
+// =============================================================================
+// Data Migration & OPML Import / Export
+// =============================================================================
+
+#[tauri::command]
+pub async fn import_freetube_dir_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<ImportReport>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Select FreeTube data folder (containing profiles.db / playlists.db)")
+        .blocking_pick_folder();
+
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path: PathBuf = folder.into_path().map_err(|e| e.to_string())?;
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let report = store
+        .import_freetube_directory(&path)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(report))
+}
+
+#[tauri::command]
+pub async fn import_opml_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Import YouTube Subscriptions OPML")
+        .add_filter("OPML", &["opml", "xml"])
+        .blocking_pick_file();
+
+    let Some(file) = picked else {
+        return Ok(0);
+    };
+    let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
+    let xml = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let subs = parse_opml(&xml);
+    let count = subs.len();
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    for sub in subs {
+        store.upsert_subscription(&sub).map_err(|e| e.to_string())?;
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub async fn export_opml_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let subs = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.list_subscriptions().map_err(|e| e.to_string())?
+    };
+    let xml = export_opml(&subs);
+
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Export OpenTube Subscriptions as OPML")
+        .set_file_name("opentube-subscriptions.opml")
+        .add_filter("OPML", &["opml", "xml"])
+        .blocking_save_file();
+
+    let Some(file) = picked else {
+        return Ok(false);
+    };
+    let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, xml).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+// =============================================================================
+// Player OS Helpers & YouTube Player Fallback
+// =============================================================================
+
+#[tauri::command]
+pub fn set_prevent_sleep(active: bool) {
+    power::set_prevent_sleep(active);
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Only http:// and https:// URLs can be opened externally".into());
+    }
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn open_youtube_fallback(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    start_seconds: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    youtube_fallback::open_fallback(
+        &app,
+        &state,
+        &video_id,
+        start_seconds,
+        youtube_fallback::FallbackRect {
+            x,
+            y,
+            width,
+            height,
+        },
+    )
+}
+
+#[tauri::command]
+pub fn resize_youtube_fallback(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    youtube_fallback::resize_fallback(&app, x, y, width, height)
+}
+
+#[tauri::command]
+pub fn close_youtube_fallback(app: AppHandle) {
+    youtube_fallback::close_fallback(&app);
+}

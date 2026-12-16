@@ -78,6 +78,10 @@ pub struct StreamFormat {
     pub has_video: bool,
     #[serde(default)]
     pub has_audio: bool,
+    #[serde(default)]
+    pub init_range: Option<(u64, u64)>,
+    #[serde(default)]
+    pub index_range: Option<(u64, u64)>,
 }
 
 /// Subtitle / closed-caption track metadata.

@@ -776,6 +776,8 @@ fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
 
     let has_video = mime_type.starts_with("video/") || width.is_some();
     let has_audio = mime_type.starts_with("audio/") || raw.get("audioChannels").is_some();
+    let init_range = parse_byte_range(raw.get("initRange"));
+    let index_range = parse_byte_range(raw.get("indexRange"));
 
     Some(StreamFormat {
         itag,
@@ -788,7 +790,16 @@ fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
         bitrate,
         has_video,
         has_audio,
+        init_range,
+        index_range,
     })
+}
+
+fn parse_byte_range(v: Option<&Value>) -> Option<(u64, u64)> {
+    let obj = v?.as_object()?;
+    let start = obj.get("start")?.as_str()?.parse::<u64>().ok()?;
+    let end = obj.get("end")?.as_str()?.parse::<u64>().ok()?;
+    Some((start, end))
 }
 
 fn extract_next_channel_meta(next: &Value) -> (Option<String>, Option<String>) {

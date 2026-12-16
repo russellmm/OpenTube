@@ -1,0 +1,53 @@
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use ot_account::AccountManager;
+use ot_innertube::InnerTubeClient;
+use ot_sabr::MediaProxyServer;
+use ot_storage::OpenTubeStore;
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub store: Mutex<OpenTubeStore>,
+    pub account: Mutex<AccountManager>,
+    pub innertube: InnerTubeClient,
+    pub proxy: MediaProxyServer,
+}
+
+impl AppState {
+    pub async fn initialize(data_dir: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+        let db_path = data_dir.join("opentube.sqlite");
+        let store = OpenTubeStore::open(&db_path).map_err(|e| e.to_string())?;
+        let account = AccountManager::new(&data_dir);
+        let innertube = InnerTubeClient::new().map_err(|e| e.to_string())?;
+        let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;
+
+        Ok(Self {
+            data_dir,
+            store: Mutex::new(store),
+            account: Mutex::new(account),
+            innertube,
+            proxy,
+        })
+    }
+}
+
+pub fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("OpenTube");
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("OpenTube");
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(".config").join("OpenTube");
+        }
+    }
+    PathBuf::from(".opentube-data")
+}
