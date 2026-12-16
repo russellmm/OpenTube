@@ -6,12 +6,163 @@ mod state;
 mod tray;
 mod youtube_fallback;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+
+use ot_domain::WindowBounds;
+use ot_storage::OpenTubeStore;
 
 use crate::state::{default_data_dir, AppState};
 
+fn apply_startup_gpu_setting(data_dir: &std::path::Path) {
+    let db_path = data_dir.join("opentube.sqlite");
+    if !db_path.exists() {
+        return;
+    }
+    let Ok(store) = OpenTubeStore::open(&db_path) else {
+        return;
+    };
+    let Ok(settings) = store.load_settings() else {
+        return;
+    };
+    if settings.disable_hardware_acceleration {
+        #[cfg(windows)]
+        {
+            let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+            if !existing.contains("--disable-gpu") {
+                let next = if existing.is_empty() {
+                    "--disable-gpu".to_string()
+                } else {
+                    format!("{existing} --disable-gpu")
+                };
+                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", next);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+}
+
+fn position_is_visible_on_any_monitor(
+    app: &tauri::App,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> bool {
+    let Ok(monitors) = app.available_monitors() else {
+        return true;
+    };
+    if monitors.is_empty() {
+        return true;
+    }
+    let win_right = x.saturating_add(width as i32);
+    let win_bottom = y.saturating_add(height as i32);
+    monitors.iter().any(|m| {
+        let mp = m.position();
+        let ms = m.size();
+        let m_right = mp.x.saturating_add(ms.width as i32);
+        let m_bottom = mp.y.saturating_add(ms.height as i32);
+        // Require at least a 100x60 overlap so the titlebar/window is reachable.
+        let overlap_w = win_right.min(m_right) - x.max(mp.x);
+        let overlap_h = win_bottom.min(m_bottom) - y.max(mp.y);
+        overlap_w >= 100 && overlap_h >= 60
+    })
+}
+
+fn restore_window_bounds(app: &tauri::App, state: &AppState) {
+    let bounds = state
+        .store
+        .lock()
+        .ok()
+        .and_then(|s| s.load_settings().ok())
+        .and_then(|s| s.window_bounds);
+    let Some(b) = bounds else {
+        return;
+    };
+    if let Some(win) = app.get_webview_window("main") {
+        let width = b.width.max(900);
+        let height = b.height.max(600);
+        let _ = win.set_size(PhysicalSize::new(width, height));
+        if position_is_visible_on_any_monitor(app, b.x, b.y, width, height) {
+            let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+        }
+        if b.maximized {
+            let _ = win.maximize();
+        }
+    }
+}
+
+fn track_normal_bounds(window: &tauri::Window) {
+    if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+        return;
+    }
+    let Ok(size) = window.inner_size() else {
+        return;
+    };
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    if size.width < 400 || size.height < 300 {
+        return;
+    }
+    if let Some(state) = window.try_state::<AppState>() {
+        if let Ok(mut guard) = state.last_normal_bounds.lock() {
+            *guard = Some(WindowBounds {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+                maximized: false,
+            });
+        }
+    }
+}
+
+pub(crate) fn save_window_bounds(window: &tauri::Window) {
+    let Some(state) = window.try_state::<AppState>() else {
+        return;
+    };
+    let minimized = window.is_minimized().unwrap_or(false);
+    let maximized = window.is_maximized().unwrap_or(false);
+
+    // Refresh normal bounds right before close if currently in normal window state.
+    if !minimized && !maximized {
+        track_normal_bounds(window);
+    }
+
+    let bounds_to_save = state
+        .last_normal_bounds
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|mut b| {
+            b.maximized = maximized;
+            b
+        });
+
+    let Some(bounds) = bounds_to_save else {
+        return;
+    };
+
+    if let Ok(store) = state.store.lock() {
+        if let Ok(mut settings) = store.load_settings() {
+            settings.window_bounds = Some(bounds);
+            let _ = store.save_settings(&settings);
+        }
+    };
+}
+
+pub(crate) fn save_main_window_bounds_from_app(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_window("main") {
+        save_window_bounds(&win);
+    }
+}
+
 fn main() {
     let data_dir = default_data_dir();
+    apply_startup_gpu_setting(&data_dir);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -23,24 +174,36 @@ fn main() {
             let state = tauri::async_runtime::block_on(AppState::initialize(data_dir.clone()))
                 .map_err(|e| std::io::Error::other(format!("AppState init failed: {e}")))?;
 
+            restore_window_bounds(app, &state);
             app.manage(state);
             let _ = tray::setup_tray(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::Resized(_) = event {
-                    if let Ok(true) = window.is_minimized() {
-                        if let Some(state) = window.try_state::<AppState>() {
-                            if let Ok(store) = state.store.lock() {
-                                if let Ok(settings) = store.load_settings() {
-                                    if settings.hide_to_tray_on_minimize {
-                                        let _ = window.hide();
+                match event {
+                    WindowEvent::Resized(_) => {
+                        if let Ok(true) = window.is_minimized() {
+                            if let Some(state) = window.try_state::<AppState>() {
+                                if let Ok(store) = state.store.lock() {
+                                    if let Ok(settings) = store.load_settings() {
+                                        if settings.hide_to_tray_on_minimize {
+                                            let _ = window.hide();
+                                        }
                                     }
                                 }
                             }
+                        } else {
+                            track_normal_bounds(window);
                         }
                     }
+                    WindowEvent::Moved(_) => {
+                        track_normal_bounds(window);
+                    }
+                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                        save_window_bounds(window);
+                    }
+                    _ => {}
                 }
             }
         })

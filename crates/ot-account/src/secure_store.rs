@@ -166,7 +166,7 @@ mod platform {
 mod platform {
     use std::path::Path;
 
-    use crate::error::Result;
+    use crate::error::{AccountError, Result};
 
     const SERVICE_NAME: &str = "io.opentube.app";
 
@@ -205,7 +205,7 @@ mod platform {
 mod platform {
     use std::path::Path;
 
-    use crate::error::Result;
+    use crate::error::{AccountError, Result};
 
     pub fn save_bytes(_data_dir: &Path, _plaintext: &[u8]) -> Result<()> {
         Err(AccountError::SecureStorageUnavailable(

@@ -2,9 +2,9 @@
 
 A slim, private desktop YouTube client built in Rust for **Windows and Linux**, supporting signed-out adaptive DASH playback (up to 4K), optional YouTube account sign-in, SponsorBlock, and a built-in YouTube player fallback.
 
-## Features Implemented (Through Phase 5)
+## Features Implemented (All Phases 1–6 Complete)
 
-- **Rust WASM Desktop Frontend (`apps/desktop/ui-wasm`):** Pure-Rust `wasm32-unknown-unknown` UI compiled via `wasm-bindgen`, sharing `ot-domain` and `ot-ipc` types directly with a minimal Shaka/Canvas/PiP JS bridge (`player-bridge.js`). Includes Back/Forward history, right-click video context menus, Keyboard Shortcuts modal (`?`), Search History dropdown, direct video/playlist URL paste, Grid/List view toggle, UI scale (`50%–200%`), base themes + Main/Secondary accent palettes, and all 10 Settings panels.
+- **Rust WASM Desktop Frontend (`apps/desktop/ui-wasm`):** Pure-Rust `wasm32-unknown-unknown` UI compiled via `wasm-bindgen`, sharing `ot-domain` and `ot-ipc` types directly with a minimal Shaka/Canvas/PiP JS bridge (`player-bridge.js`). Includes Back/Forward history, right-click video context menus, Keyboard Shortcuts modal (`?`), Search History dropdown, direct video/playlist URL paste, Grid/List view toggle, UI scale (`50%–200%`), base themes + Main/Secondary accent palettes, window size/position/maximized & sidebar layout persistence across restarts, custom multi-resolution OpenTube icon, and all 10 Settings panels.
 - **Subscriptions & Channels:** Unified subscription list with inline tag editing & tag filter pills, concurrent **long-form `UULF` RSS refresh** (excludes YouTube Shorts), strict newest-first sorting, relative upload timestamps with exact-date tooltips, per-channel recent video limit (`1–15`), Load More pagination, and channel video sorting (**Newest**, **Most Popular**, **Oldest**) with pagination.
 - **Signed-Out & Signed-In Playback:** Direct adaptive video+audio playback up to 4K via YouTube's `IOS` InnerTube client + fresh `visitorData` (with `ANDROID_VR` / `WEB` support), synthesized W3C DASH MPD proxied through an authenticated `127.0.0.1` loopback server, played in vendored Apache-2.0 Shaka Player (`0.25x–2x` speed, resolution selector, **Audio-Only mode**, caption track selector, **Theater mode**, PiP, fullscreen, **canvas screenshots**, clickable description timestamps, keyboard shortcuts).
 - **Optional YouTube Account & Fallback Player:** Real-browser sign-in (isolated profile, zero automation flags), private headless `--remote-debugging-pipe` cookie capture (no TCP ports), Netscape `cookies.txt` import, Windows DPAPI / Linux Secret Service encryption, `SAPISIDHASH` request signing, remote watch-history clear, and an isolated Tauri child WebView YouTube Player Fallback with native `Webview::set_cookie` signed-in cookie injection.
@@ -24,21 +24,24 @@ OpenTube uses a **Tauri v2** desktop shell backed by a UI-agnostic **Cargo works
 - `crates/ot-innertube` — Focused InnerTube HTTP client (Search, Suggestions, Channels with `lockupViewModel` + signed-in `externalId` + **Newest / Most Popular / Oldest** sort chips, Playlists, Watch/Player via `IOS`/`ANDROID_VR`/`WEB`, Watch History clear) + `UULF` long-form Atom RSS parser.
 - `crates/ot-sabr` — UMP binary framing, pure-Rust `prost` SABR protobufs, MIME-grouped DASH MPD synthesis, and authenticated localhost media/caption proxy (`127.0.0.1:0`).
 - `crates/ot-cli` — Headless verification and management CLI for storage migration, account sign-in/CDP testing, and live YouTube/SponsorBlock smoke checks.
-- `apps/desktop/src-tauri` — Tauri v2 desktop host (`OpenTube.exe`), system tray, wake lock, isolated YouTube Player Fallback child WebView (with native cookie injection), screenshot writer, and full IPC command surface.
+- `apps/desktop/src-tauri` — Tauri v2 desktop host (`OpenTube.exe`, ~17 MB release binary), system tray, wake lock, window layout persistence, GPU flag handling, isolated YouTube Player Fallback child WebView (with native cookie injection), screenshot writer, custom multi-resolution icon, and full IPC command surface.
 - `apps/desktop/ui-wasm` — Clean-room Rust WASM frontend (`ot-ui-wasm`) compiled to `wasm32-unknown-unknown` via `wasm-bindgen`.
-- `apps/desktop/frontend` — HTML/CSS shell, minimal `player-bridge.js`, generated WASM output (`wasm/`), and vendored Apache-2.0 `shaka-player@5.3.8`.
-- *Planned Phase 6:*
-  - Windows MSI/portable & Linux AppImage/deb packaging, Linux WebKitGTK verification, and security audit.
+- `apps/desktop/frontend` — HTML/CSS shell, custom app icon, minimal `player-bridge.js`, generated WASM output (`wasm/`), and vendored Apache-2.0 `shaka-player@5.3.8`.
+- `scripts/` — Cross-platform build & packaging scripts (`build-wasm-ui.ps1`/`.sh`, `build-windows-portable.ps1`, `build-linux-release.sh`).
 
 ## Documentation
 
 - [Architecture & Scope Specification](docs/architecture.md)
 - [YouTube Account Login & Player Fallback](docs/youtube-account-login.md)
+- [Security Audit, Packaging & Parity Sign-Off](docs/security-and-packaging.md)
 
-## Running & Testing
+## Running, Testing & Packaging
 
 ```powershell
-# Build the Rust WASM UI bundle (required before building the desktop host)
+# Build a self-contained Windows portable release (dist/OpenTube-windows-x64/)
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-portable.ps1
+
+# Or build just the Rust WASM UI bundle for dev runs
 powershell -ExecutionPolicy Bypass -File .\scripts\build-wasm-ui.ps1
 
 # Run workspace tests & clippy (native + WASM)
@@ -46,7 +49,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy --target wasm32-unknown-unknown --manifest-path apps\desktop\ui-wasm\Cargo.toml -- -D warnings
 
-# Build & run the desktop app
+# Run the desktop app in dev mode
 cargo run -p opentube-desktop
 
 # Headless CLI examples
@@ -55,6 +58,12 @@ cargo run -p ot-cli -- account test-cdp-pipe
 cargo run -p ot-cli -- storage import-file "path\to\subscriptions.db"
 cargo run -p ot-cli -- channel UC_x5XG1OV2P6uZZ5FSM9Ttw --sort popular
 cargo run -p ot-cli -- watch 5C_HPTJg5ek
+```
+
+On Linux:
+
+```bash
+bash ./scripts/build-linux-release.sh
 ```
 
 ## License

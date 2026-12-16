@@ -26,12 +26,29 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "AudioVideo",
+    "shortDescription": "Slim, private Rust desktop YouTube client",
+    "longDescription": "OpenTube is a clean-room Rust desktop YouTube client for Windows and Linux supporting signed-out adaptive DASH playback up to 4K, optional encrypted YouTube account sign-in, SponsorBlock, and an isolated YouTube player fallback.",
+    "license": "MIT OR Apache-2.0",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1",
+          "libsecret-1-0",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-libav"
+        ]
+      }
+    }
   }
 }

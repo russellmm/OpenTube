@@ -1,6 +1,7 @@
 # Rust / Cargo
 /target
 **/target
+/dist
 Cargo.lock
 
 # Runtime user data & sensitive credentials (never commit)

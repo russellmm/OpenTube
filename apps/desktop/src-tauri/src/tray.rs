@@ -14,7 +14,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .tooltip("OpenTube")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => show_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                crate::save_main_window_bounds_from_app(app);
+                app.exit(0);
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

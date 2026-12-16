@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use ot_account::AccountManager;
+use ot_domain::WindowBounds;
 use ot_innertube::InnerTubeClient;
 use ot_sabr::MediaProxyServer;
 use ot_storage::OpenTubeStore;
@@ -12,6 +13,7 @@ pub struct AppState {
     pub account: Mutex<AccountManager>,
     pub innertube: InnerTubeClient,
     pub proxy: MediaProxyServer,
+    pub last_normal_bounds: Mutex<Option<WindowBounds>>,
 }
 
 impl AppState {
@@ -19,6 +21,7 @@ impl AppState {
         std::fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
         let db_path = data_dir.join("opentube.sqlite");
         let store = OpenTubeStore::open(&db_path).map_err(|e| e.to_string())?;
+        let initial_bounds = store.load_settings().ok().and_then(|s| s.window_bounds);
         let account = AccountManager::new(&data_dir);
         let innertube = InnerTubeClient::new().map_err(|e| e.to_string())?;
         let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;
@@ -29,6 +32,7 @@ impl AppState {
             account: Mutex::new(account),
             innertube,
             proxy,
+            last_normal_bounds: Mutex::new(initial_bounds),
         })
     }
 }

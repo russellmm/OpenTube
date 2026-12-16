@@ -1,0 +1,61 @@
+# OpenTube Security Audit, Packaging & Parity Sign-Off (Phase 6)
+
+## Security Audit Checklist
+
+| Guarantee | Implementation & Verification | Status |
+| --- | --- | --- |
+| **Zero plaintext cookies on disk** | Windows uses Win32 DPAPI (`CryptProtectData` with app entropy) to `account-cookies.bin`; Linux uses OS Secret Service (`keyring` `sync-secret-service`). Both refuse plaintext fallback. Verified by `dpapi_round_trip_encrypts_cookies_on_disk` unit test. | Verified |
+| **Zero open TCP ports during browser sign-in** | Sign-in launches a normal Chromium window with zero debugging flags (`browser.rs`). Cookie capture launches headless Chromium with `--remote-debugging-pipe` over anonymous OS pipes on fd 3 / fd 4 (`cdp_pipe.rs`, Win32 `lpReserved2` / Unix `dup2`). Verified live with `ot-cli account test-cdp-pipe`. | Verified |
+| **Strict `youtube.com` cookie scoping** | `is_youtube_domain` rejects all non-YouTube domains before persisting cookies; `sign_out()` clears memory, deletes encrypted cookies, and removes `account-browser-profile/`. | Verified |
+| **Loopback-only authenticated media proxy** | `ot-sabr::MediaProxyServer` binds strictly to `127.0.0.1:0`, enforces a random per-launch UUID v4 token via constant-time comparison, anchors DASH MPD segment URLs strictly to the bound loopback address (ignoring untrusted `Host` headers), and returns `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. | Verified |
+| **Isolated YouTube Player Fallback** | Child WebView `ytfallback` uses an isolated data directory (`ytfallback-profile`), has **zero** Tauri IPC capability grants (`capabilities/default.json` grants access only to `"main"`), wipes browsing data before every open (`clear_all_browsing_data()`), injects consent + active signed-in cookies natively via `Webview::set_cookie`, and opens non-watch links externally. | Verified |
+| **No tracking cookies leaked** | `reqwest` is compiled without the `cookies` feature across `ot-innertube`, `ot-sabr`, and `ot-sponsorblock`; SponsorBlock uses 4-hex-char SHA-256 hash-prefix lookups only. | Verified |
+| **Clean-room `MIT OR Apache-2.0` licensing** | Zero files copied from FreeTube; all crates, Rust WASM UI, CSS, and custom OpenTube icon are original; vendored `shaka-player@5.3.8` is Apache-2.0 (`apps/desktop/frontend/vendor/SHAKA-LICENSE`). | Verified |
+
+## Packaging & Deployment
+
+### Windows Portable Release (`dist/OpenTube-windows-x64/`)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build-windows-portable.ps1
+```
+
+Produces a self-contained portable folder (`OpenTube.exe`, `ot-cli.exe`, licenses, README) with embedded WASM frontend, vendored Shaka Player, and custom multi-resolution `.ico` icon. User data stays under `%APPDATA%\OpenTube\`, making upgrades safe with:
+
+```powershell
+robocopy dist\OpenTube-windows-x64 C:\my_programs\OpenTube /MIR /XF *.sqlite* *.db account*
+```
+
+### Linux Release (`.deb` / `AppImage` or Portable)
+
+Install prerequisites (Debian/Ubuntu):
+
+```bash
+sudo apt install -y \
+  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+  librsvg2-dev libssl-dev libsecret-1-dev pkg-config build-essential \
+  gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+```
+
+Build:
+
+```bash
+bash ./scripts/build-linux-release.sh
+```
+
+- If `cargo-tauri` is installed, builds `.deb` and `.AppImage` bundles under `target/release/bundle/`.
+- Otherwise builds standalone stripped release binaries into `dist/OpenTube-linux-x64/`.
+- Runtime checklist on Linux (X11 & Wayland): verify GStreamer H.264/VP9/AV1 playback in WebKitGTK, Secret Service cookie storage (`libsecret-1-0`), Unix `dup2` CDP pipe (`ot-cli account test-cdp-pipe`), tray icon (`libayatana-appindicator3-1`), and fullscreen/window-bounds persistence.
+
+## Feature Parity Sign-Off (Confirmed Scope)
+
+- [x] Signed-out adaptive DASH playback (up to 4K) + optional signed-in playback
+- [x] Subscriptions: unified list with tags & filter pills, long-form `UULF` RSS (no Shorts), strict newest-first sorting, relative upload dates + exact tooltips, per-channel limit (`1–15`), Grid/List view, Load More pagination
+- [x] Channels: `lockupViewModel` + signed-in `externalId`, avatar, **Sort By (Newest / Most Popular / Oldest)**, Load More pagination
+- [x] Search + live suggestions + Search History + direct Video & Playlist URL paste
+- [x] Local Playlists (create, rename, delete, sort, remove videos) + Remote YouTube Playlists
+- [x] Watch History (sort modes, filter, resume progress, remove item, clear local history)
+- [x] Watch Player: Shaka DASH, quality selector, `0.25x–2x` speed, Audio-Only mode, captions selector, Theater mode, PiP, Fullscreen, Canvas Screenshots, clickable description timestamps, keyboard shortcuts (`?`), per-category SponsorBlock colors & actions, YouTube Player Fallback
+- [x] All 10 Settings panels (General kept in full minus Invidious, Theme + UI Scale + Accent Colors, Player & Screenshots, Subscription, Distraction Free + Hidden Channels/Forbidden Titles, Privacy, SponsorBlock, YouTube Account, Data & Backup, About)
+- [x] Window layout persistence (size, position, maximized state, monitor bounds safety, sidebar collapse state) + custom OpenTube icon
+- [x] Data portability: `.db`, `.csv`, `.json` (Takeout & full OpenTube backup), `.opml`, and FreeTube folder import

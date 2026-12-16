@@ -51,9 +51,18 @@ pub fn start() {
 }
 
 fn wire_global_shell(store: &AppStore) {
-    dom::on_click_id("btn-toggle-sidebar", |_| {
+    let st_sb = store.clone();
+    dom::on_click_id("btn-toggle-sidebar", move |_| {
         if let Some(sb) = dom::by_id("sidebar") {
-            let _ = sb.class_list().toggle("collapsed");
+            let collapsed = sb.class_list().toggle("collapsed").unwrap_or(false);
+            let mut next = st_sb.borrow().settings.clone();
+            next.hide_labels_side_bar = collapsed;
+            let st_in = st_sb.clone();
+            spawn_local(async move {
+                if let Ok(saved) = tauri_ipc::save_settings(&next).await {
+                    st_in.borrow_mut().settings = saved;
+                }
+            });
         }
     });
 

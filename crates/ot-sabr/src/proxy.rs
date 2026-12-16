@@ -37,6 +37,7 @@ pub struct RegisteredSession {
 }
 
 struct ProxyState {
+    addr: SocketAddr,
     token: String,
     http: reqwest::Client,
     sessions: RwLock<HashMap<String, RegisteredSession>>,
@@ -64,6 +65,7 @@ impl MediaProxyServer {
 
         let http = reqwest::Client::builder().build()?;
         let state = Arc::new(ProxyState {
+            addr,
             token: token.clone(),
             http,
             sessions: RwLock::new(HashMap::new()),
@@ -156,8 +158,21 @@ impl Drop for MediaProxyServer {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn authorize(state: &ProxyState, q: &TokenQuery) -> bool {
-    q.token.as_deref() == Some(state.token.as_str())
+    q.token
+        .as_deref()
+        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.token.as_bytes()))
 }
 
 fn cors_headers() -> HeaderMap {
@@ -171,6 +186,11 @@ fn cors_headers() -> HeaderMap {
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges"),
     );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers
 }
 
@@ -188,7 +208,6 @@ async fn handle_manifest(
     State(state): State<Arc<ProxyState>>,
     Path(session_id): Path<String>,
     Query(q): Query<TokenQuery>,
-    req_headers: HeaderMap,
 ) -> Response {
     if !authorize(&state, &q) {
         return StatusCode::FORBIDDEN.into_response();
@@ -203,13 +222,13 @@ async fn handle_manifest(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    let host = req_headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("127.0.0.1");
-
+    // Always anchor manifest URLs strictly to our bound loopback address (ignore untrusted Host headers).
+    let bind_addr = state.addr;
     let mpd = build_dash_mpd(session.duration_seconds, &session.formats, |itag| {
-        format!("http://{host}/stream/{session_id}/{itag}?token={}", state.token)
+        format!(
+            "http://{bind_addr}/stream/{session_id}/{itag}?token={}",
+            state.token
+        )
     });
 
     let mut headers = cors_headers();
@@ -395,9 +414,15 @@ mod tests {
 
         let resp = client.get(&manifest_url).send().await.expect("manifest");
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
         let xml = resp.text().await.expect("manifest body");
         assert!(xml.contains("<MPD"));
-        assert!(xml.contains("/stream/"));
+        assert!(xml.contains(&format!("http://{}/stream/", server.addr())));
         assert!(xml.contains("248"));
     }
 }
