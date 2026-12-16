@@ -6,7 +6,7 @@ OpenTube is a clean-room Rust desktop YouTube client targeting **Windows and Lin
 
 ### Included Features
 - **Subscriptions:** Unified subscription list with optional channel tags/groups, concurrent long-form `UULF` RSS refresh (excluding YouTube Shorts), strict newest-first sorting, local SQLite feed cache (schema v2), per-channel recent video limit (`1–15`), auto-fetch toggle, and unsubscribe confirmation.
-- **Discovery & Viewing:** Search + live search suggestions + local search history + direct YouTube URL paste, Channels (supporting `lockupViewModel` + signed-in `externalId`), Local & YouTube Playlists, Watch History with resume progress.
+- **Discovery & Viewing:** Search + live search suggestions + local search history + direct YouTube URL paste, Channels (supporting `lockupViewModel`, signed-in `externalId`, **Newest / Most Popular / Oldest** video sorting, and pagination), Local & YouTube Playlists, Watch History with resume progress.
 - **Video Playback:**
   - Signed-out and signed-in adaptive video+audio playback up to 4K via YouTube's `IOS` InnerTube client + fresh `/youtubei/v1/visitor_id` (falling back to `ANDROID_VR`, plus `WEB` with PO token support).
   - MIME-grouped W3C DASH MPD synthesis (`ot-sabr`) with `<SegmentBase>` byte ranges served through an authenticated localhost-only HTTP proxy (`127.0.0.1:0`, random per-launch token) forwarding client-matched headers into vendored Apache-2.0 Shaka Player (`0.25x–2x` speed, resolution selector, captions, PiP, fullscreen, clickable description timestamps, keyboard shortcuts).

@@ -10,9 +10,9 @@ use tauri_plugin_opener::OpenerExt;
 
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
-    ChannelDetails, HistoryEntry, PlaylistVideo, SearchHistoryEntry, SearchResults,
-    SponsorAction, SponsorCategory, SponsorSegment, StreamFormat, Subscription, UserPlaylist,
-    VideoDetails, VideoSummary,
+    ChannelDetails, ChannelVideoSort, HistoryEntry, PlaylistVideo, SearchHistoryEntry,
+    SearchResults, SponsorAction, SponsorCategory, SponsorSegment, StreamFormat, Subscription,
+    UserPlaylist, VideoDetails, VideoSummary,
 };
 use ot_innertube::{AccountCredentials, PlaylistPage};
 use ot_ipc::ImportReport;
@@ -360,12 +360,20 @@ pub async fn search_suggestions(
 pub async fn get_channel(
     state: State<'_, AppState>,
     id_or_handle: String,
+    sort: Option<ChannelVideoSort>,
     continuation: Option<String>,
+    channel_name: Option<String>,
 ) -> Result<ChannelDetails, String> {
     let creds = snapshot_creds(&state);
     state
         .innertube
-        .channel(&id_or_handle, continuation.as_deref(), &creds)
+        .channel(
+            &id_or_handle,
+            sort.unwrap_or_default(),
+            continuation.as_deref(),
+            channel_name.as_deref(),
+            &creds,
+        )
         .await
         .map_err(|e| e.to_string())
 }

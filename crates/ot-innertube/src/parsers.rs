@@ -6,8 +6,8 @@
 use serde_json::Value;
 
 use ot_domain::{
-    CaptionTrack, ChannelDetails, ChannelSummary, PlaylistSummary, SearchItem, StreamFormat,
-    VideoDetails, VideoSummary,
+    CaptionTrack, ChannelDetails, ChannelSortTokens, ChannelSummary, ChannelVideoSort,
+    PlaylistSummary, SearchItem, StreamFormat, VideoDetails, VideoSummary,
 };
 
 use crate::client::{PlaylistPage, SabrMetadata, WatchPayload};
@@ -72,6 +72,33 @@ pub fn parse_digits_u64(text: &str) -> Option<u64> {
     } else {
         digits.parse::<u64>().ok()
     }
+}
+
+/// Parses exact (`"1,234,567 views"`) or abbreviated (`"46M views"`, `"1.2K views"`, `"No views"`)
+/// YouTube view count strings into an integer view count.
+pub fn parse_view_count(text: &str) -> Option<u64> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.starts_with("no view") {
+        return Some(0);
+    }
+
+    let token = lower.split_whitespace().next()?;
+    let (num_part, multiplier) = if let Some(s) = token.strip_suffix('b') {
+        (s, 1_000_000_000.0)
+    } else if let Some(s) = token.strip_suffix('m') {
+        (s, 1_000_000.0)
+    } else if let Some(s) = token.strip_suffix('k') {
+        (s, 1_000.0)
+    } else {
+        return parse_digits_u64(text);
+    };
+
+    let cleaned = num_part.replace(',', "");
+    let val = cleaned.parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    Some((val * multiplier).round() as u64)
 }
 
 /// Parses a `/youtubei/v1/search` JSON response into items and an optional continuation token.
@@ -173,7 +200,7 @@ pub fn parse_video_renderer(
     let view_count = vr
         .get("viewCountText")
         .and_then(text_of)
-        .and_then(|s| parse_digits_u64(&s));
+        .and_then(|s| parse_view_count(&s));
 
     let published_text = vr.get("publishedTimeText").and_then(text_of);
     let thumbnail_url = vr
@@ -326,7 +353,7 @@ fn parse_video_lockup(
                     };
                     let lower = txt.to_ascii_lowercase();
                     if lower.contains("view") && view_count.is_none() {
-                        view_count = parse_digits_u64(&txt);
+                        view_count = parse_view_count(&txt);
                     } else if lower.contains("ago") && published_text.is_none() {
                         published_text = Some(txt);
                     } else if author.is_empty() {
@@ -408,9 +435,14 @@ fn parse_playlist_lockup(lv: &Value) -> Option<PlaylistSummary> {
     })
 }
 
-/// Parses a `/youtubei/v1/browse` channel response.
+/// Parses a `/youtubei/v1/browse` channel response (either initial Videos tab or continuation).
 /// Uses `metadata.channelMetadataRenderer.externalId` so signed-in responses work cleanly.
-pub fn parse_channel_response(root: &Value, requested_id: &str) -> ChannelDetails {
+pub fn parse_channel_response(
+    root: &Value,
+    requested_id: &str,
+    fallback_name: Option<&str>,
+    sort: ChannelVideoSort,
+) -> ChannelDetails {
     let meta = root.pointer("/metadata/channelMetadataRenderer");
     let channel_id = meta
         .and_then(|m| m.get("externalId"))
@@ -422,6 +454,8 @@ pub fn parse_channel_response(root: &Value, requested_id: &str) -> ChannelDetail
     let name = meta
         .and_then(|m| m.get("title"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(fallback_name.filter(|s| !s.is_empty()))
         .unwrap_or(&channel_id)
         .to_string();
 
@@ -454,6 +488,9 @@ pub fn parse_channel_response(root: &Value, requested_id: &str) -> ChannelDetail
         .and_then(text_of)
         .or_else(|| find_subscriber_text_in_header(root));
 
+    let mut sort_tokens = ChannelSortTokens::default();
+    collect_channel_sort_tokens(root, &mut sort_tokens);
+
     let mut videos = Vec::new();
     let mut continuation = None;
     collect_channel_videos(root, &name, &channel_id, &mut videos, &mut continuation);
@@ -466,8 +503,70 @@ pub fn parse_channel_response(root: &Value, requested_id: &str) -> ChannelDetail
         avatar_url,
         banner_url,
         subscriber_count_text,
+        sort,
+        sort_tokens,
         videos,
         continuation,
+    }
+}
+
+fn assign_sort_chip_token(label: &str, token: String, out: &mut ChannelSortTokens) {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "latest" | "newest" => {
+            out.newest.get_or_insert(token);
+        }
+        "popular" | "most popular" => {
+            out.most_popular.get_or_insert(token);
+        }
+        "oldest" => {
+            out.oldest.get_or_insert(token);
+        }
+        _ => {}
+    }
+}
+
+fn collect_channel_sort_tokens(node: &Value, out: &mut ChannelSortTokens) {
+    match node {
+        Value::Object(map) => {
+            // Modern YouTube chip bar (`chipBarViewModel.chips[].chipViewModel`).
+            if let Some(chip) = map.get("chipViewModel") {
+                let label = chip
+                    .get("text")
+                    .and_then(text_of)
+                    .or_else(|| {
+                        chip.get("accessibilityLabel")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                    });
+                let token = chip
+                    .pointer("/tapCommand/innertubeCommand/continuationCommand/token")
+                    .and_then(Value::as_str);
+                if let (Some(lbl), Some(tok)) = (label, token) {
+                    assign_sort_chip_token(&lbl, tok.to_string(), out);
+                }
+                return;
+            }
+            // Legacy YouTube chip bar (`feedFilterChipBarRenderer.contents[].chipCloudChipRenderer`).
+            if let Some(chip) = map.get("chipCloudChipRenderer") {
+                let label = chip.get("text").and_then(text_of);
+                let token = chip
+                    .pointer("/navigationEndpoint/continuationCommand/token")
+                    .and_then(Value::as_str);
+                if let (Some(lbl), Some(tok)) = (label, token) {
+                    assign_sort_chip_token(&lbl, tok.to_string(), out);
+                }
+                return;
+            }
+            for val in map.values() {
+                collect_channel_sort_tokens(val, out);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                collect_channel_sort_tokens(val, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -901,13 +1000,118 @@ mod tests {
             }
         });
 
-        let ch = parse_channel_response(&sample, "@demo");
+        let ch = parse_channel_response(&sample, "@demo", None, ChannelVideoSort::Newest);
         assert_eq!(ch.channel_id, "UC_SIGNED_IN_ID");
         assert_eq!(ch.handle.as_deref(), Some("@demo"));
         assert_eq!(ch.videos.len(), 1);
         assert_eq!(ch.videos[0].video_id, "vid12345678");
         assert_eq!(ch.videos[0].length_seconds, 605);
         assert_eq!(ch.videos[0].view_count, Some(1234));
+    }
+
+    #[test]
+    fn parses_abbreviated_view_counts() {
+        assert_eq!(parse_view_count("46M views"), Some(46_000_000));
+        assert_eq!(parse_view_count("1.2M views"), Some(1_200_000));
+        assert_eq!(parse_view_count("450K views"), Some(450_000));
+        assert_eq!(parse_view_count("2.5B views"), Some(2_500_000_000));
+        assert_eq!(parse_view_count("1,234,567 views"), Some(1_234_567));
+        assert_eq!(parse_view_count("No views"), Some(0));
+    }
+
+    #[test]
+    fn parses_channel_sort_chips_and_continuation_fallback_name() {
+        let initial = json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "externalId": "UC_TEST_SORT",
+                    "title": "Yoga Studio"
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "richGridRenderer": {
+                                    "header": {
+                                        "chipBarViewModel": {
+                                            "chips": [
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Latest",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "TOK_LATEST" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Popular",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "TOK_POPULAR" }
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                {
+                                                    "chipViewModel": {
+                                                        "text": "Oldest",
+                                                        "tapCommand": {
+                                                            "innertubeCommand": {
+                                                                "continuationCommand": { "token": "TOK_OLDEST" }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let ch = parse_channel_response(&initial, "UC_TEST_SORT", None, ChannelVideoSort::Newest);
+        assert_eq!(ch.sort_tokens.newest.as_deref(), Some("TOK_LATEST"));
+        assert_eq!(ch.sort_tokens.most_popular.as_deref(), Some("TOK_POPULAR"));
+        assert_eq!(ch.sort_tokens.oldest.as_deref(), Some("TOK_OLDEST"));
+
+        // Continuation payload lacks channelMetadataRenderer, so fallback_name populates video author.
+        let cont = json!({
+            "onResponseReceivedActions": [{
+                "reloadContinuationItemsCommand": {
+                    "continuationItems": [{
+                        "richItemRenderer": {
+                            "content": {
+                                "videoRenderer": {
+                                    "videoId": "pop12345678",
+                                    "title": { "simpleText": "Top Hit" },
+                                    "viewCountText": { "simpleText": "3.5M views" }
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+        let page = parse_channel_response(
+            &cont,
+            "UC_TEST_SORT",
+            Some("Yoga Studio"),
+            ChannelVideoSort::MostPopular,
+        );
+        assert_eq!(page.sort, ChannelVideoSort::MostPopular);
+        assert_eq!(page.name, "Yoga Studio");
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].author, "Yoga Studio");
+        assert_eq!(page.videos[0].view_count, Some(3_500_000));
     }
 
     #[test]

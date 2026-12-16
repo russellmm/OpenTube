@@ -111,6 +111,50 @@ pub struct ChannelSummary {
     pub description_snippet: Option<String>,
 }
 
+/// Sort order for videos on a channel's Videos tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelVideoSort {
+    #[default]
+    Newest,
+    MostPopular,
+    Oldest,
+}
+
+/// InnerTube chip continuation tokens for switching channel Videos tab sort order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelSortTokens {
+    #[serde(default)]
+    pub newest: Option<String>,
+    #[serde(default)]
+    pub most_popular: Option<String>,
+    #[serde(default)]
+    pub oldest: Option<String>,
+}
+
+impl ChannelSortTokens {
+    pub fn token_for(&self, sort: ChannelVideoSort) -> Option<&str> {
+        match sort {
+            ChannelVideoSort::Newest => self.newest.as_deref(),
+            ChannelVideoSort::MostPopular => self.most_popular.as_deref(),
+            ChannelVideoSort::Oldest => self.oldest.as_deref(),
+        }
+    }
+
+    pub fn merge_from(&mut self, other: ChannelSortTokens) {
+        if other.newest.is_some() {
+            self.newest = other.newest;
+        }
+        if other.most_popular.is_some() {
+            self.most_popular = other.most_popular;
+        }
+        if other.oldest.is_some() {
+            self.oldest = other.oldest;
+        }
+    }
+}
+
 /// Full channel metadata for the Channel view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +171,10 @@ pub struct ChannelDetails {
     pub banner_url: Option<String>,
     #[serde(default)]
     pub subscriber_count_text: Option<String>,
+    #[serde(default)]
+    pub sort: ChannelVideoSort,
+    #[serde(default)]
+    pub sort_tokens: ChannelSortTokens,
     #[serde(default)]
     pub videos: Vec<VideoSummary>,
     #[serde(default)]

@@ -4,7 +4,7 @@ A slim, private desktop YouTube client built in Rust for **Windows and Linux**, 
 
 ## Features Implemented (Through Phase 4)
 
-- **Subscriptions & Channels:** Unified subscription list with optional tags, concurrent **long-form `UULF` RSS refresh** (excludes YouTube Shorts), strict newest-first sorting, relative upload timestamps with exact-date tooltips, and per-channel recent video limit (`1–15`).
+- **Subscriptions & Channels:** Unified subscription list with optional tags, concurrent **long-form `UULF` RSS refresh** (excludes YouTube Shorts), strict newest-first sorting, relative upload timestamps with exact-date tooltips, per-channel recent video limit (`1–15`), and channel video sorting (**Newest**, **Most Popular**, **Oldest**) with pagination.
 - **Signed-Out & Signed-In Playback:** Direct adaptive video+audio playback up to 4K via YouTube's `IOS` InnerTube client + fresh `visitorData` (with `ANDROID_VR` / `WEB` support), synthesized W3C DASH MPD proxied through an authenticated `127.0.0.1` loopback server, played in vendored Apache-2.0 Shaka Player (`0.25x–2x` speed, resolution selector, captions, PiP, fullscreen, clickable description timestamps, keyboard shortcuts).
 - **Optional YouTube Account & Fallback Player:** Real-browser sign-in (isolated profile, zero automation flags), private headless `--remote-debugging-pipe` cookie capture (no TCP ports), Netscape `cookies.txt` import, Windows DPAPI / Linux Secret Service encryption, `SAPISIDHASH` request signing, remote watch-history clear, and an isolated Tauri child WebView YouTube Player Fallback.
 - **SponsorBlock & Distraction Free:** Privacy-preserving 4-hex-char SHA-256 hash-prefix segment skipping & seekbar markers, plus distraction-free toggles.
@@ -20,7 +20,7 @@ OpenTube uses a **Tauri v2** desktop shell backed by a UI-agnostic **Cargo works
 - `crates/ot-account` — Browser discovery, headless `--remote-debugging-pipe` (Win32 CRT fd 3/4 + Unix `dup2`), `cookies.txt`, Windows DPAPI / Linux Secret Service encryption, `SAPISIDHASH`.
 - `crates/ot-sponsorblock` — Privacy-preserving SHA-256 prefix SponsorBlock client.
 - `crates/ot-player-js` — Pure-Rust Boa JS sandbox with execution limits + on-disk player JS cache.
-- `crates/ot-innertube` — Focused InnerTube HTTP client (Search, Suggestions, Channels with `lockupViewModel` + signed-in `externalId`, Playlists, Watch/Player via `IOS`/`ANDROID_VR`/`WEB`, Watch History clear) + `UULF` long-form Atom RSS parser.
+- `crates/ot-innertube` — Focused InnerTube HTTP client (Search, Suggestions, Channels with `lockupViewModel` + signed-in `externalId` + **Newest / Most Popular / Oldest** sort chips, Playlists, Watch/Player via `IOS`/`ANDROID_VR`/`WEB`, Watch History clear) + `UULF` long-form Atom RSS parser.
 - `crates/ot-sabr` — UMP binary framing, pure-Rust `prost` SABR protobufs, MIME-grouped DASH MPD synthesis, and authenticated localhost media/caption proxy (`127.0.0.1:0`).
 - `crates/ot-cli` — Headless verification and management CLI for storage migration, account sign-in/CDP testing, and live YouTube/SponsorBlock smoke checks.
 - `apps/desktop/src-tauri` — Tauri v2 desktop host (`OpenTube.exe`), system tray, wake lock, isolated YouTube Player Fallback child WebView, and full IPC command surface.
@@ -48,6 +48,7 @@ cargo run -p opentube-desktop
 cargo run -p ot-cli -- account detect-browser
 cargo run -p ot-cli -- account test-cdp-pipe
 cargo run -p ot-cli -- storage import-file "path\to\subscriptions.db"
+cargo run -p ot-cli -- channel UC_x5XG1OV2P6uZZ5FSM9Ttw --sort popular
 cargo run -p ot-cli -- watch 5C_HPTJg5ek
 ```
 

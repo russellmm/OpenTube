@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use ot_account::AccountManager;
-use ot_domain::{ChannelDetails, PlaylistSummary, SearchResults, VideoDetails, VideoSummary};
+use ot_domain::{
+    ChannelDetails, ChannelVideoSort, PlaylistSummary, SearchResults, VideoDetails, VideoSummary,
+};
 
 use crate::error::{InnerTubeError, Result};
 use crate::parsers::{
@@ -279,29 +281,58 @@ impl InnerTubeClient {
             })
     }
 
-    /// Fetches a channel's metadata and Videos tab (supports `UC...` IDs or `@handles`).
+    /// Fetches a channel's metadata and Videos tab (supports `UC...` IDs or `@handles`)
+    /// with optional sort order (`Newest`, `MostPopular`, `Oldest`) and pagination continuation.
     pub async fn channel(
         &self,
         id_or_handle: &str,
+        sort: ChannelVideoSort,
         continuation: Option<&str>,
+        fallback_name: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<ChannelDetails> {
-        let browse_id = self.resolve_channel_id(id_or_handle, creds).await?;
-        let body = match continuation {
-            Some(tok) => json!({
+        if let Some(tok) = continuation {
+            let body = json!({
                 "context": self.base_context(),
                 "continuation": tok,
-            }),
-            None => json!({
-                "context": self.base_context(),
-                "browseId": browse_id,
-                // Params for the "Videos" tab on YouTube channel pages.
-                "params": "EgZ2aWRlb3PyBgQKAjoA",
-            }),
-        };
+            });
+            let json = self.post_innertube("browse", &body, creds).await?;
+            return Ok(parse_channel_response(&json, id_or_handle, fallback_name, sort));
+        }
+
+        let browse_id = self.resolve_channel_id(id_or_handle, creds).await?;
+        let body = json!({
+            "context": self.base_context(),
+            "browseId": browse_id,
+            // Params for the "Videos" tab on YouTube channel pages.
+            "params": "EgZ2aWRlb3PyBgQKAjoA",
+        });
 
         let json = self.post_innertube("browse", &body, creds).await?;
-        Ok(parse_channel_response(&json, &browse_id))
+        let mut details =
+            parse_channel_response(&json, &browse_id, fallback_name, ChannelVideoSort::Newest);
+
+        if sort != ChannelVideoSort::Newest {
+            if let Some(sort_token) = details.sort_tokens.token_for(sort).map(ToString::to_string) {
+                let sort_body = json!({
+                    "context": self.base_context(),
+                    "continuation": sort_token,
+                });
+                let sorted_json = self.post_innertube("browse", &sort_body, creds).await?;
+                let sorted = parse_channel_response(
+                    &sorted_json,
+                    &details.channel_id,
+                    Some(&details.name),
+                    sort,
+                );
+                details.videos = sorted.videos;
+                details.continuation = sorted.continuation;
+                details.sort = sort;
+                details.sort_tokens.merge_from(sorted.sort_tokens);
+            }
+        }
+
+        Ok(details)
     }
 
     /// Fetches a YouTube playlist by ID (`PL...`, `UU...`, etc.).

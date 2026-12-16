@@ -436,48 +436,149 @@
   // Channel View
   // ---------------------------------------------------------------------------
 
-  async function renderChannel(idOrHandle) {
+  async function renderChannel(idOrHandle, sort = "newest") {
     mainEl.innerHTML = `<div class="status-banner">Loading channel...</div>`;
     try {
-      const ch = await invoke("get_channel", { idOrHandle, continuation: null });
+      const ch = await invoke("get_channel", {
+        idOrHandle,
+        sort,
+        continuation: null,
+        channelName: null,
+      });
       state.channel = ch;
       state.subscriptions = await invoke("list_subscriptions");
-      const isSubbed = state.subscriptions.some((s) => s.channelId === ch.channelId);
-
-      mainEl.innerHTML = `
-        <div class="view-header">
-          <div>
-            <h1>${escapeHtml(ch.name)}</h1>
-            <div class="video-meta">
-              ${ch.handle ? `<span>${escapeHtml(ch.handle)}</span>` : ""}
-              ${!state.settings?.hideChannelSubscriptions && ch.subscriberCountText ? `<span>${escapeHtml(ch.subscriberCountText)}</span>` : ""}
-            </div>
-          </div>
-          <button id="btn-sub-toggle" class="${isSubbed ? "btn-danger" : "btn-primary"}">
-            ${isSubbed ? "Unsubscribe" : "Subscribe"}
-          </button>
-        </div>
-        <div id="channel-videos">${renderVideoGrid(ch.videos)}</div>
-      `;
-
-      bindGridClicks(document.getElementById("channel-videos"));
-      document.getElementById("btn-sub-toggle").onclick = async () => {
-        if (isSubbed) {
-          if (!confirmUnsubscribe(ch.name)) return;
-          await invoke("unsubscribe_channel", { channelId: ch.channelId });
-          toast(`Unsubscribed from ${ch.name}`);
-        } else {
-          await invoke("subscribe_channel", {
-            channelId: ch.channelId,
-            name: ch.name,
-            thumbnailUrl: ch.avatarUrl || null,
-          });
-          toast(`Subscribed to ${ch.name}`);
-        }
-        renderChannel(ch.channelId);
-      };
+      paintChannelView();
     } catch (err) {
       mainEl.innerHTML = `<div class="status-banner">Failed to load channel: ${escapeHtml(err)}</div>`;
+    }
+  }
+
+  function paintChannelView() {
+    const ch = state.channel;
+    if (!ch) return;
+    const isSubbed = state.subscriptions.some((s) => s.channelId === ch.channelId);
+    const currentSort = ch.sort || "newest";
+    const metaBits = [];
+    if (ch.handle) metaBits.push(`<span>${escapeHtml(ch.handle)}</span>`);
+    if (!state.settings?.hideChannelSubscriptions && ch.subscriberCountText) {
+      metaBits.push(`<span>${escapeHtml(ch.subscriberCountText)}</span>`);
+    }
+
+    mainEl.innerHTML = `
+      <div class="view-header">
+        <div class="channel-header-info">
+          ${ch.avatarUrl ? `<img class="channel-avatar" src="${escapeHtml(ch.avatarUrl)}" alt="" />` : ""}
+          <div>
+            <h1>${escapeHtml(ch.name)}</h1>
+            <div class="video-meta">${metaBits.join(' <span class="meta-dot">•</span> ')}</div>
+          </div>
+        </div>
+        <button id="btn-sub-toggle" class="${isSubbed ? "btn-danger" : "btn-primary"}">
+          ${isSubbed ? "Unsubscribe" : "Subscribe"}
+        </button>
+      </div>
+      <div class="channel-controls-bar">
+        <span class="channel-tab-title">Videos</span>
+        <div class="channel-sort-control">
+          <label for="sel-channel-sort" class="sort-label">⇅ Sort By</label>
+          <select id="sel-channel-sort" class="sort-select">
+            <option value="newest" ${currentSort === "newest" ? "selected" : ""}>Newest</option>
+            <option value="mostPopular" ${currentSort === "mostPopular" ? "selected" : ""}>Most Popular</option>
+            <option value="oldest" ${currentSort === "oldest" ? "selected" : ""}>Oldest</option>
+          </select>
+        </div>
+      </div>
+      <div id="channel-videos"></div>
+    `;
+
+    paintChannelVideos();
+
+    document.getElementById("btn-sub-toggle").onclick = async () => {
+      if (isSubbed) {
+        if (!confirmUnsubscribe(ch.name)) return;
+        state.subscriptions = await invoke("unsubscribe_channel", { channelId: ch.channelId });
+        toast(`Unsubscribed from ${ch.name}`);
+      } else {
+        state.subscriptions = await invoke("subscribe_channel", {
+          channelId: ch.channelId,
+          name: ch.name,
+          thumbnailUrl: ch.avatarUrl || null,
+        });
+        toast(`Subscribed to ${ch.name}`);
+      }
+      paintChannelView();
+    };
+
+    const sortSel = document.getElementById("sel-channel-sort");
+    sortSel.onchange = async () => {
+      const nextSort = sortSel.value;
+      const container = document.getElementById("channel-videos");
+      sortSel.disabled = true;
+      container.innerHTML = `<div class="status-banner">Sorting videos...</div>`;
+
+      try {
+        const token = ch.sortTokens?.[nextSort] || null;
+        const page = await invoke("get_channel", {
+          idOrHandle: ch.channelId,
+          sort: nextSort,
+          continuation: token,
+          channelName: ch.name,
+        });
+
+        ch.sort = nextSort;
+        ch.videos = page.videos || [];
+        ch.continuation = page.continuation || null;
+        if (page.sortTokens) {
+          ch.sortTokens = {
+            newest: page.sortTokens.newest || ch.sortTokens?.newest || null,
+            mostPopular: page.sortTokens.mostPopular || ch.sortTokens?.mostPopular || null,
+            oldest: page.sortTokens.oldest || ch.sortTokens?.oldest || null,
+          };
+        }
+        paintChannelVideos();
+      } catch (err) {
+        toast(`Failed to sort channel videos: ${err}`);
+        sortSel.value = ch.sort || "newest";
+        paintChannelVideos();
+      } finally {
+        sortSel.disabled = false;
+      }
+    };
+  }
+
+  function paintChannelVideos() {
+    const ch = state.channel;
+    const container = document.getElementById("channel-videos");
+    if (!ch || !container) return;
+
+    let html = renderVideoGrid(ch.videos);
+    if (ch.continuation) {
+      html += `<div class="btn-row" style="justify-content:center;margin-top:20px"><button id="btn-load-more-channel" class="btn">Load More Videos</button></div>`;
+    }
+    container.innerHTML = html;
+    bindGridClicks(container);
+
+    const moreBtn = document.getElementById("btn-load-more-channel");
+    if (moreBtn) {
+      moreBtn.onclick = async () => {
+        moreBtn.disabled = true;
+        moreBtn.textContent = "Loading...";
+        try {
+          const next = await invoke("get_channel", {
+            idOrHandle: ch.channelId,
+            sort: ch.sort || "newest",
+            continuation: ch.continuation,
+            channelName: ch.name,
+          });
+          ch.videos = [...ch.videos, ...(next.videos || [])];
+          ch.continuation = next.continuation || null;
+          paintChannelVideos();
+        } catch (err) {
+          toast(`Failed to load more videos: ${err}`);
+          moreBtn.disabled = false;
+          moreBtn.textContent = "Load More Videos";
+        }
+      };
     }
   }
 

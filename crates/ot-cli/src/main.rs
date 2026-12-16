@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use ot_account::cdp_pipe::read_profile_cookies;
 use ot_account::{find_browser, AccountManager};
-use ot_domain::{SearchItem, SponsorCategory};
+use ot_domain::{ChannelVideoSort, SearchItem, SponsorCategory};
 use ot_innertube::{AccountCredentials, InnerTubeClient};
 use ot_sabr::{MediaProxyServer, RegisteredSession};
 use ot_sponsorblock::SponsorBlockClient;
@@ -60,7 +60,7 @@ Usage:
 
   ot-cli search <query> [--data-dir <dir>]
   ot-cli rss <channel-id>
-  ot-cli channel <channel-id-or-handle> [--data-dir <dir>]
+  ot-cli channel <channel-id-or-handle> [--sort newest|popular|oldest] [--data-dir <dir>]
   ot-cli watch <video-id> [--data-dir <dir>]
   ot-cli sponsorblock <video-id>"
     );
@@ -312,21 +312,41 @@ async fn handle_channel(args: &[String]) -> Result<(), String> {
     let target = args
         .first()
         .ok_or_else(|| "Missing <channel-id-or-handle> argument".to_string())?;
+    let sort = match parse_flag_value(args, "--sort")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("newest") | Some("latest") => ChannelVideoSort::Newest,
+        Some("popular") | Some("most_popular") | Some("mostpopular") => {
+            ChannelVideoSort::MostPopular
+        }
+        Some("oldest") => ChannelVideoSort::Oldest,
+        Some(other) => {
+            return Err(format!(
+                "Invalid --sort value '{other}'. Expected: newest | popular | oldest"
+            ));
+        }
+    };
     let creds = load_creds(args);
     let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
     let ch = client
-        .channel(target, None, &creds)
+        .channel(target, sort, None, None, &creds)
         .await
         .map_err(|e| e.to_string())?;
     println!(
-        "Channel: {} ({}) | subs={:?} | videos={}",
+        "Channel: {} ({}) | sort={:?} | subs={:?} | videos={}",
         ch.name,
         ch.channel_id,
+        ch.sort,
         ch.subscriber_count_text,
         ch.videos.len()
     );
     for v in ch.videos.iter().take(5) {
-        println!("  {} — {} ({}s)", v.video_id, v.title, v.length_seconds);
+        println!(
+            "  {} — {} ({}s, views={:?}, uploaded={:?})",
+            v.video_id, v.title, v.length_seconds, v.view_count, v.published_text
+        );
     }
     Ok(())
 }
