@@ -4,6 +4,8 @@ members = [
     "crates/ot-domain",
     "crates/ot-ipc",
     "crates/ot-storage",
+    "crates/ot-account",
+    "crates/ot-cli",
 ]
 
 [workspace.package]
@@ -14,12 +16,15 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 ot-domain = { path = "crates/ot-domain" }
 ot-ipc = { path = "crates/ot-ipc" }
+ot-storage = { path = "crates/ot-storage" }
+ot-account = { path = "crates/ot-account" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
+sha1 = "0.10"
 tempfile = "3"
 
 [workspace.lints.rust]

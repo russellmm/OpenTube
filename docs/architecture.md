@@ -36,8 +36,8 @@ OpenTube is dual-licensed under **MIT OR Apache-2.0**:
 
 | Phase | Crates / Apps | Responsibility |
 | --- | --- | --- |
-| Phase 1 (Current) | `ot-domain`, `ot-ipc`, `ot-storage` | Pure domain models, IPC DTOs, SQLite WAL store, FreeTube `.db` & OPML import/export |
-| Phase 2 | `ot-account`, `ot-cli` | Chromium discovery, Win32/Unix CDP pipe (`fd 3`/`fd 4`), `cookies.txt`, DPAPI/Secret Service, `SAPISIDHASH` |
+| Phase 1 (Done) | `ot-domain`, `ot-ipc`, `ot-storage` | Pure domain models, IPC DTOs, SQLite WAL store, FreeTube `.db` & OPML import/export |
+| Phase 2 (Done) | `ot-account`, `ot-cli` | Chromium discovery, Win32/Unix CDP pipe (`fd 3`/`fd 4`), `cookies.txt`, DPAPI/Secret Service, `SAPISIDHASH` |
 | Phase 3 | `ot-innertube`, `ot-player-js`, `ot-sabr`, `ot-sponsorblock` | InnerTube API, QuickJS deciphering, SABR/UMP + loopback media proxy, SponsorBlock |
 | Phase 4 | `apps/desktop/src-tauri` | Tauri v2 desktop host, BotGuard PO-token worker, playback vertical slice, YouTube fallback WebView |
 | Phase 5 | `apps/desktop/ui-wasm`, `apps/desktop/frontend` | Full Rust WASM UI across all views & settings |

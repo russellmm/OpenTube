@@ -1,0 +1,13 @@
+[package]
+name = "ot-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ot-account.workspace = true
+ot-storage.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

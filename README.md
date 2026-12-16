@@ -9,8 +9,9 @@ OpenTube uses a **Tauri v2** desktop shell backed by a UI-agnostic **Cargo works
 - `crates/ot-domain` — Pure domain types (settings, subscriptions, playlists, history, media, account status).
 - `crates/ot-ipc` — Typed command/event DTOs shared between the desktop host and UI.
 - `crates/ot-storage` — Embedded SQLite store (WAL mode) + one-shot FreeTube NeDB (`.db`) importer and OPML import/export.
-- *Planned Phases 2–5:*
-  - `crates/ot-account` — Real-browser sign-in, headless `--remote-debugging-pipe` cookie capture, `cookies.txt` import, OS secure storage (Windows DPAPI / Linux Secret Service), `SAPISIDHASH`.
+- `crates/ot-account` — Real-browser sign-in, headless `--remote-debugging-pipe` (fd 3/4) cookie capture, `cookies.txt` import, OS secure storage (Windows DPAPI / Linux Secret Service), `SAPISIDHASH` signing.
+- `crates/ot-cli` — Headless verification and management CLI for storage migration and account sign-in/CDP testing.
+- *Planned Phases 3–5:*
   - `crates/ot-innertube` — Focused InnerTube HTTP client + RSS feed fetcher.
   - `crates/ot-player-js` — Embedded QuickJS (`rquickjs`) sandbox for stream URL signature/`n` deciphering.
   - `crates/ot-sabr` — SABR/UMP protobuf framing and authenticated localhost media/DASH proxy.
