@@ -41,7 +41,8 @@ When enabled in **Settings → YouTube Account → Use YouTube's player when Ope
 
 - Mounts an isolated Tauri v2 child WebView (`ytfallback`) directly over the watch page's player container using its own profile directory (`<data_dir>/ytfallback-profile`).
 - `ytfallback` has **zero Tauri IPC capability grants** (`capabilities/default.json` grants access only to `main`).
-- Injects `SOCS=CAI`, `CONSENT=YES+`, and CSS hiding YouTube chrome so `#movie_player` fills the player area cleanly.
+- Before navigating to the video, clears prior session browsing data (`clear_all_browsing_data()`), sets consent cookies (`SOCS=CAI`, `CONSENT=YES+`) natively via `Webview::set_cookie`, and—only when the user has signed in and enabled their account—injects active decrypted `youtube.com` cookies (preserving `HttpOnly`, `Secure`, `Domain`, and `Path`).
+- Injects CSS hiding YouTube chrome so `#movie_player` fills the player area cleanly.
 - Restricts navigation to `https://www.youtube.com/watch?`; clicking other links opens them in the user's normal system browser instead.
 
 ## CLI Diagnostics

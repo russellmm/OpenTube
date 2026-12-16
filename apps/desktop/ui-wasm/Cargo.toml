@@ -1,0 +1,54 @@
+[workspace]
+
+[package]
+name = "ot-ui-wasm"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Clean-room Rust WASM frontend for OpenTube desktop application"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ot-domain = { path = "../../../crates/ot-domain" }
+ot-ipc = { path = "../../../crates/ot-ipc" }
+
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+web-sys = { version = "0.3", features = [
+    "CssStyleDeclaration",
+    "Document",
+    "DomRect",
+    "DomTokenList",
+    "Element",
+    "Event",
+    "EventTarget",
+    "HtmlButtonElement",
+    "HtmlCollection",
+    "HtmlElement",
+    "HtmlFormElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlSelectElement",
+    "HtmlTextAreaElement",
+    "HtmlVideoElement",
+    "KeyboardEvent",
+    "MediaQueryList",
+    "MouseEvent",
+    "Node",
+    "NodeList",
+    "TextTrack",
+    "TextTrackList",
+    "TextTrackMode",
+    "Window",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

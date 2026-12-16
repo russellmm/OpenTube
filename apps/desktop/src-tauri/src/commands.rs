@@ -138,6 +138,19 @@ pub fn unsubscribe_channel(
 }
 
 #[tauri::command]
+pub fn update_subscription_tags(
+    state: State<'_, AppState>,
+    channel_id: String,
+    tags: Vec<String>,
+) -> Result<Vec<Subscription>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .update_subscription_tags(&channel_id, &tags)
+        .map_err(|e| e.to_string())?;
+    store.list_subscriptions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn refresh_subscriptions(
     state: State<'_, AppState>,
     force: bool,
@@ -582,6 +595,18 @@ pub fn update_watch_progress(
 }
 
 #[tauri::command]
+pub fn remove_history_item(
+    state: State<'_, AppState>,
+    video_id: String,
+) -> Result<Vec<HistoryEntry>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .delete_history_entry(&video_id)
+        .map_err(|e| e.to_string())?;
+    store.list_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn clear_history(state: State<'_, AppState>) -> Result<(), String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.clear_history().map_err(|e| e.to_string())
@@ -624,6 +649,20 @@ pub fn create_playlist(
             last_updated_at: now,
             videos: Vec::new(),
         })
+        .map_err(|e| e.to_string())?;
+    store.list_playlists().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    name: String,
+    description: String,
+) -> Result<Vec<UserPlaylist>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .rename_playlist(&playlist_id, &name, &description)
         .map_err(|e| e.to_string())?;
     store.list_playlists().map_err(|e| e.to_string())
 }
@@ -868,6 +907,110 @@ pub async fn export_opml_dialog(
     let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
     std::fs::write(&path, xml).map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+#[tauri::command]
+pub async fn export_backup_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let json = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        let backup = store.export_backup().map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&backup).map_err(|e| e.to_string())?
+    };
+
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Export Full OpenTube Backup (.json)")
+        .set_file_name("opentube-backup.json")
+        .add_filter("OpenTube JSON Backup", &["json"])
+        .blocking_save_file();
+
+    let Some(file) = picked else {
+        return Ok(false);
+    };
+    let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn pick_screenshot_folder_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Select default folder for OpenTube screenshots")
+        .blocking_pick_folder();
+    match picked {
+        Some(f) => {
+            let path = f.into_path().map_err(|e| e.to_string())?;
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn save_screenshot_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    suggested_filename: String,
+    extension: String,
+    bytes: Vec<u8>,
+) -> Result<Option<String>, String> {
+    let settings = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.load_settings().unwrap_or_default()
+    };
+
+    let ext = match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        _ => "png",
+    };
+
+    let safe_name: String = suggested_filename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let final_name = if safe_name.ends_with(&format!(".{ext}")) {
+        safe_name
+    } else {
+        format!("{safe_name}.{ext}")
+    };
+
+    if settings.screenshot_mode == ot_domain::ScreenshotMode::DefaultFolder
+        && !settings.screenshot_folder_path.trim().is_empty()
+    {
+        let dir = PathBuf::from(settings.screenshot_folder_path.trim());
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let dest = dir.join(&final_name);
+        std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+        return Ok(Some(dest.to_string_lossy().into_owned()));
+    }
+
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Save Video Screenshot")
+        .set_file_name(&final_name)
+        .add_filter("Image", &[ext])
+        .blocking_save_file();
+
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let dest = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(Some(dest.to_string_lossy().into_owned()))
 }
 
 // =============================================================================

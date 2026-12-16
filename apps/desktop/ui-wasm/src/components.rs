@@ -1,0 +1,457 @@
+//! Shared UI components: Video Grid/List cards, context menu, Keyboard Shortcuts modal,
+//! and Add-to-Playlist modal.
+
+use std::collections::HashMap;
+
+use wasm_bindgen_futures::spawn_local;
+use web_sys::Element;
+
+use ot_domain::{ChannelVideoSort, PlaylistVideo, VideoSummary, VideoViewType};
+
+use crate::dom;
+use crate::fmt::{
+    escape_html, format_duration, format_exact_date, format_relative_time, format_views,
+    now_millis, thumbnail_url_for,
+};
+use crate::state::{AppStore, Route};
+use crate::tauri_ipc;
+use crate::views::navigate;
+
+pub struct VideoCardOptions<'a> {
+    pub progress_map: Option<&'a HashMap<String, f64>>,
+    pub remove_attr: Option<&'a str>,
+    pub remove_label: &'a str,
+}
+
+impl Default for VideoCardOptions<'_> {
+    fn default() -> Self {
+        Self {
+            progress_map: None,
+            remove_attr: None,
+            remove_label: "Remove",
+        }
+    }
+}
+
+pub fn render_video_collection(
+    store: &AppStore,
+    videos: &[VideoSummary],
+    opts: &VideoCardOptions<'_>,
+) -> String {
+    if videos.is_empty() {
+        return r#"<div class="empty-state">No videos to display.</div>"#.to_string();
+    }
+    let s = store.borrow().settings.clone();
+    let is_list = s.list_type == VideoViewType::List;
+    let blur_class = if s.blur_thumbnails { " thumb-blurred" } else { "" };
+    let container_class = if is_list { "video-list" } else { "video-grid" };
+
+    let mut html = format!("<div class=\"{container_class}\">");
+    for v in videos {
+        let dur = format_duration(v.length_seconds);
+        let thumb = thumbnail_url_for(&v.video_id, v.thumbnail_url.as_deref(), &s.thumbnail_preference);
+        let progress = opts.progress_map.and_then(|m| m.get(&v.video_id).copied());
+        let pct = match progress {
+            Some(p) if v.length_seconds > 0 && p > 0.0 => {
+                ((p / v.length_seconds as f64) * 100.0).round().clamp(1.0, 100.0) as u32
+            }
+            _ => 0,
+        };
+        let resume_attr = match progress {
+            Some(p) if p > 5.0 => format!(" data-start-time=\"{}\"", p.floor() as u64),
+            _ => String::new(),
+        };
+
+        let uploaded = v
+            .published_text
+            .clone()
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| v.published.map(format_relative_time).unwrap_or_default());
+
+        let mut meta_parts = Vec::new();
+        meta_parts.push(format!(
+            "<a class=\"channel-link\" data-channel-id=\"{}\">{}</a>",
+            escape_html(&v.author_id),
+            escape_html(&v.author)
+        ));
+        if !s.hide_video_views {
+            if let Some(views) = v.view_count {
+                meta_parts.push(format!("<span>{}</span>", escape_html(&format_views(views))));
+            }
+        }
+        if !uploaded.is_empty() {
+            let exact = v.published.map(format_exact_date).unwrap_or_default();
+            if exact.is_empty() {
+                meta_parts.push(format!("<span>{}</span>", escape_html(&uploaded)));
+            } else {
+                meta_parts.push(format!(
+                    "<span title=\"{}\">{}</span>",
+                    escape_html(&exact),
+                    escape_html(&uploaded)
+                ));
+            }
+        }
+
+        let remove_btn = if let Some(attr) = opts.remove_attr {
+            format!(
+                "<button type=\"button\" class=\"card-remove-btn\" {attr}=\"{}\" title=\"{}\">✕</button>",
+                escape_html(&v.video_id),
+                escape_html(opts.remove_label)
+            )
+        } else {
+            String::new()
+        };
+
+        let card_class = if is_list {
+            "video-card video-card-list"
+        } else {
+            "video-card"
+        };
+
+        html.push_str(&format!(
+            r#"<article class="{card_class}" data-watch-id="{vid}" data-video-title="{title}" data-video-author="{author}" data-video-author-id="{aid}" data-video-len="{len}"{resume_attr}>
+  <div class="thumb-wrap{blur_class}">
+    <img src="{thumb}" alt="" loading="lazy" />
+    {dur_badge}
+    {prog_strip}
+  </div>
+  <div class="video-card-body">
+    <div class="video-title-row">
+      <div class="video-title">{title}</div>
+      {remove_btn}
+    </div>
+    <div class="video-meta">{meta}</div>
+  </div>
+</article>"#,
+            vid = escape_html(&v.video_id),
+            title = escape_html(&v.title),
+            author = escape_html(&v.author),
+            aid = escape_html(&v.author_id),
+            len = v.length_seconds,
+            thumb = escape_html(&thumb),
+            dur_badge = if dur.is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"duration-badge\">{}</span>", escape_html(&dur))
+            },
+            prog_strip = if pct > 0 {
+                format!("<div class=\"progress-strip\"><div style=\"width:{pct}%\"></div></div>")
+            } else {
+                String::new()
+            },
+            meta = meta_parts.join(" <span class=\"meta-dot\">•</span> "),
+        ));
+    }
+    html.push_str("</div>");
+    html
+}
+
+/// Binds click (watch, channel) and right-click context menu handlers inside `container`.
+pub fn bind_video_cards(store: &AppStore, container: &Element) {
+    for el in dom::query_all(container, "[data-channel-id]") {
+        let st = store.clone();
+        let el_c = el.clone();
+        dom::on_click(&el, move |ev| {
+            ev.stop_propagation();
+            if let Some(id) = el_c.get_attribute("data-channel-id") {
+                if !id.is_empty() {
+                    navigate(
+                        &st,
+                        Route::Channel {
+                            id_or_handle: id,
+                            sort: ChannelVideoSort::Newest,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    for el in dom::query_all(container, "[data-watch-id]") {
+        let st = store.clone();
+        let el_c = el.clone();
+        dom::on_click(&el, move |_| {
+            if let Some(id) = el_c.get_attribute("data-watch-id") {
+                let start = el_c
+                    .get_attribute("data-start-time")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                navigate(
+                    &st,
+                    Route::Watch {
+                        video_id: id,
+                        start_time: start,
+                    },
+                );
+            }
+        });
+
+        let st_ctx = store.clone();
+        let el_ctx = el.clone();
+        dom::on_contextmenu(&el, move |ev| {
+            ev.prevent_default();
+            let Some(vid) = el_ctx.get_attribute("data-watch-id") else {
+                return;
+            };
+            let title = el_ctx.get_attribute("data-video-title").unwrap_or_default();
+            let author = el_ctx.get_attribute("data-video-author").unwrap_or_default();
+            let author_id = el_ctx
+                .get_attribute("data-video-author-id")
+                .unwrap_or_default();
+            let len = el_ctx
+                .get_attribute("data-video-len")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            show_video_context_menu(
+                &st_ctx,
+                ev.client_x(),
+                ev.client_y(),
+                vid,
+                title,
+                author,
+                author_id,
+                len,
+            );
+        });
+    }
+}
+
+pub fn hide_context_menu() {
+    if let Some(el) = dom::by_id("context-menu") {
+        let _ = el.class_list().add_1("hidden");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_video_context_menu(
+    store: &AppStore,
+    x: i32,
+    y: i32,
+    video_id: String,
+    title: String,
+    author: String,
+    author_id: String,
+    length_seconds: i64,
+) {
+    let Some(menu) = dom::by_id_html("context-menu") else {
+        return;
+    };
+    let yt_url = format!("https://www.youtube.com/watch?v={video_id}");
+    menu.set_inner_html(
+        r#"<button type="button" class="ctx-item" id="ctx-copy-link">📋 Copy YouTube Link</button>
+<button type="button" class="ctx-item" id="ctx-open-browser">🌐 Open in Browser</button>
+<button type="button" class="ctx-item" id="ctx-add-playlist">📑 Add to Playlist...</button>
+<button type="button" class="ctx-item" id="ctx-open-channel">👤 Open Channel</button>"#,
+    );
+
+    let style = menu.style();
+    let _ = style.set_property("left", &format!("{x}px"));
+    let _ = style.set_property("top", &format!("{y}px"));
+    let _ = menu.class_list().remove_1("hidden");
+
+    let url_copy = yt_url.clone();
+    dom::on_click_id("ctx-copy-link", move |_| {
+        hide_context_menu();
+        let u = url_copy.clone();
+        spawn_local(async move {
+            match tauri_ipc::copy_text(&u).await {
+                Ok(()) => dom::toast("Copied YouTube URL to clipboard."),
+                Err(e) => dom::toast(&format!("Copy failed: {e}")),
+            }
+        });
+    });
+
+    let url_open = yt_url;
+    dom::on_click_id("ctx-open-browser", move |_| {
+        hide_context_menu();
+        let u = url_open.clone();
+        spawn_local(async move {
+            if let Err(e) = tauri_ipc::open_external_url(&u).await {
+                dom::toast(&format!("Could not open URL: {e}"));
+            }
+        });
+    });
+
+    let st_pl = store.clone();
+    let vid_pl = video_id;
+    let title_pl = title;
+    let author_pl = author;
+    let aid_pl = author_id.clone();
+    dom::on_click_id("ctx-add-playlist", move |_| {
+        hide_context_menu();
+        show_playlist_picker_modal(
+            &st_pl,
+            PlaylistVideo {
+                playlist_item_id: format!("{}-{}", vid_pl, now_millis()),
+                video_id: vid_pl.clone(),
+                title: title_pl.clone(),
+                author: author_pl.clone(),
+                author_id: aid_pl.clone(),
+                length_seconds,
+                published: None,
+                time_added: now_millis(),
+            },
+        );
+    });
+
+    let st_ch = store.clone();
+    dom::on_click_id("ctx-open-channel", move |_| {
+        hide_context_menu();
+        if !author_id.is_empty() {
+            navigate(
+                &st_ch,
+                Route::Channel {
+                    id_or_handle: author_id.clone(),
+                    sort: ChannelVideoSort::Newest,
+                },
+            );
+        }
+    });
+}
+
+pub fn close_modal() {
+    if let Some(modal) = dom::by_id("modal-overlay") {
+        let _ = modal.class_list().add_1("hidden");
+        modal.set_inner_html("");
+    }
+}
+
+pub fn show_shortcuts_modal() {
+    let Some(modal) = dom::by_id("modal-overlay") else {
+        return;
+    };
+    modal.set_inner_html(
+        r#"<div class="modal-card">
+  <div class="modal-header">
+    <h2>Keyboard Shortcuts</h2>
+    <button type="button" id="btn-close-modal" class="icon-btn">✕</button>
+  </div>
+  <table class="shortcuts-table">
+    <tbody>
+      <tr><td><kbd>Space</kbd> / <kbd>K</kbd></td><td>Play / Pause video</td></tr>
+      <tr><td><kbd>J</kbd> / <kbd>L</kbd></td><td>Seek backward / forward 10 seconds</td></tr>
+      <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Seek backward / forward by configured skip interval</td></tr>
+      <tr><td><kbd>M</kbd></td><td>Mute / Unmute audio</td></tr>
+      <tr><td><kbd>F</kbd></td><td>Toggle Fullscreen</td></tr>
+      <tr><td><kbd>T</kbd></td><td>Toggle Full-Window Theater Mode</td></tr>
+      <tr><td><kbd>C</kbd></td><td>Toggle Captions</td></tr>
+      <tr><td><kbd>&lt;</kbd> / <kbd>&gt;</kbd></td><td>Decrease / Increase playback speed (0.25x steps)</td></tr>
+      <tr><td><kbd>/</kbd></td><td>Focus Search bar</td></tr>
+      <tr><td><kbd>Alt+←</kbd> / <kbd>Alt+→</kbd></td><td>Navigate Back / Forward</td></tr>
+      <tr><td><kbd>?</kbd></td><td>Show / Hide Keyboard Shortcuts</td></tr>
+      <tr><td><kbd>Esc</kbd></td><td>Close modals or menus</td></tr>
+    </tbody>
+  </table>
+</div>"#,
+    );
+    let _ = modal.class_list().remove_1("hidden");
+    dom::on_click_id("btn-close-modal", |_| close_modal());
+}
+
+pub fn show_playlist_picker_modal(store: &AppStore, video: PlaylistVideo) {
+    let st = store.clone();
+    spawn_local(async move {
+        let playlists = match tauri_ipc::list_playlists().await {
+            Ok(p) => {
+                st.borrow_mut().playlists = p.clone();
+                p
+            }
+            Err(e) => {
+                dom::toast(&format!("Could not load playlists: {e}"));
+                return;
+            }
+        };
+
+        let Some(modal) = dom::by_id("modal-overlay") else {
+            return;
+        };
+
+        let items_html: String = playlists
+            .iter()
+            .map(|pl| {
+                format!(
+                    r#"<button type="button" class="playlist-pick-item" data-pick-pl="{id}">
+  <span>{name}</span>
+  <span class="video-meta">{cnt} video(s)</span>
+</button>"#,
+                    id = escape_html(&pl.id),
+                    name = escape_html(&pl.name),
+                    cnt = pl.videos.len()
+                )
+            })
+            .collect();
+
+        modal.set_inner_html(&format!(
+            r#"<div class="modal-card">
+  <div class="modal-header">
+    <h2>Add to Playlist</h2>
+    <button type="button" id="btn-close-modal" class="icon-btn">✕</button>
+  </div>
+  <p class="video-meta" style="margin:0 0 12px">{title}</p>
+  <div id="pl-pick-list" class="pl-pick-list">{items_html}</div>
+  <div class="btn-row" style="margin-top:14px">
+    <input id="inp-quick-pl-name" type="text" placeholder="Or create new playlist..." style="flex:1" />
+    <button type="button" id="btn-quick-pl-create" class="btn-primary">Create &amp; Add</button>
+  </div>
+</div>"#,
+            title = escape_html(&video.title)
+        ));
+        let _ = modal.class_list().remove_1("hidden");
+        dom::on_click_id("btn-close-modal", |_| close_modal());
+
+        if let Some(list_el) = dom::by_id("pl-pick-list") {
+            for btn in dom::query_all(&list_el, "[data-pick-pl]") {
+                let vid_c = video.clone();
+                let st_c = st.clone();
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |_| {
+                    if let Some(pid) = btn_c.get_attribute("data-pick-pl") {
+                        let vid = vid_c.clone();
+                        let store_in = st_c.clone();
+                        spawn_local(async move {
+                            match tauri_ipc::add_video_to_playlist(&pid, &vid).await {
+                                Ok(updated) => {
+                                    store_in.borrow_mut().playlists = updated;
+                                    close_modal();
+                                    dom::toast("Added video to playlist.");
+                                }
+                                Err(e) => dom::toast(&format!("Failed to add video: {e}")),
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
+        let vid_new = video;
+        let st_new = st;
+        dom::on_click_id("btn-quick-pl-create", move |_| {
+            let name = dom::by_id_input("inp-quick-pl-name")
+                .map(|i| i.value().trim().to_string())
+                .unwrap_or_default();
+            if name.is_empty() {
+                return;
+            }
+            let vid = vid_new.clone();
+            let store_in = st_new.clone();
+            spawn_local(async move {
+                match tauri_ipc::create_playlist(&name, "").await {
+                    Ok(pls) => {
+                        if let Some(created) = pls.iter().find(|p| p.name == name) {
+                            let pid = created.id.clone();
+                            match tauri_ipc::add_video_to_playlist(&pid, &vid).await {
+                                Ok(updated) => {
+                                    store_in.borrow_mut().playlists = updated;
+                                    close_modal();
+                                    dom::toast(&format!("Created \"{name}\" and added video."));
+                                }
+                                Err(e) => dom::toast(&format!("Failed to add video: {e}")),
+                            }
+                        }
+                    }
+                    Err(e) => dom::toast(&format!("Could not create playlist: {e}")),
+                }
+            });
+        });
+    });
+}

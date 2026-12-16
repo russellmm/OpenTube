@@ -40,5 +40,5 @@ OpenTube is dual-licensed under **MIT OR Apache-2.0**:
 | Phase 2 (Done) | `ot-account`, `ot-cli` | Chromium discovery, Win32/Unix CDP pipe (`fd 3`/`fd 4`), `cookies.txt`, DPAPI/Secret Service, `SAPISIDHASH` |
 | Phase 3 (Done) | `ot-innertube`, `ot-player-js`, `ot-sabr`, `ot-sponsorblock` | InnerTube API + `UULF` RSS, Boa JS sandbox, SABR/UMP + MIME-grouped DASH + loopback media proxy, SponsorBlock |
 | Phase 4 (Done) | `apps/desktop/src-tauri`, `apps/desktop/frontend` | Tauri v2 desktop host (`OpenTube.exe`), adaptive Shaka DASH playback, tray, wake lock, Subscription settings, YouTube fallback WebView |
-| Phase 5 | `apps/desktop/ui-wasm`, `apps/desktop/frontend` | Full Rust WASM UI across all views & settings + signed-in cookie injection into fallback WebView + optional BotGuard/SABR secondary engine |
-| Phase 6 | Packaging & QA | Windows MSI/portable & Linux AppImage/deb, Linux WebKitGTK verification, security audit, parity sign-off |
+| Phase 5 (Done) | `apps/desktop/ui-wasm`, `apps/desktop/frontend`, `apps/desktop/src-tauri` | Full Rust WASM UI (`ot-ui-wasm`) across all views & all 10 Settings panels, Audio-Only/Theater/Screenshots/SponsorBlock colors, native `Webview::set_cookie` fallback cookie injection |
+| Phase 6 (In Progress) | Packaging & QA | Windows release/portable & Linux packaging scripts, security audit, parity sign-off |

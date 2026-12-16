@@ -1,0 +1,387 @@
+//! OpenTube Rust WASM desktop frontend entry point (`ot-ui-wasm`).
+
+mod components;
+mod dom;
+mod fmt;
+mod state;
+mod tauri_ipc;
+mod views;
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::components::{close_modal, hide_context_menu, show_shortcuts_modal};
+use crate::fmt::{escape_html, extract_playlist_id_from_input, extract_video_id_from_input};
+use crate::state::{apply_appearance, new_store, update_account_pill, AppStore, Route};
+use crate::views::{navigate, navigate_back, navigate_forward, navigate_replace};
+
+#[wasm_bindgen(start)]
+pub fn start() {
+    let store = new_store();
+    wire_global_shell(&store);
+    wire_search_bar(&store);
+    wire_keyboard_shortcuts(&store);
+
+    let st_boot = store.clone();
+    spawn_local(async move {
+        match tauri_ipc::get_settings().await {
+            Ok(settings) => {
+                apply_appearance(&settings);
+                let landing = Route::from_landing(settings.landing_page);
+                st_boot.borrow_mut().settings = settings;
+                if let Ok(acc) = tauri_ipc::account_status().await {
+                    update_account_pill(&acc);
+                    st_boot.borrow_mut().account = acc;
+                }
+                navigate_replace(&st_boot, landing);
+            }
+            Err(e) => {
+                dom::main_el().set_inner_html(&format!(
+                    "<div class=\"status-banner\">Failed to start OpenTube: {}</div>",
+                    escape_html(&e)
+                ));
+            }
+        }
+    });
+}
+
+fn wire_global_shell(store: &AppStore) {
+    dom::on_click_id("btn-toggle-sidebar", |_| {
+        if let Some(sb) = dom::by_id("sidebar") {
+            let _ = sb.class_list().toggle("collapsed");
+        }
+    });
+
+    let st = store.clone();
+    dom::on_click_id("btn-nav-back", move |_| navigate_back(&st));
+
+    let st = store.clone();
+    dom::on_click_id("btn-nav-forward", move |_| navigate_forward(&st));
+
+    let st = store.clone();
+    dom::on_click_id("btn-home", move |_| navigate(&st, Route::Subscriptions));
+
+    dom::on_click_id("btn-shortcuts", |_| show_shortcuts_modal());
+
+    let st = store.clone();
+    dom::on_click_id("account-pill", move |_| {
+        st.borrow_mut().settings_tab = "account".to_string();
+        navigate(&st, Route::Settings);
+    });
+
+    if let Some(sidebar) = dom::by_id("sidebar") {
+        for btn in dom::query_all(&sidebar, ".nav-item") {
+            let st = store.clone();
+            let btn_c = btn.clone();
+            dom::on_click(&btn, move |_| {
+                let view = btn_c.get_attribute("data-view").unwrap_or_default();
+                let route = match view.as_str() {
+                    "channels" => Route::Channels,
+                    "playlists" => Route::Playlists,
+                    "history" => Route::History,
+                    "settings" => Route::Settings,
+                    _ => Route::Subscriptions,
+                };
+                navigate(&st, route);
+            });
+        }
+    }
+
+    // Close menus/modals when clicking outside
+    let doc = dom::document();
+    let cb = Closure::<dyn FnMut(web_sys::MouseEvent)>::new(move |ev: web_sys::MouseEvent| {
+        hide_context_menu();
+        if let Some(target) = ev.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok()) {
+            if let Some(form) = dom::by_id("search-form") {
+                if !form.contains(Some(&target)) {
+                    if let Some(dd) = dom::by_id("search-suggestions") {
+                        let _ = dd.class_list().add_1("hidden");
+                    }
+                }
+            }
+            if let Some(overlay) = dom::by_id("modal-overlay") {
+                if target == *overlay.as_ref() {
+                    close_modal();
+                }
+            }
+        }
+    });
+    let _ = doc.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+fn wire_search_bar(store: &AppStore) {
+    if let Some(form) = dom::by_id("search-form") {
+        let st = store.clone();
+        dom::on_event(&form, "submit", move |ev| {
+            ev.prevent_default();
+            if let Some(dd) = dom::by_id("search-suggestions") {
+                let _ = dd.class_list().add_1("hidden");
+            }
+            let Some(inp) = dom::by_id_input("search-input") else {
+                return;
+            };
+            let q = inp.value().trim().to_string();
+            if q.is_empty() {
+                return;
+            }
+            if let Some(vid) = extract_video_id_from_input(&q) {
+                navigate(
+                    &st,
+                    Route::Watch {
+                        video_id: vid,
+                        start_time: 0.0,
+                    },
+                );
+            } else if let Some(pid) = extract_playlist_id_from_input(&q) {
+                navigate(&st, Route::RemotePlaylist(pid));
+            } else {
+                navigate(&st, Route::Search(q));
+            }
+        });
+    }
+
+    let timer_id: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let st_inp = store.clone();
+    let timer_c = timer_id.clone();
+    dom::on_input_id("search-input", move |_| {
+        if let Some(tid) = timer_c.take() {
+            dom::window().clear_timeout_with_handle(tid);
+        }
+        let Some(inp) = dom::by_id_input("search-input") else {
+            return;
+        };
+        let q = inp.value().trim().to_string();
+        if q.is_empty()
+            || !st_inp.borrow().settings.enable_search_suggestions
+            || extract_video_id_from_input(&q).is_some()
+        {
+            if let Some(dd) = dom::by_id("search-suggestions") {
+                let _ = dd.class_list().add_1("hidden");
+            }
+            return;
+        }
+
+        let st = st_inp.clone();
+        let cb = Closure::<dyn FnMut()>::once(move || {
+            let st_in = st.clone();
+            let q_in = q.clone();
+            spawn_local(async move {
+                match tauri_ipc::search_suggestions(&q_in).await {
+                    Ok(items) if !items.is_empty() => {
+                        show_suggestion_items(&st_in, &items[..items.len().min(8)], false);
+                    }
+                    _ => {
+                        if let Some(dd) = dom::by_id("search-suggestions") {
+                            let _ = dd.class_list().add_1("hidden");
+                        }
+                    }
+                }
+            });
+        });
+        if let Ok(id) = dom::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            180,
+        ) {
+            timer_c.set(Some(id));
+        }
+        cb.forget();
+    });
+
+    // Show recent search history when focusing an empty search box
+    if let Some(inp) = dom::by_id("search-input") {
+        let st_foc = store.clone();
+        dom::on_event(&inp, "focus", move |_| {
+            let val = dom::by_id_input("search-input")
+                .map(|i| i.value())
+                .unwrap_or_default();
+            if !val.trim().is_empty() || !st_foc.borrow().settings.remember_search_history {
+                return;
+            }
+            let st = st_foc.clone();
+            spawn_local(async move {
+                if let Ok(hist) = tauri_ipc::list_search_history().await {
+                    let queries: Vec<String> =
+                        hist.into_iter().take(6).map(|h| h.query).collect();
+                    if !queries.is_empty() {
+                        show_suggestion_items(&st, &queries, true);
+                    }
+                }
+            });
+        });
+    }
+}
+
+fn show_suggestion_items(store: &AppStore, items: &[String], is_history: bool) {
+    let Some(dd) = dom::by_id("search-suggestions") else {
+        return;
+    };
+    let prefix = if is_history { "🕘 " } else { "" };
+    let html: String = items
+        .iter()
+        .map(|s| {
+            format!(
+                "<button type=\"button\" class=\"suggestion-item\" data-sugg=\"{v}\">{prefix}{v}</button>",
+                v = escape_html(s)
+            )
+        })
+        .collect();
+    dd.set_inner_html(&html);
+    let _ = dd.class_list().remove_1("hidden");
+
+    for btn in dom::query_all(&dd, ".suggestion-item") {
+        let st = store.clone();
+        let btn_c = btn.clone();
+        dom::on_click(&btn, move |_| {
+            if let Some(q) = btn_c.get_attribute("data-sugg") {
+                if let Some(inp) = dom::by_id_input("search-input") {
+                    inp.set_value(&q);
+                }
+                if let Some(dd) = dom::by_id("search-suggestions") {
+                    let _ = dd.class_list().add_1("hidden");
+                }
+                navigate(&st, Route::Search(q));
+            }
+        });
+    }
+}
+
+fn wire_keyboard_shortcuts(store: &AppStore) {
+    let st = store.clone();
+    dom::on_keydown_doc(move |ev| {
+        let key = ev.key();
+
+        if key == "Escape" {
+            close_modal();
+            hide_context_menu();
+            if let Some(dd) = dom::by_id("search-suggestions") {
+                let _ = dd.class_list().add_1("hidden");
+            }
+            return;
+        }
+
+        if ev.alt_key() && key == "ArrowLeft" {
+            ev.prevent_default();
+            navigate_back(&st);
+            return;
+        }
+        if ev.alt_key() && key == "ArrowRight" {
+            ev.prevent_default();
+            navigate_forward(&st);
+            return;
+        }
+
+        let in_input = dom::document()
+            .active_element()
+            .map(|el| matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"))
+            .unwrap_or(false);
+        if in_input {
+            return;
+        }
+
+        if key == "/" {
+            ev.prevent_default();
+            if let Some(inp) = dom::by_id_input("search-input") {
+                let _ = inp.focus();
+            }
+            return;
+        }
+        if key == "?" {
+            ev.prevent_default();
+            if let Some(m) = dom::by_id("modal-overlay") {
+                if m.class_list().contains("hidden") {
+                    show_shortcuts_modal();
+                } else {
+                    close_modal();
+                }
+            }
+            return;
+        }
+
+        let (is_watch, using_fb, skip_secs) = {
+            let s = st.borrow();
+            (
+                matches!(s.route, Route::Watch { .. }),
+                s.using_fallback,
+                s.settings.default_skip_interval.max(1) as f64,
+            )
+        };
+        if !is_watch || using_fb {
+            return;
+        }
+        let Some(video) = dom::by_id_video("video-player") else {
+            return;
+        };
+
+        match key.to_ascii_lowercase().as_str() {
+            "k" | " " => {
+                ev.prevent_default();
+                if video.paused() {
+                    let _ = video.play();
+                } else {
+                    let _ = video.pause();
+                }
+            }
+            "j" => {
+                video.set_current_time((video.current_time() - 10.0).max(0.0));
+            }
+            "l" => {
+                let dur = video.duration();
+                let target = video.current_time() + 10.0;
+                video.set_current_time(if dur.is_finite() { target.min(dur) } else { target });
+            }
+            "arrowleft" => {
+                video.set_current_time((video.current_time() - skip_secs).max(0.0));
+            }
+            "arrowright" => {
+                let dur = video.duration();
+                let target = video.current_time() + skip_secs;
+                video.set_current_time(if dur.is_finite() { target.min(dur) } else { target });
+            }
+            "m" => {
+                video.set_muted(!video.muted());
+            }
+            "f" => {
+                let v = video.clone();
+                spawn_local(async move {
+                    let _ = tauri_ipc::toggle_fullscreen(&v).await;
+                });
+            }
+            "t" => {
+                views::watch::toggle_theater_mode(&st);
+            }
+            "c" => {
+                if let Some(sel) = dom::by_id_select("sel-captions") {
+                    if sel.value().is_empty() && sel.length() > 1 {
+                        sel.set_selected_index(1);
+                    } else {
+                        sel.set_selected_index(0);
+                    }
+                    tauri_ipc::bridge_set_caption_track(&video, &sel.value());
+                }
+            }
+            "<" | "," if ev.shift_key() => {
+                let next = (video.playback_rate() - 0.25).clamp(0.25, 2.0);
+                video.set_playback_rate(next);
+                if let Some(sel) = dom::by_id_select("sel-speed") {
+                    sel.set_value(&format!("{next}"));
+                }
+                dom::toast(&format!("Speed: {next}x"));
+            }
+            ">" | "." if ev.shift_key() => {
+                let next = (video.playback_rate() + 0.25).clamp(0.25, 2.0);
+                video.set_playback_rate(next);
+                if let Some(sel) = dom::by_id_select("sel-speed") {
+                    sel.set_value(&format!("{next}"));
+                }
+                dom::toast(&format!("Speed: {next}x"));
+            }
+            _ => {}
+        }
+    });
+}

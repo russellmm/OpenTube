@@ -11,6 +11,8 @@
     <header class="top-bar">
       <div class="brand-group">
         <button id="btn-toggle-sidebar" class="icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">☰</button>
+        <button id="btn-nav-back" class="icon-btn" title="Back (Alt+←)" aria-label="Back" disabled>←</button>
+        <button id="btn-nav-forward" class="icon-btn" title="Forward (Alt+→)" aria-label="Forward" disabled>→</button>
         <button id="btn-home" class="brand-btn" title="OpenTube Home">
           <span class="brand-badge">▶</span>
           <span class="brand-name">OpenTube</span>
@@ -21,7 +23,7 @@
         <input
           id="search-input"
           type="search"
-          placeholder="Search YouTube or paste a video URL..."
+          placeholder="Search YouTube or paste a video / playlist URL..."
           aria-label="Search YouTube"
         />
         <button type="submit" class="btn-primary">Search</button>
@@ -29,6 +31,7 @@
       </form>
 
       <div class="top-actions">
+        <button id="btn-shortcuts" class="icon-btn" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">?</button>
         <span id="account-pill" class="account-pill" title="YouTube Account Status">Signed out</span>
       </div>
     </header>
@@ -57,8 +60,18 @@
     </div>
   </div>
 
+  <div id="context-menu" class="context-menu hidden" role="menu"></div>
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true"></div>
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
   <script src="vendor/shaka-player.compiled.js"></script>
-  <script src="app.js"></script>
+  <script src="player-bridge.js"></script>
+  <script type="module">
+    import init from "./wasm/ot_ui_wasm.js";
+    init().catch((err) => {
+      const el = document.getElementById("main-content");
+      if (el) el.innerHTML = `<div class="status-banner">Failed to initialize OpenTube WASM UI: ${String(err)}</div>`;
+    });
+  </script>
 </body>
 </html>

@@ -164,6 +164,22 @@ impl OpenTubeStore {
         Ok(affected > 0)
     }
 
+    pub fn update_subscription_tags(&self, channel_id: &str, tags: &[String]) -> Result<bool> {
+        let mut cleaned: Vec<String> = Vec::new();
+        for t in tags {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() && !cleaned.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+        let tags_json = serde_json::to_string(&cleaned)?;
+        let affected = self.conn.execute(
+            "UPDATE subscriptions SET tags_json = ?1 WHERE channel_id = ?2",
+            params![tags_json, channel_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     // -------------------------------------------------------------------------
     // Playlists
     // -------------------------------------------------------------------------
@@ -376,6 +392,19 @@ impl OpenTubeStore {
             )?;
         }
         tx.commit()?;
+        Ok(affected > 0)
+    }
+
+    pub fn rename_playlist(
+        &self,
+        playlist_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<bool> {
+        let affected = self.conn.execute(
+            "UPDATE playlists SET name = ?1, description = ?2, last_updated_at = ?3 WHERE id = ?4",
+            params![name.trim(), description.trim(), now_millis(), playlist_id],
+        )?;
         Ok(affected > 0)
     }
 
