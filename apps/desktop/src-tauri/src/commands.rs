@@ -142,88 +142,168 @@ pub async fn refresh_subscriptions(
     state: State<'_, AppState>,
     force: bool,
 ) -> Result<Vec<VideoSummary>, String> {
-    let subs = {
+    let (subs, settings, cached_map) = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
-        store.list_subscriptions().map_err(|e| e.to_string())?
+        let subs = store.list_subscriptions().map_err(|e| e.to_string())?;
+        let settings = store.load_settings().unwrap_or_default();
+        let cached: std::collections::HashMap<String, CachedChannelFeed> = store
+            .list_cached_feeds()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.channel_id.clone(), f))
+            .collect();
+        (subs, settings, cached)
     };
 
     if subs.is_empty() {
         return Ok(Vec::new());
     }
 
-    if !force {
-        let cached = {
-            let store = state.store.lock().map_err(|e| e.to_string())?;
-            store.list_cached_feeds().map_err(|e| e.to_string())?
-        };
-        if !cached.is_empty() {
-            return Ok(flatten_cached_feeds(cached));
+    let subscribed_ids: std::collections::HashSet<String> =
+        subs.iter().map(|s| s.channel_id.clone()).collect();
+
+    // Determine which channels need a network RSS fetch (all channels on force refresh,
+    // or any newly subscribed channels missing from the local cache).
+    let to_fetch: Vec<Subscription> = if force {
+        subs.clone()
+    } else {
+        subs.iter()
+            .filter(|s| !cached_map.contains_key(&s.channel_id))
+            .cloned()
+            .collect()
+    };
+
+    let mut feeds_by_channel = cached_map;
+
+    if !to_fetch.is_empty() {
+        // Bounded concurrency so 150+ subscribed channels refresh rapidly without flooding YouTube.
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(12));
+        let mut handles = Vec::with_capacity(to_fetch.len());
+
+        for sub in to_fetch {
+            let client = state.innertube.clone();
+            let permit_sem = std::sync::Arc::clone(&semaphore);
+            handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok()?;
+                let videos = client.rss_channel_feed(&sub.channel_id).await.ok()?;
+                Some((sub.channel_id, videos))
+            }));
         }
-    }
 
-    let mut handles = Vec::new();
-    for sub in subs.into_iter().take(60) {
-        let client = state.innertube.clone();
-        handles.push(tokio::spawn(async move {
-            let videos = client.rss_channel_feed(&sub.channel_id).await.ok()?;
-            Some((sub.channel_id, videos))
-        }));
-    }
+        let now = now_millis();
+        for handle in handles {
+            if let Ok(Some((channel_id, videos))) = handle.await {
+                let cached_items: Vec<CachedVideoItem> = videos
+                    .into_iter()
+                    .map(|v| CachedVideoItem {
+                        video_id: v.video_id,
+                        title: v.title,
+                        author: v.author,
+                        author_id: v.author_id,
+                        length_seconds: v.length_seconds,
+                        view_count: v.view_count,
+                        published: v.published,
+                        is_live: v.is_live,
+                        is_upcoming: v.is_upcoming,
+                        thumbnail_url: v.thumbnail_url,
+                    })
+                    .collect();
 
-    let now = now_millis();
-    let mut feeds = Vec::new();
-    for handle in handles {
-        if let Ok(Some((channel_id, videos))) = handle.await {
-            let cached_items: Vec<CachedVideoItem> = videos
-                .into_iter()
-                .map(|v| CachedVideoItem {
-                    video_id: v.video_id,
-                    title: v.title,
-                    author: v.author,
-                    author_id: v.author_id,
-                    length_seconds: v.length_seconds,
-                    view_count: v.view_count,
-                    published: v.published,
-                    is_live: v.is_live,
-                    is_upcoming: v.is_upcoming,
-                    thumbnail_url: v.thumbnail_url,
-                })
-                .collect();
-
-            let feed = CachedChannelFeed {
-                channel_id,
-                videos: cached_items,
-                videos_timestamp: now,
-            };
-            if let Ok(store) = state.store.lock() {
-                let _ = store.upsert_cached_feed(&feed);
+                let feed = CachedChannelFeed {
+                    channel_id: channel_id.clone(),
+                    videos: cached_items,
+                    videos_timestamp: now,
+                };
+                if let Ok(store) = state.store.lock() {
+                    let _ = store.upsert_cached_feed(&feed);
+                }
+                feeds_by_channel.insert(channel_id, feed);
             }
-            feeds.push(feed);
         }
     }
 
-    Ok(flatten_cached_feeds(feeds))
+    let active_feeds: Vec<CachedChannelFeed> = feeds_by_channel
+        .into_iter()
+        .filter(|(id, _)| subscribed_ids.contains(id))
+        .map(|(_, feed)| feed)
+        .collect();
+
+    Ok(flatten_cached_feeds(active_feeds, &settings))
 }
 
-fn flatten_cached_feeds(feeds: Vec<CachedChannelFeed>) -> Vec<VideoSummary> {
-    let mut videos: Vec<VideoSummary> = feeds
-        .into_iter()
-        .flat_map(|f| f.videos)
-        .map(|v| VideoSummary {
-            video_id: v.video_id,
-            title: v.title,
-            author: v.author,
-            author_id: v.author_id,
-            length_seconds: v.length_seconds,
-            view_count: v.view_count,
-            published: v.published,
-            published_text: None,
-            thumbnail_url: v.thumbnail_url,
-            is_live: v.is_live,
-            is_upcoming: v.is_upcoming,
-        })
+fn flatten_cached_feeds(
+    feeds: Vec<CachedChannelFeed>,
+    settings: &AppSettings,
+) -> Vec<VideoSummary> {
+    let hidden_channels: Vec<String> = settings
+        .channels_hidden
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
         .collect();
-    videos.sort_by_key(|a| std::cmp::Reverse(a.published));
+    let forbidden_titles: Vec<String> = settings
+        .forbidden_titles
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+
+    let mut seen_video_ids = std::collections::HashSet::new();
+    let mut videos = Vec::new();
+
+    for mut feed in feeds {
+        // Ensure per-channel items are newest-first before applying `only_show_latest_from_channel`.
+        feed.videos
+            .sort_by_key(|v| std::cmp::Reverse(v.published.unwrap_or(i64::MIN)));
+
+        let max_per_channel = if settings.only_show_latest_from_channel {
+            settings.only_show_latest_from_channel_number.max(1) as usize
+        } else {
+            usize::MAX
+        };
+
+        for v in feed.videos.into_iter().take(max_per_channel) {
+            if !seen_video_ids.insert(v.video_id.clone()) {
+                continue;
+            }
+            if settings.hide_live_streams && v.is_live {
+                continue;
+            }
+            if settings.hide_upcoming_premieres && v.is_upcoming {
+                continue;
+            }
+            if hidden_channels.iter().any(|h| {
+                h == &v.author_id.to_ascii_lowercase() || h == &v.author.to_ascii_lowercase()
+            }) {
+                continue;
+            }
+            let title_lower = v.title.to_ascii_lowercase();
+            if forbidden_titles.iter().any(|f| title_lower.contains(f)) {
+                continue;
+            }
+
+            videos.push(VideoSummary {
+                video_id: v.video_id,
+                title: v.title,
+                author: v.author,
+                author_id: v.author_id,
+                length_seconds: v.length_seconds,
+                view_count: v.view_count,
+                published: v.published,
+                published_text: None,
+                thumbnail_url: v.thumbnail_url,
+                is_live: v.is_live,
+                is_upcoming: v.is_upcoming,
+            });
+        }
+    }
+
+    // Strict newest-first ordering across all subscribed channels.
+    videos.sort_by(|a, b| {
+        b.published
+            .unwrap_or(i64::MIN)
+            .cmp(&a.published.unwrap_or(i64::MIN))
+            .then_with(|| a.video_id.cmp(&b.video_id))
+    });
     videos
 }
 

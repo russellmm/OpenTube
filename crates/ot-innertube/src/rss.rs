@@ -93,10 +93,11 @@ fn xml_unescape(input: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// Parses an RFC 3339 / ISO 8601 UTC timestamp like `2026-12-10T15:30:00+00:00` into Unix ms.
+/// Parses an RFC 3339 / ISO 8601 timestamp (e.g. `2026-12-10T15:30:00+00:00` or `...Z` or `-08:00`)
+/// into Unix milliseconds UTC.
 fn parse_iso8601_to_unix_millis(s: &str) -> Option<i64> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 19 {
+    let s = s.trim();
+    if s.len() < 19 {
         return None;
     }
     let year: i64 = s.get(0..4)?.parse().ok()?;
@@ -115,7 +116,21 @@ fn parse_iso8601_to_unix_millis(s: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
 
-    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let mut secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
+
+    // Optional timezone offset (`+HH:MM` or `-HH:MM`) after optional fractional seconds.
+    let tail = &s[19..];
+    if let Some(sign_pos) = tail.find(['+', '-']) {
+        let sign = if &tail[sign_pos..sign_pos + 1] == "+" { 1i64 } else { -1i64 };
+        let tz = &tail[sign_pos + 1..];
+        let mut parts = tz.split(':');
+        if let (Some(h_str), Some(m_str)) = (parts.next(), parts.next()) {
+            if let (Ok(tz_h), Ok(tz_m)) = (h_str.parse::<i64>(), m_str.get(0..2).unwrap_or(m_str).parse::<i64>()) {
+                secs -= sign * (tz_h * 3_600 + tz_m * 60);
+            }
+        }
+    }
+
     Some(secs * 1000)
 }
 
@@ -152,5 +167,9 @@ mod tests {
         assert_eq!(items[0].author_id, "UC_TEST_123");
         assert_eq!(items[0].view_count, Some(42_100));
         assert!(items[0].published.is_some());
+        assert_eq!(
+            parse_iso8601_to_unix_millis("2026-12-16T12:00:00+00:00"),
+            parse_iso8601_to_unix_millis("2026-12-16T04:00:00-08:00")
+        );
     }
 }
