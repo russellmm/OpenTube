@@ -1,0 +1,12 @@
+[package]
+name = "ot-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ot-domain.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true

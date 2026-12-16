@@ -1,0 +1,24 @@
+# Rust / Cargo
+/target
+**/target
+Cargo.lock
+
+# Runtime user data & sensitive credentials (never commit)
+*.db
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+account-cookies.bin
+account.json
+account-browser-profile/
+player_cache/
+
+# Frontend / WASM build outputs
+apps/desktop/frontend/wasm/*.wasm
+apps/desktop/frontend/wasm/*.js
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
