@@ -549,6 +549,19 @@ html, body {
   padding: 6px 10px;
 }
 
+.slider-control {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 240px;
+}
+
+.slider-control input[type="range"] {
+  flex: 1;
+  accent-color: var(--secondary);
+  cursor: pointer;
+}
+
 .btn-row {
   display: flex;
   gap: 8px;

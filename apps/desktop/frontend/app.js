@@ -212,6 +212,11 @@
       .join("")}</div>`;
   }
 
+  function confirmUnsubscribe(channelName) {
+    if (!state.settings?.unsubscriptionPopupStatus) return true;
+    return confirm(`Unsubscribe from ${channelName || "this channel"}?`);
+  }
+
   function bindGridClicks(container) {
     container.querySelectorAll("[data-channel-id]").forEach((el) => {
       el.addEventListener("click", (ev) => {
@@ -335,6 +340,8 @@
     });
     listEl.querySelectorAll("[data-unsub-id]").forEach((el) => {
       el.onclick = async () => {
+        const sub = state.subscriptions.find((s) => s.channelId === el.dataset.unsubId);
+        if (!confirmUnsubscribe(sub?.name)) return;
         await invoke("unsubscribe_channel", { channelId: el.dataset.unsubId });
         toast("Unsubscribed.");
         renderSubscribedChannels();
@@ -452,6 +459,7 @@
       bindGridClicks(document.getElementById("channel-videos"));
       document.getElementById("btn-sub-toggle").onclick = async () => {
         if (isSubbed) {
+          if (!confirmUnsubscribe(ch.name)) return;
           await invoke("unsubscribe_channel", { channelId: ch.channelId });
           toast(`Unsubscribed from ${ch.name}`);
         } else {
@@ -827,6 +835,7 @@
 
       document.getElementById("btn-watch-sub").onclick = async () => {
         if (isSubbed) {
+          if (!confirmUnsubscribe(watch.details.author)) return;
           await invoke("unsubscribe_channel", { channelId: watch.details.authorId });
           toast(`Unsubscribed from ${watch.details.author}`);
         } else {
@@ -1043,6 +1052,39 @@
         </section>
 
         <section class="card">
+          <h2>Subscription</h2>
+          <div class="setting-row">
+            <label for="chk-fetch-auto">Fetch Feed Automatically</label>
+            <input id="chk-fetch-auto" type="checkbox" ${s.fetchSubscriptionsAutomatically ? "checked" : ""} />
+          </div>
+          <div class="setting-row">
+            <label for="chk-use-rss">Fetch Feeds from RSS</label>
+            <input id="chk-use-rss" type="checkbox" ${s.useRssFeeds ? "checked" : ""} />
+          </div>
+          <div class="setting-row">
+            <label for="chk-confirm-unsub">Confirm Before Unsubscribing</label>
+            <input id="chk-confirm-unsub" type="checkbox" ${s.unsubscriptionPopupStatus ? "checked" : ""} />
+          </div>
+          <div class="setting-row">
+            <label for="chk-limit-per-channel">Limit the number of videos displayed for each channel</label>
+            <input id="chk-limit-per-channel" type="checkbox" ${s.onlyShowLatestFromChannel ? "checked" : ""} />
+          </div>
+          <div id="row-limit-slider" class="setting-row ${s.onlyShowLatestFromChannel ? "" : "hidden"}">
+            <label for="rng-limit-per-channel">To: <strong id="lbl-limit-per-channel">${s.onlyShowLatestFromChannelNumber || 1}</strong></label>
+            <div class="slider-control">
+              <input
+                id="rng-limit-per-channel"
+                type="range"
+                min="1"
+                max="15"
+                step="1"
+                value="${Math.min(15, Math.max(1, s.onlyShowLatestFromChannelNumber || 1))}"
+              />
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
           <h2>Data Migration & Backup</h2>
           <p class="video-meta">
             Pick an individual <code>.db</code> (e.g. <code>freetube-subscriptions-*.db</code>), YouTube <code>.csv</code>, <code>.json</code>, or <code>.opml</code> file — or import a whole FreeTube data folder at once.
@@ -1174,6 +1216,30 @@
       state.account = await invoke("account_set_enabled", { enabled: e.target.checked });
       updateAccountPill();
       toast(state.account.enabled ? "YouTube account enabled." : "YouTube account paused.");
+    };
+
+    document.getElementById("chk-fetch-auto").onchange = (e) =>
+      savePatch({ fetchSubscriptionsAutomatically: e.target.checked });
+    document.getElementById("chk-use-rss").onchange = (e) =>
+      savePatch({ useRssFeeds: e.target.checked });
+    document.getElementById("chk-confirm-unsub").onchange = (e) =>
+      savePatch({ unsubscriptionPopupStatus: e.target.checked });
+
+    const limitSliderRow = document.getElementById("row-limit-slider");
+    const limitSlider = document.getElementById("rng-limit-per-channel");
+    const limitLabel = document.getElementById("lbl-limit-per-channel");
+
+    document.getElementById("chk-limit-per-channel").onchange = (e) => {
+      limitSliderRow.classList.toggle("hidden", !e.target.checked);
+      savePatch({ onlyShowLatestFromChannel: e.target.checked });
+    };
+    limitSlider.oninput = (e) => {
+      limitLabel.textContent = e.target.value;
+    };
+    limitSlider.onchange = (e) => {
+      const n = Math.max(1, Math.min(15, parseInt(e.target.value, 10) || 1));
+      limitLabel.textContent = String(n);
+      savePatch({ onlyShowLatestFromChannelNumber: n });
     };
 
     document.getElementById("chk-yt-fallback").onchange = (e) =>

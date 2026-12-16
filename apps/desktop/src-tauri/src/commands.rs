@@ -162,15 +162,19 @@ pub async fn refresh_subscriptions(
     let subscribed_ids: std::collections::HashSet<String> =
         subs.iter().map(|s| s.channel_id.clone()).collect();
 
-    // Determine which channels need a network RSS fetch (all channels on force refresh,
-    // or any newly subscribed channels missing from the local cache).
+    // Determine which channels need a network RSS fetch:
+    // - On explicit force refresh: fetch all subscribed channels.
+    // - On normal load: if `fetch_subscriptions_automatically` is enabled, fetch any
+    //   subscribed channels missing from the local cache; otherwise serve cache only.
     let to_fetch: Vec<Subscription> = if force {
         subs.clone()
-    } else {
+    } else if settings.fetch_subscriptions_automatically {
         subs.iter()
             .filter(|s| !cached_map.contains_key(&s.channel_id))
             .cloned()
             .collect()
+    } else {
+        Vec::new()
     };
 
     let mut feeds_by_channel = cached_map;
