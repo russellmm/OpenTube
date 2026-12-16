@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 use ot_domain::FAVORITES_PLAYLIST_ID;
 
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 /// Initializes pragmas, runs pending schema migrations, and seeds default records.
 pub fn initialize(conn: &Connection) -> Result<()> {
@@ -27,8 +27,17 @@ pub fn initialize(conn: &Connection) -> Result<()> {
             |row| row.get(0),
         )?;
 
-    if current < CURRENT_SCHEMA_VERSION {
+    if current < 1 {
         apply_v1(conn)?;
+    }
+    if current < 2 {
+        // v2: Clear legacy subscription_cache entries that may contain mixed YouTube Shorts
+        // so feeds re-populate cleanly from UULF long-form RSS feeds.
+        conn.execute("DELETE FROM subscription_cache", [])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            rusqlite::params![CURRENT_SCHEMA_VERSION, now_millis()],
+        )?;
     }
 
     Ok(())

@@ -64,6 +64,7 @@
   function formatRelativeTime(timestampMs) {
     if (!timestampMs || !Number.isFinite(timestampMs)) return "";
     const diffSec = Math.floor((Date.now() - timestampMs) / 1000);
+    if (diffSec < -60) return "Upcoming";
     if (diffSec < 60) return "just now";
     const mins = Math.floor(diffSec / 60);
     if (mins < 60) return mins === 1 ? "1 minute ago" : `${mins} minutes ago`;
@@ -193,7 +194,10 @@
           metaParts.push(`<span>${escapeHtml(formatViews(v.viewCount))}</span>`);
         }
         if (uploaded) {
-          metaParts.push(`<span>${escapeHtml(uploaded)}</span>`);
+          const exactDate = v.published ? new Date(v.published).toLocaleString() : "";
+          metaParts.push(
+            `<span${exactDate ? ` title="${escapeHtml(exactDate)}"` : ""}>${escapeHtml(uploaded)}</span>`
+          );
         }
         return `
           <article class="video-card" data-watch-id="${escapeHtml(v.videoId)}">

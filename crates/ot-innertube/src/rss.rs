@@ -14,6 +14,11 @@ pub fn parse_channel_rss_xml(xml: &str) -> Vec<VideoSummary> {
         };
         let block = &entry[..end];
 
+        let link_href = extract_attr(block, "link", "href").unwrap_or_default();
+        if link_href.contains("/shorts/") {
+            continue;
+        }
+
         let Some(video_id) = extract_tag_text(block, "yt:videoId") else {
             continue;
         };
@@ -171,5 +176,26 @@ mod tests {
             parse_iso8601_to_unix_millis("2026-12-16T12:00:00+00:00"),
             parse_iso8601_to_unix_millis("2026-12-16T04:00:00-08:00")
         );
+    }
+
+    #[test]
+    fn skips_shorts_entries_in_rss() {
+        let sample = r#"<feed>
+  <entry>
+    <yt:videoId>short123456</yt:videoId>
+    <title>A Short Clip</title>
+    <link rel="alternate" href="https://www.youtube.com/shorts/short123456"/>
+    <published>2026-12-16T22:00:00+00:00</published>
+  </entry>
+  <entry>
+    <yt:videoId>video123456</yt:videoId>
+    <title>A Full Video</title>
+    <link rel="alternate" href="https://www.youtube.com/watch?v=video123456"/>
+    <published>2026-12-15T22:00:00+00:00</published>
+  </entry>
+</feed>"#;
+        let items = parse_channel_rss_xml(sample);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].video_id, "video123456");
     }
 }

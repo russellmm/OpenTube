@@ -571,8 +571,33 @@ impl InnerTubeClient {
         Ok(payload)
     }
 
-    /// Fetches the lightweight YouTube Atom RSS feed for a channel ID (`UC...`).
+    /// Fetches the lightweight YouTube Atom RSS feed of long-form uploads for a channel ID (`UC...`).
+    ///
+    /// Uses YouTube's `UULF` (Uploads Long-Form) playlist RSS endpoint so Shorts do not crowd out
+    /// regular videos, falling back to `channel_id=` with `/shorts/` filtering if needed.
     pub async fn rss_channel_feed(&self, channel_id: &str) -> Result<Vec<VideoSummary>> {
+        if let Some(suffix) = channel_id.strip_prefix("UC") {
+            let uulf_url = format!(
+                "https://www.youtube.com/feeds/videos.xml?playlist_id=UULF{suffix}"
+            );
+            if let Ok(resp) = self
+                .http
+                .get(&uulf_url)
+                .header(USER_AGENT, &self.user_agent)
+                .send()
+                .await
+            {
+                if resp.status().is_success() {
+                    if let Ok(text) = resp.text().await {
+                        return Ok(parse_channel_rss_xml(&text));
+                    }
+                } else if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                    // Channel has no long-form uploads playlist; fall back to channel feed
+                    // (which still filters out `/shorts/` entries in `parse_channel_rss_xml`).
+                }
+            }
+        }
+
         let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
         let resp = self
             .http
