@@ -1,5 +1,6 @@
-//! Local SQLite persistence, backup/restore, OPML support, and FreeTube `.db` migration.
+//! Local SQLite persistence, backup/restore, OPML/CSV/JSON support, and FreeTube `.db` migration.
 
+pub mod csv_json_import;
 pub mod error;
 pub mod nedb_import;
 pub mod opml;

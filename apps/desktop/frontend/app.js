@@ -208,13 +208,15 @@
         <h1>Subscriptions</h1>
         <div class="btn-row">
           <button id="btn-refresh-subs" class="btn">Refresh Feed</button>
-          <button id="btn-import-ft" class="btn">Import FreeTube Data</button>
+          <button id="btn-import-file" class="btn-primary">Import File (.db / .csv / .json / .opml)</button>
+          <button id="btn-import-ft" class="btn">Import FreeTube Folder</button>
         </div>
       </div>
       <div id="subs-body" class="status-banner">Loading subscriptions...</div>
     `;
 
     document.getElementById("btn-refresh-subs").onclick = () => renderSubscriptions(true);
+    document.getElementById("btn-import-file").onclick = handleImportFile;
     document.getElementById("btn-import-ft").onclick = handleImportFreeTube;
 
     try {
@@ -224,7 +226,7 @@
         body.className = "empty-state";
         body.innerHTML = `
           <p>You have no subscribed channels yet.</p>
-          <p>Search for a channel above, or import your existing FreeTube data folder (<code>profiles.db</code>, <code>playlists.db</code>, <code>history.db</code>).</p>
+          <p>Search for a channel above, or click <strong>Import File</strong> to import a FreeTube <code>.db</code>, YouTube <code>.csv</code>, <code>.json</code>, or <code>.opml</code> file.</p>
         `;
         return;
       }
@@ -249,18 +251,18 @@
       <div class="view-header">
         <h1>Subscribed Channels (${state.subscriptions.length})</h1>
         <div class="btn-row">
-          <button id="btn-import-opml" class="btn">Import OPML</button>
+          <button id="btn-ch-import-file" class="btn-primary">Import (.db / .csv / .json / .opml)</button>
+          <button id="btn-export-csv" class="btn">Export CSV</button>
           <button id="btn-export-opml" class="btn">Export OPML</button>
         </div>
       </div>
       <div id="channels-list" class="settings-grid"></div>
     `;
 
-    document.getElementById("btn-import-opml").onclick = async () => {
-      const count = await invoke("import_opml_dialog");
-      if (count > 0) {
-        toast(`Imported ${count} channels from OPML.`);
-        renderSubscribedChannels();
+    document.getElementById("btn-ch-import-file").onclick = handleImportFile;
+    document.getElementById("btn-export-csv").onclick = async () => {
+      if (await invoke("export_csv_dialog")) {
+        toast("Exported subscriptions CSV.");
       }
     };
     document.getElementById("btn-export-opml").onclick = async () => {
@@ -854,6 +856,22 @@
   // Settings View (YouTube Account + Data Import + Theme/Player/SponsorBlock)
   // ---------------------------------------------------------------------------
 
+  async function handleImportFile() {
+    try {
+      const report = await invoke("import_file_dialog");
+      if (!report) return;
+      toast(
+        `Imported ${report.subscriptionsImported} channels, ${report.playlistsImported} playlists, ${report.historyImported} history items, ${report.settingsImported} settings.`
+      );
+      state.settings = await invoke("get_settings");
+      applyTheme();
+      if (state.view === "subscriptions") renderSubscriptions(true);
+      else if (state.view === "channels") renderSubscribedChannels();
+    } catch (err) {
+      toast(`Import failed: ${err}`);
+    }
+  }
+
   async function handleImportFreeTube() {
     try {
       const report = await invoke("import_freetube_dir_dialog");
@@ -864,6 +882,7 @@
       state.settings = await invoke("get_settings");
       applyTheme();
       if (state.view === "subscriptions") renderSubscriptions(true);
+      else if (state.view === "channels") renderSubscribedChannels();
     } catch (err) {
       toast(`Import failed: ${err}`);
     }
@@ -906,9 +925,13 @@
 
         <section class="card">
           <h2>Data Migration & Backup</h2>
+          <p class="video-meta">
+            Pick an individual <code>.db</code> (e.g. <code>freetube-subscriptions-*.db</code>), YouTube <code>.csv</code>, <code>.json</code>, or <code>.opml</code> file — or import a whole FreeTube data folder at once.
+          </p>
           <div class="btn-row">
-            <button id="btn-set-import-ft" class="btn-primary">Import FreeTube Data Folder (.db)</button>
-            <button id="btn-set-import-opml" class="btn">Import OPML</button>
+            <button id="btn-set-import-file" class="btn-primary">Import File (.db / .csv / .json / .opml)</button>
+            <button id="btn-set-import-ft" class="btn">Import Full FreeTube Folder</button>
+            <button id="btn-set-export-csv" class="btn">Export CSV</button>
             <button id="btn-set-export-opml" class="btn">Export OPML</button>
           </div>
         </section>
@@ -1057,10 +1080,10 @@
     document.getElementById("chk-hide-desc").onchange = (e) =>
       savePatch({ hideVideoDescription: e.target.checked });
 
+    document.getElementById("btn-set-import-file").onclick = handleImportFile;
     document.getElementById("btn-set-import-ft").onclick = handleImportFreeTube;
-    document.getElementById("btn-set-import-opml").onclick = async () => {
-      const n = await invoke("import_opml_dialog");
-      if (n > 0) toast(`Imported ${n} channels from OPML.`);
+    document.getElementById("btn-set-export-csv").onclick = async () => {
+      if (await invoke("export_csv_dialog")) toast("Exported subscriptions CSV.");
     };
     document.getElementById("btn-set-export-opml").onclick = async () => {
       if (await invoke("export_opml_dialog")) toast("Exported OPML.");

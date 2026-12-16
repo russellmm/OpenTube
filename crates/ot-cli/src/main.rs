@@ -47,6 +47,7 @@ OpenTube CLI — headless verification & management tool
 
 Usage:
   ot-cli storage summary [--db <path>]
+  ot-cli storage import-file <file> [--db <path>]
   ot-cli storage import-freetube <freetube-dir> [--db <path>]
 
   ot-cli account detect-browser
@@ -120,6 +121,23 @@ fn handle_storage(args: &[String]) -> Result<(), String> {
             println!("  Playlists:      {}", playlists.len());
             println!("  History items:  {}", history.len());
             println!("  Search queries: {}", searches.len());
+            Ok(())
+        }
+        "import-file" => {
+            let file = args
+                .get(1)
+                .ok_or_else(|| "Missing <file> argument".to_string())?;
+            let mut store = OpenTubeStore::open(&db_path).map_err(|e| e.to_string())?;
+            let report = store
+                .import_file(Path::new(file))
+                .map_err(|e| e.to_string())?;
+            println!("Imported {} into {}:", file, db_path.display());
+            println!("  Subscriptions:   {}", report.subscriptions_imported);
+            println!("  Playlists:       {}", report.playlists_imported);
+            println!("  Playlist videos: {}", report.playlist_videos_imported);
+            println!("  History items:   {}", report.history_imported);
+            println!("  Search queries:  {}", report.search_history_imported);
+            println!("  Settings keys:   {}", report.settings_imported);
             Ok(())
         }
         "import-freetube" => {

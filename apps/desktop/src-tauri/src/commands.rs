@@ -18,6 +18,7 @@ use ot_innertube::{AccountCredentials, PlaylistPage};
 use ot_ipc::ImportReport;
 use ot_sabr::RegisteredSession;
 use ot_sponsorblock::SponsorBlockClient;
+use ot_storage::csv_json_import::export_subscriptions_csv;
 use ot_storage::opml::{export_opml, parse_opml};
 
 use crate::power;
@@ -640,8 +641,60 @@ pub async fn account_clear_watch_history(state: State<'_, AppState>) -> Result<S
 }
 
 // =============================================================================
-// Data Migration & OPML Import / Export
+// Data Migration & File Import / Export (.db, .csv, .json, .opml)
 // =============================================================================
+
+#[tauri::command]
+pub async fn import_file_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<ImportReport>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Import Subscriptions or FreeTube Data (.db, .csv, .json, .opml)")
+        .add_filter("Supported Imports", &["db", "csv", "json", "opml", "xml"])
+        .add_filter("FreeTube Database (.db)", &["db"])
+        .add_filter("YouTube / FreeTube CSV (.csv)", &["csv"])
+        .add_filter("JSON (.json)", &["json"])
+        .add_filter("OPML (.opml)", &["opml", "xml"])
+        .blocking_pick_file();
+
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
+    let mut store = state.store.lock().map_err(|e| e.to_string())?;
+    let report = store.import_file(&path).map_err(|e| e.to_string())?;
+    Ok(Some(report))
+}
+
+#[tauri::command]
+pub async fn export_csv_dialog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let subs = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.list_subscriptions().map_err(|e| e.to_string())?
+    };
+    let csv = export_subscriptions_csv(&subs);
+
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Export OpenTube Subscriptions as CSV")
+        .set_file_name("opentube-subscriptions.csv")
+        .add_filter("CSV", &["csv"])
+        .blocking_save_file();
+
+    let Some(file) = picked else {
+        return Ok(false);
+    };
+    let path: PathBuf = file.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, csv).map_err(|e| e.to_string())?;
+    Ok(true)
+}
 
 #[tauri::command]
 pub async fn import_freetube_dir_dialog(

@@ -273,3 +273,65 @@ fn opml_export_and_import_round_trip() {
     assert_eq!(parsed[1].channel_id, "UC67890");
     assert_eq!(parsed[1].name, "Rust <Daily>");
 }
+
+#[test]
+fn imports_csv_json_and_standalone_freetube_db_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Standalone FreeTube subscriptions export (.db with anonymous profile rows lacking `_id`)
+    let db_path = dir.path().join("freetube-subscriptions-2026-12-16.db");
+    std::fs::write(
+        &db_path,
+        r#"{"_id":"allChannels","name":"Profile.All Channels","subscriptions":[{"id":"UC_1","name":"Alpha","thumbnail":"https://img/1.jpg"},{"id":"UC_2","name":"Beta"}]}
+{"name":"FavoritesTag","subscriptions":[{"id":"UC_1","name":"Alpha"}]}
+"#,
+    )
+    .unwrap();
+
+    // 2. YouTube / FreeTube CSV file (including commas & escaped quotes in title)
+    let csv_path = dir.path().join("youtube-subscriptions.csv");
+    std::fs::write(
+        &csv_path,
+        "Channel ID,Channel URL,Channel title\n\
+         UC_3,https://www.youtube.com/channel/UC_3,\"Gamma, \"\"Live\"\"\"\n\
+         ,https://www.youtube.com/channel/UC_4,\"Delta\"\n",
+    )
+    .unwrap();
+
+    // 3. YouTube Takeout JSON file
+    let json_path = dir.path().join("youtube-subscriptions.json");
+    std::fs::write(
+        &json_path,
+        r#"[{"kind":"youtube#subscription","snippet":{"channelId":"UC_5","resourceId":{"channelId":"UC_5"},"title":"Epsilon","thumbnails":{"high":{"url":"https://img/5.jpg"}}}}]"#,
+    )
+    .unwrap();
+
+    let mut store = OpenTubeStore::open_in_memory().expect("open db");
+
+    let r1 = store.import_file(&db_path).expect("import standalone db");
+    assert_eq!(r1.subscriptions_imported, 2);
+
+    let r2 = store.import_file(&csv_path).expect("import csv");
+    assert_eq!(r2.subscriptions_imported, 2);
+
+    let r3 = store.import_file(&json_path).expect("import json");
+    assert_eq!(r3.subscriptions_imported, 1);
+
+    let subs = store.list_subscriptions().unwrap();
+    assert_eq!(subs.len(), 5);
+    let alpha = subs.iter().find(|s| s.channel_id == "UC_1").unwrap();
+    assert_eq!(alpha.tags, vec!["FavoritesTag".to_string()]);
+    let gamma = subs.iter().find(|s| s.channel_id == "UC_3").unwrap();
+    assert_eq!(gamma.name, "Gamma, \"Live\"");
+    let eps = subs.iter().find(|s| s.channel_id == "UC_5").unwrap();
+    assert_eq!(eps.thumbnail_url.as_deref(), Some("https://img/5.jpg"));
+
+    // CSV export round-trip
+    let exported_csv = ot_storage::csv_json_import::export_subscriptions_csv(&subs);
+    let reparsed = ot_storage::csv_json_import::parse_subscriptions_csv(&exported_csv);
+    assert_eq!(reparsed.len(), 5);
+    assert_eq!(
+        reparsed.iter().find(|s| s.channel_id == "UC_3").unwrap().name,
+        "Gamma, \"Live\""
+    );
+}

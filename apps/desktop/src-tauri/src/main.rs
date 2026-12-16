@@ -74,6 +74,8 @@ fn main() {
             commands::account_sign_out,
             commands::account_import_cookies_dialog,
             commands::account_clear_watch_history,
+            commands::import_file_dialog,
+            commands::export_csv_dialog,
             commands::import_freetube_dir_dialog,
             commands::import_opml_dialog,
             commands::export_opml_dialog,

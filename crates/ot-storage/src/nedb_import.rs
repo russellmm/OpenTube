@@ -17,9 +17,11 @@ use ot_domain::{
 };
 use ot_ipc::ImportReport;
 
-use crate::error::Result;
+use crate::csv_json_import::{parse_subscriptions_csv, parse_subscriptions_json};
+use crate::error::{Result, StorageError};
+use crate::opml::parse_opml;
 use crate::schema::now_millis;
-use crate::store::OpenTubeStore;
+use crate::store::{OpenTubeBackup, OpenTubeStore};
 
 const MAIN_PROFILE_ID: &str = "allChannels";
 
@@ -67,6 +69,97 @@ pub fn parse_nedb_documents(input: &str) -> Vec<Value> {
 }
 
 impl OpenTubeStore {
+    /// Imports a single `.db`, `.csv`, `.json`, or `.opml`/`.xml` file by inspecting its
+    /// extension and content structure.
+    pub fn import_file(&mut self, path: &Path) -> Result<ImportReport> {
+        let text = std::fs::read_to_string(path)?;
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let mut report = ImportReport::default();
+
+        match ext.as_str() {
+            "csv" => {
+                let subs = parse_subscriptions_csv(&text);
+                report.subscriptions_imported = subs.len();
+                for sub in subs {
+                    self.upsert_subscription(&sub)?;
+                }
+            }
+            "opml" | "xml" => {
+                let subs = parse_opml(&text);
+                report.subscriptions_imported = subs.len();
+                for sub in subs {
+                    self.upsert_subscription(&sub)?;
+                }
+            }
+            "json" => {
+                if let Ok(backup) = serde_json::from_str::<OpenTubeBackup>(&text) {
+                    report.subscriptions_imported = backup.subscriptions.len();
+                    report.playlists_imported = backup.playlists.len();
+                    report.playlist_videos_imported =
+                        backup.playlists.iter().map(|p| p.videos.len()).sum();
+                    report.history_imported = backup.history.len();
+                    report.search_history_imported = backup.search_history.len();
+                    report.settings_imported = 1;
+                    self.import_backup(&backup)?;
+                } else {
+                    let subs = parse_subscriptions_json(&text);
+                    if subs.is_empty() {
+                        return Err(StorageError::InvalidData(
+                            "JSON file did not contain recognized subscriptions or an OpenTube backup".into(),
+                        ));
+                    }
+                    report.subscriptions_imported = subs.len();
+                    for sub in subs {
+                        self.upsert_subscription(&sub)?;
+                    }
+                }
+            }
+            "db" => {
+                let docs = parse_nedb_documents(&text);
+                if docs.is_empty() {
+                    return Err(StorageError::InvalidData(
+                        "No valid records found in .db file".into(),
+                    ));
+                }
+                let has_profiles = docs.iter().any(|d| d.get("subscriptions").and_then(Value::as_array).is_some());
+                let has_playlists = docs.iter().any(|d| d.get("playlistName").is_some());
+                let has_history = docs.iter().any(|d| d.get("videoId").is_some() && d.get("timeWatched").is_some());
+                let has_search = docs.iter().any(|d| d.get("_id").is_some() && d.get("lastUpdatedAt").is_some() && d.get("playlistName").is_none());
+                let has_settings = docs.iter().any(|d| d.get("_id").is_some() && d.get("value").is_some());
+
+                if has_profiles {
+                    report.subscriptions_imported += self.import_freetube_profiles_db(&text)?;
+                }
+                if has_playlists {
+                    let (p, v) = self.import_freetube_playlists_db(&text)?;
+                    report.playlists_imported += p;
+                    report.playlist_videos_imported += v;
+                }
+                if has_history {
+                    report.history_imported += self.import_freetube_history_db(&text)?;
+                }
+                if has_search {
+                    report.search_history_imported += self.import_freetube_search_history_db(&text)?;
+                }
+                if has_settings {
+                    report.settings_imported += self.import_freetube_settings_db(&text)?;
+                }
+            }
+            _ => {
+                return Err(StorageError::InvalidData(format!(
+                    "Unsupported file extension '.{ext}'. Expected .db, .csv, .json, or .opml"
+                )));
+            }
+        }
+
+        Ok(report)
+    }
+
     /// Imports all recognized FreeTube `.db` files found inside `dir`.
     pub fn import_freetube_directory(&mut self, dir: &Path) -> Result<ImportReport> {
         let mut report = ImportReport::default();
