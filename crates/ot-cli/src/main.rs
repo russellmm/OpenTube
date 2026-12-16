@@ -6,9 +6,14 @@ use std::process::ExitCode;
 
 use ot_account::cdp_pipe::read_profile_cookies;
 use ot_account::{find_browser, AccountManager};
+use ot_domain::{SearchItem, SponsorCategory};
+use ot_innertube::{AccountCredentials, InnerTubeClient};
+use ot_sabr::{MediaProxyServer, RegisteredSession};
+use ot_sponsorblock::SponsorBlockClient;
 use ot_storage::OpenTubeStore;
 
-fn main() -> ExitCode {
+#[tokio::main]
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
@@ -18,6 +23,11 @@ fn main() -> ExitCode {
     let result = match args[0].as_str() {
         "storage" => handle_storage(&args[1..]),
         "account" => handle_account(&args[1..]),
+        "search" => handle_search(&args[1..]).await,
+        "rss" => handle_rss(&args[1..]).await,
+        "channel" => handle_channel(&args[1..]).await,
+        "watch" => handle_watch(&args[1..]).await,
+        "sponsorblock" => handle_sponsorblock(&args[1..]).await,
         other => Err(format!("Unknown command: {other}")),
     };
 
@@ -45,7 +55,13 @@ Usage:
   ot-cli account import-cookies <cookies.txt> [--data-dir <dir>]
   ot-cli account set-enabled <true|false> [--data-dir <dir>]
   ot-cli account sign-out [--data-dir <dir>]
-  ot-cli account test-cdp-pipe"
+  ot-cli account test-cdp-pipe
+
+  ot-cli search <query> [--data-dir <dir>]
+  ot-cli rss <channel-id>
+  ot-cli channel <channel-id-or-handle> [--data-dir <dir>]
+  ot-cli watch <video-id> [--data-dir <dir>]
+  ot-cli sponsorblock <video-id>"
     );
 }
 
@@ -76,6 +92,14 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
             None
         }
     })
+}
+
+fn load_creds(args: &[String]) -> AccountCredentials {
+    let data_dir = parse_flag_value(args, "--data-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let mut mgr = AccountManager::new(data_dir);
+    AccountCredentials::from_manager(&mut mgr)
 }
 
 fn handle_storage(args: &[String]) -> Result<(), String> {
@@ -214,4 +238,139 @@ fn handle_account(args: &[String]) -> Result<(), String> {
             "Unknown account subcommand. Expected: detect-browser | status | sign-in | import-cookies | set-enabled | sign-out | test-cdp-pipe".into(),
         ),
     }
+}
+
+async fn handle_search(args: &[String]) -> Result<(), String> {
+    let query = args
+        .first()
+        .ok_or_else(|| "Missing <query> argument".to_string())?;
+    let creds = load_creds(args);
+    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
+    let res = client
+        .search(query, None, &creds)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    println!(
+        "Search results for {:?} (signed_in={}, items={}, has_more={}):",
+        query,
+        creds.is_signed_in(),
+        res.items.len(),
+        res.continuation.is_some()
+    );
+    for item in res.items.iter().take(8) {
+        match item {
+            SearchItem::Video(v) => {
+                println!("  [Video] {} — {} ({}s) [{}]", v.video_id, v.title, v.length_seconds, v.author);
+            }
+            SearchItem::Channel(c) => {
+                println!("  [Channel] {} — {}", c.channel_id, c.name);
+            }
+            SearchItem::Playlist(p) => {
+                println!("  [Playlist] {} — {}", p.playlist_id, p.title);
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn handle_rss(args: &[String]) -> Result<(), String> {
+    let channel_id = args
+        .first()
+        .ok_or_else(|| "Missing <channel-id> argument".to_string())?;
+    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
+    let videos = client
+        .rss_channel_feed(channel_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("RSS feed for {channel_id} ({} entries):", videos.len());
+    for v in videos.iter().take(5) {
+        println!("  {} — {} ({})", v.video_id, v.title, v.author);
+    }
+    Ok(())
+}
+
+async fn handle_channel(args: &[String]) -> Result<(), String> {
+    let target = args
+        .first()
+        .ok_or_else(|| "Missing <channel-id-or-handle> argument".to_string())?;
+    let creds = load_creds(args);
+    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
+    let ch = client
+        .channel(target, None, &creds)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!(
+        "Channel: {} ({}) | subs={:?} | videos={}",
+        ch.name,
+        ch.channel_id,
+        ch.subscriber_count_text,
+        ch.videos.len()
+    );
+    for v in ch.videos.iter().take(5) {
+        println!("  {} — {} ({}s)", v.video_id, v.title, v.length_seconds);
+    }
+    Ok(())
+}
+
+async fn handle_watch(args: &[String]) -> Result<(), String> {
+    let video_id = args
+        .first()
+        .ok_or_else(|| "Missing <video-id> argument".to_string())?;
+    let creds = load_creds(args);
+    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
+    let payload = client
+        .watch(video_id, None, &creds)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    println!("Video: {} ({})", payload.details.title, payload.details.video_id);
+    println!("  Author:      {} ({})", payload.details.author, payload.details.author_id);
+    println!("  Duration:    {}s", payload.details.length_seconds);
+    println!("  Playability: {} ({:?})", payload.playability_status, payload.playability_reason);
+    println!("  Formats:     {}", payload.details.formats.len());
+    println!("  Captions:    {}", payload.details.captions.len());
+    println!("  SABR URL:    {}", payload.sabr.is_some());
+    println!("  HLS URL:     {}", payload.hls_manifest_url.is_some());
+
+    // Quick verification that the localhost media proxy can register and synthesize a DASH MPD.
+    let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;
+    let (_sid, manifest_url) = proxy
+        .register_session(RegisteredSession {
+            video_id: payload.details.video_id.clone(),
+            duration_seconds: payload.details.length_seconds,
+            formats: payload.details.formats.clone(),
+            captions: payload.details.captions.clone(),
+            user_agent: client.user_agent().to_string(),
+            cookie_header: creds.cookie_header,
+        })
+        .await;
+    println!("  Local proxy manifest ready (ephemeral): {}", manifest_url.split('?').next().unwrap_or(""));
+    Ok(())
+}
+
+async fn handle_sponsorblock(args: &[String]) -> Result<(), String> {
+    let video_id = args
+        .first()
+        .ok_or_else(|| "Missing <video-id> argument".to_string())?;
+    let sb = SponsorBlockClient::default_client().map_err(|e| e.to_string())?;
+    let categories = [
+        SponsorCategory::Sponsor,
+        SponsorCategory::Selfpromo,
+        SponsorCategory::Interaction,
+        SponsorCategory::Intro,
+        SponsorCategory::Outro,
+    ];
+    let segments = sb
+        .fetch_segments(video_id, &categories)
+        .await
+        .map_err(|e| e.to_string())?;
+    println!("SponsorBlock segments for {video_id} ({} found):", segments.len());
+    for seg in &segments {
+        println!(
+            "  [{:?}] {:.1}s -> {:.1}s ({})",
+            seg.category, seg.start_seconds, seg.end_seconds, seg.action_type
+        );
+    }
+    Ok(())
 }

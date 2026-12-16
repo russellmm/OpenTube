@@ -1,0 +1,146 @@
+//! Synthesizes a W3C DASH MPD XML manifest pointing media segments through OpenTube's
+//! authenticated localhost proxy so Shaka Player can play adaptive video + audio cleanly.
+
+use ot_domain::StreamFormat;
+
+/// Builds a static DASH MPD XML document for `duration_seconds` and `formats`.
+/// Each representation's `<BaseURL>` points to `stream_url_for(format.itag)`.
+pub fn build_dash_mpd<F>(duration_seconds: i64, formats: &[StreamFormat], stream_url_for: F) -> String
+where
+    F: Fn(u32) -> String,
+{
+    let dur = duration_seconds.max(1);
+    let mut video_reps = Vec::new();
+    let mut audio_reps = Vec::new();
+
+    for fmt in formats {
+        if fmt.url.is_empty() {
+            continue;
+        }
+        let (mime, codecs) = split_mime_and_codecs(&fmt.mime_type);
+        let bandwidth = fmt.bitrate.unwrap_or(500_000).max(1);
+        let base_url = xml_escape(&stream_url_for(fmt.itag));
+
+        if fmt.has_video && !fmt.has_audio {
+            let w = fmt.width.unwrap_or(1280);
+            let h = fmt.height.unwrap_or(720);
+            let fps_attr = fmt
+                .fps
+                .map(|f| format!(" frameRate=\"{f}\""))
+                .unwrap_or_default();
+            let codecs_attr = codecs
+                .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
+                .unwrap_or_default();
+            video_reps.push(format!(
+                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\" width=\"{w}\" height=\"{h}\"{fps_attr}>\n        <BaseURL>{base_url}</BaseURL>\n      </Representation>",
+                fmt.itag,
+                xml_escape(mime),
+            ));
+        } else if fmt.has_audio && !fmt.has_video {
+            let codecs_attr = codecs
+                .map(|c| format!(" codecs=\"{}\"", xml_escape(c)))
+                .unwrap_or_default();
+            audio_reps.push(format!(
+                "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\">\n        <BaseURL>{base_url}</BaseURL>\n      </Representation>",
+                fmt.itag,
+                xml_escape(mime),
+            ));
+        }
+    }
+
+    let mut xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT{dur}S\" minBufferTime=\"PT1.5S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\">\n\
+         \x20\x20<Period>\n"
+    );
+
+    if !video_reps.is_empty() {
+        xml.push_str("    <AdaptationSet id=\"0\" contentType=\"video\" subsegmentAlignment=\"true\">\n");
+        for rep in &video_reps {
+            xml.push_str(rep);
+            xml.push('\n');
+        }
+        xml.push_str("    </AdaptationSet>\n");
+    }
+
+    if !audio_reps.is_empty() {
+        xml.push_str("    <AdaptationSet id=\"1\" contentType=\"audio\" subsegmentAlignment=\"true\">\n");
+        for rep in &audio_reps {
+            xml.push_str(rep);
+            xml.push('\n');
+        }
+        xml.push_str("    </AdaptationSet>\n");
+    }
+
+    xml.push_str("  </Period>\n</MPD>\n");
+    xml
+}
+
+fn split_mime_and_codecs(mime_type: &str) -> (&str, Option<&str>) {
+    let mut parts = mime_type.split(';');
+    let mime = parts.next().unwrap_or("video/mp4").trim();
+    for part in parts {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("codecs=") {
+            let cleaned = rest.trim().trim_matches('"');
+            if !cleaned.is_empty() {
+                return (mime, Some(cleaned));
+            }
+        }
+    }
+    (mime, None)
+}
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_dash_mpd_with_video_and_audio_sets() {
+        let formats = vec![
+            StreamFormat {
+                itag: 248,
+                url: "https://example.com/v".into(),
+                mime_type: "video/webm; codecs=\"vp9\"".into(),
+                quality_label: Some("1080p".into()),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30),
+                bitrate: Some(2_500_000),
+                has_video: true,
+                has_audio: false,
+            },
+            StreamFormat {
+                itag: 251,
+                url: "https://example.com/a".into(),
+                mime_type: "audio/webm; codecs=\"opus\"".into(),
+                quality_label: None,
+                width: None,
+                height: None,
+                fps: None,
+                bitrate: Some(160_000),
+                has_video: false,
+                has_audio: true,
+            },
+        ];
+
+        let mpd = build_dash_mpd(212, &formats, |itag| {
+            format!("http://127.0.0.1:9999/stream/s1/{itag}?token=abc&x=1")
+        });
+        assert!(mpd.contains("mediaPresentationDuration=\"PT212S\""));
+        assert!(mpd.contains("contentType=\"video\""));
+        assert!(mpd.contains("contentType=\"audio\""));
+        assert!(mpd.contains("codecs=\"vp9\""));
+        assert!(mpd.contains("codecs=\"opus\""));
+        assert!(mpd.contains("token=abc&amp;x=1"));
+    }
+}

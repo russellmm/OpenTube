@@ -1,0 +1,460 @@
+//! Async InnerTube HTTP client supporting both anonymous and signed-in YouTube sessions.
+
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use ot_account::AccountManager;
+use ot_domain::{ChannelDetails, PlaylistSummary, SearchResults, VideoDetails, VideoSummary};
+
+use crate::error::{InnerTubeError, Result};
+use crate::parsers::{
+    parse_channel_response, parse_playlist_response, parse_search_response, parse_watch_payload,
+};
+use crate::rss::parse_channel_rss_xml;
+
+const WEB_CLIENT_NAME: &str = "WEB";
+const WEB_CLIENT_NAME_HEADER: &str = "1";
+const WEB_CLIENT_VERSION: &str = "2.20261201.00.00";
+const DEFAULT_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const ANON_CONSENT_COOKIE: &str = "SOCS=CAI; CONSENT=YES+";
+
+/// Optional credentials snapshot taken from `AccountManager` for outgoing YouTube requests.
+#[derive(Debug, Clone, Default)]
+pub struct AccountCredentials {
+    pub cookie_header: Option<String>,
+    pub authorization_header: Option<String>,
+}
+
+impl AccountCredentials {
+    pub fn from_manager(mgr: &mut AccountManager) -> Self {
+        Self {
+            cookie_header: mgr.cookie_header(),
+            authorization_header: mgr.authorization_header(),
+        }
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.cookie_header.is_some() && self.authorization_header.is_some()
+    }
+}
+
+/// SABR streaming metadata returned by `/youtubei/v1/player` when available.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SabrMetadata {
+    pub server_abr_streaming_url: String,
+    pub ustreamer_config: Option<String>,
+}
+
+/// Complete resolved watch payload returned by `InnerTubeClient::watch`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchPayload {
+    pub details: VideoDetails,
+    pub playability_status: String,
+    pub playability_reason: Option<String>,
+    pub hls_manifest_url: Option<String>,
+    pub sabr: Option<SabrMetadata>,
+}
+
+/// Paginated YouTube playlist page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistPage {
+    pub summary: PlaylistSummary,
+    pub videos: Vec<VideoSummary>,
+    pub continuation: Option<String>,
+}
+
+/// Stateless, privacy-respecting InnerTube HTTP client (`cookie_store(false)`).
+#[derive(Clone)]
+pub struct InnerTubeClient {
+    http: reqwest::Client,
+    user_agent: String,
+}
+
+impl InnerTubeClient {
+    pub fn new() -> Result<Self> {
+        Self::with_user_agent(DEFAULT_USER_AGENT)
+    }
+
+    pub fn with_user_agent(user_agent: impl Into<String>) -> Result<Self> {
+        let http = reqwest::Client::builder().build()?;
+        Ok(Self {
+            http,
+            user_agent: user_agent.into(),
+        })
+    }
+
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
+    }
+
+    fn base_context(&self) -> Value {
+        json!({
+            "client": {
+                "clientName": WEB_CLIENT_NAME,
+                "clientVersion": WEB_CLIENT_VERSION,
+                "hl": "en",
+                "gl": "US",
+                "userAgent": self.user_agent,
+            }
+        })
+    }
+
+    fn build_headers(&self, creds: &AccountCredentials) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Ok(ua) = HeaderValue::from_str(&self.user_agent) {
+            headers.insert(USER_AGENT, ua);
+        }
+        headers.insert(REFERER, HeaderValue::from_static("https://www.youtube.com/"));
+        headers.insert(ORIGIN, HeaderValue::from_static("https://www.youtube.com"));
+        headers.insert(
+            "X-Youtube-Client-Name",
+            HeaderValue::from_static(WEB_CLIENT_NAME_HEADER),
+        );
+        headers.insert(
+            "X-Youtube-Client-Version",
+            HeaderValue::from_static(WEB_CLIENT_VERSION),
+        );
+        headers.insert("Sec-Fetch-Site", HeaderValue::from_static("same-origin"));
+        headers.insert("Sec-Fetch-Mode", HeaderValue::from_static("same-origin"));
+
+        if let (Some(cookie), Some(auth)) = (&creds.cookie_header, &creds.authorization_header) {
+            if let Ok(v) = HeaderValue::from_str(cookie) {
+                headers.insert(COOKIE, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(auth) {
+                headers.insert(AUTHORIZATION, v);
+            }
+            headers.insert(
+                "X-Youtube-Bootstrap-Logged-In",
+                HeaderValue::from_static("true"),
+            );
+        } else {
+            headers.insert(COOKIE, HeaderValue::from_static(ANON_CONSENT_COOKIE));
+            headers.insert(
+                "X-Youtube-Bootstrap-Logged-In",
+                HeaderValue::from_static("false"),
+            );
+        }
+
+        headers
+    }
+
+    async fn post_innertube(
+        &self,
+        endpoint: &str,
+        body: &Value,
+        creds: &AccountCredentials,
+    ) -> Result<Value> {
+        let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
+        let resp = self
+            .http
+            .post(&url)
+            .headers(self.build_headers(creds))
+            .json(body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(InnerTubeError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    /// Searches YouTube for videos, channels, and playlists.
+    pub async fn search(
+        &self,
+        query: &str,
+        continuation: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<SearchResults> {
+        let body = match continuation {
+            Some(tok) => json!({
+                "context": self.base_context(),
+                "continuation": tok,
+            }),
+            None => json!({
+                "context": self.base_context(),
+                "query": query,
+            }),
+        };
+
+        let json = self.post_innertube("search", &body, creds).await?;
+        let (items, next_continuation) = parse_search_response(&json);
+        Ok(SearchResults {
+            query: query.to_string(),
+            items,
+            continuation: next_continuation,
+        })
+    }
+
+    /// Fetches YouTube search autocomplete suggestions (truncated to 100 chars).
+    pub async fn search_suggestions(&self, query: &str) -> Result<Vec<String>> {
+        if query.is_empty() || query.len() > 100 {
+            return Ok(Vec::new());
+        }
+        let resp = self
+            .http
+            .get("https://suggestqueries-clients6.youtube.com/complete/search")
+            .query(&[
+                ("client", "youtube"),
+                ("ds", "yt"),
+                ("q", query),
+                ("xhr", "t"),
+            ])
+            .header(USER_AGENT, &self.user_agent)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Ok(Vec::new());
+        }
+
+        let json: Value = resp.json().await?;
+        let suggestions = json
+            .get(1)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|entry| entry.get(0).and_then(Value::as_str).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(suggestions)
+    }
+
+    /// Resolves a channel handle (e.g. `@rustlang`) to a `UC...` browse ID.
+    pub async fn resolve_channel_id(
+        &self,
+        id_or_handle: &str,
+        creds: &AccountCredentials,
+    ) -> Result<String> {
+        let trimmed = id_or_handle.trim();
+        if trimmed.starts_with("UC") && !trimmed.contains('/') {
+            return Ok(trimmed.to_string());
+        }
+
+        let handle = if trimmed.starts_with('@') {
+            trimmed.to_string()
+        } else {
+            format!("@{trimmed}")
+        };
+        let body = json!({
+            "context": self.base_context(),
+            "url": format!("https://www.youtube.com/{handle}"),
+        });
+        let resp = self
+            .post_innertube("navigation/resolve_url", &body, creds)
+            .await?;
+
+        resp.pointer("/endpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                InnerTubeError::Parse(format!("Could not resolve channel handle {handle}"))
+            })
+    }
+
+    /// Fetches a channel's metadata and Videos tab (supports `UC...` IDs or `@handles`).
+    pub async fn channel(
+        &self,
+        id_or_handle: &str,
+        continuation: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<ChannelDetails> {
+        let browse_id = self.resolve_channel_id(id_or_handle, creds).await?;
+        let body = match continuation {
+            Some(tok) => json!({
+                "context": self.base_context(),
+                "continuation": tok,
+            }),
+            None => json!({
+                "context": self.base_context(),
+                "browseId": browse_id,
+                // Params for the "Videos" tab on YouTube channel pages.
+                "params": "EgZ2aWRlb3PyBgQKAjoA",
+            }),
+        };
+
+        let json = self.post_innertube("browse", &body, creds).await?;
+        Ok(parse_channel_response(&json, &browse_id))
+    }
+
+    /// Fetches a YouTube playlist by ID (`PL...`, `UU...`, etc.).
+    pub async fn playlist(
+        &self,
+        playlist_id: &str,
+        continuation: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<PlaylistPage> {
+        let browse_id = if playlist_id.starts_with("VL") {
+            playlist_id.to_string()
+        } else {
+            format!("VL{playlist_id}")
+        };
+
+        let body = match continuation {
+            Some(tok) => json!({
+                "context": self.base_context(),
+                "continuation": tok,
+            }),
+            None => json!({
+                "context": self.base_context(),
+                "browseId": browse_id,
+            }),
+        };
+
+        let json = self.post_innertube("browse", &body, creds).await?;
+        Ok(parse_playlist_response(&json, playlist_id))
+    }
+
+    /// Fetches video details and streaming formats directly through `/youtubei/v1/player`
+    /// (with an optional BotGuard `po_token`) plus channel owner metadata from `/youtubei/v1/next`.
+    pub async fn watch(
+        &self,
+        video_id: &str,
+        po_token: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<WatchPayload> {
+        let mut player_body = json!({
+            "context": self.base_context(),
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+
+        if let Some(pot) = po_token {
+            player_body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
+        }
+
+        let player_json = self.post_innertube("player", &player_body, creds).await?;
+
+        let next_body = json!({
+            "context": self.base_context(),
+            "videoId": video_id,
+        });
+        let next_json = self.post_innertube("next", &next_body, creds).await.ok();
+
+        parse_watch_payload(&player_json, next_json.as_ref())
+    }
+
+    /// Fetches the lightweight YouTube Atom RSS feed for a channel ID (`UC...`).
+    pub async fn rss_channel_feed(&self, channel_id: &str) -> Result<Vec<VideoSummary>> {
+        let url = format!("https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}");
+        let resp = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, &self.user_agent)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(InnerTubeError::HttpStatus {
+                status: status.as_u16(),
+                body: text,
+            });
+        }
+        Ok(parse_channel_rss_xml(&text))
+    }
+
+    /// Permanently clears watch history on the signed-in YouTube account without touching
+    /// OpenTube's local SQLite watch history.
+    pub async fn clear_account_watch_history(&self, creds: &AccountCredentials) -> Result<()> {
+        if !creds.is_signed_in() {
+            return Err(InnerTubeError::AccountRequired);
+        }
+
+        let browse_body = json!({
+            "context": self.base_context(),
+            "browseId": "FEhistory",
+        });
+        let history_page = self.post_innertube("browse", &browse_body, creds).await?;
+
+        let feedback_token = find_clear_history_feedback_token(&history_page).ok_or_else(|| {
+            InnerTubeError::Parse(
+                "Could not locate clear-watch-history feedback token on FEhistory".into(),
+            )
+        })?;
+
+        let feedback_body = json!({
+            "context": self.base_context(),
+            "feedbackTokens": [feedback_token],
+        });
+        let _ = self
+            .post_innertube("feedback", &feedback_body, creds)
+            .await?;
+        Ok(())
+    }
+}
+
+fn find_clear_history_feedback_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(btn) = map.get("buttonRenderer") {
+                let label = btn
+                    .pointer("/text/runs/0/text")
+                    .or_else(|| btn.pointer("/text/simpleText"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if label.contains("clear") && label.contains("watch history") {
+                    if let Some(tok) = find_first_feedback_token(btn) {
+                        return Some(tok);
+                    }
+                }
+            }
+            for val in map.values() {
+                if let Some(tok) = find_clear_history_feedback_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                if let Some(tok) = find_clear_history_feedback_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_first_feedback_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(tok) = map.get("feedbackToken").and_then(Value::as_str) {
+                return Some(tok.to_string());
+            }
+            for val in map.values() {
+                if let Some(tok) = find_first_feedback_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                if let Some(tok) = find_first_feedback_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}

@@ -1,0 +1,16 @@
+[package]
+name = "ot-player-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+boa_engine.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -6,8 +6,13 @@ license.workspace = true
 
 [dependencies]
 ot-account.workspace = true
+ot-domain.workspace = true
+ot-innertube.workspace = true
+ot-sabr.workspace = true
+ot-sponsorblock.workspace = true
 ot-storage.workspace = true
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
