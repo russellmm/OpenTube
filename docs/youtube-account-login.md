@@ -39,9 +39,9 @@ All account files live under `<data_dir>` (`%APPDATA%\OpenTube` on Windows, `~/.
 
 When enabled in **Settings → YouTube Account → Use YouTube's player when OpenTube's player fails** (or triggered manually via the **YouTube Player** button under a video):
 
-- Mounts an isolated Tauri v2 child WebView (`ytfallback`) directly over the watch page's player container using its own profile directory (`<data_dir>/ytfallback-profile`).
+- Mounts an isolated Tauri v2 child WebView (`ytfallback`) directly over the watch page's player container using its own profile directory (`<data_dir>/ytfallback-profile`) with `.incognito(true)` enabled, launched off the main UI thread (`async` + `spawn_blocking`) so WebView2 creation never blocks the app window.
 - `ytfallback` has **zero Tauri IPC capability grants** (`capabilities/default.json` grants access only to `main`).
-- Before navigating to the video, clears prior session browsing data (`clear_all_browsing_data()`), sets consent cookies (`SOCS=CAI`, `CONSENT=YES+`) natively via `Webview::set_cookie`, and—only when the user has signed in and enabled their account—injects active decrypted `youtube.com` cookies (preserving `HttpOnly`, `Secure`, `Domain`, and `Path`).
+- Starts each fallback session in a clean in-memory incognito profile, sets consent cookies (`SOCS=CAI`, `CONSENT=YES+`) natively via `Webview::set_cookie`, and—only when the user has signed in and enabled their account—injects active decrypted `youtube.com` cookies (preserving `HttpOnly`, `Secure`, `Domain`, and `Path`) before navigating to the video.
 - Injects CSS hiding YouTube chrome so `#movie_player` fills the player area cleanly.
 - Restricts navigation to `https://www.youtube.com/watch?`; clicking other links opens them in the user's normal system browser instead.
 

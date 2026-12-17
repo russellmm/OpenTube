@@ -200,7 +200,7 @@ fn main() {
                     WindowEvent::Moved(_) => {
                         track_normal_bounds(window);
                     }
-                    WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+                    WindowEvent::CloseRequested { .. } => {
                         save_window_bounds(window);
                     }
                     _ => {}

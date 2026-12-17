@@ -716,13 +716,15 @@ pub fn account_status(state: State<'_, AppState>) -> Result<AccountStatus, Strin
 }
 
 #[tauri::command]
-pub fn account_sign_in(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+pub async fn account_sign_in(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
     let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
     mgr.sign_in().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn account_finish_sign_in(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+pub async fn account_finish_sign_in(
+    state: State<'_, AppState>,
+) -> Result<AccountActionResult, String> {
     let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
     mgr.finish_sign_in().map_err(|e| e.to_string())
 }
@@ -737,7 +739,7 @@ pub fn account_set_enabled(
 }
 
 #[tauri::command]
-pub fn account_sign_out(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
+pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountActionResult, String> {
     let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
     mgr.sign_out().map_err(|e| e.to_string())
 }
@@ -1032,9 +1034,12 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+// NOTE: These commands MUST be `async` so they execute off the main UI thread.
+// In Tauri v2, `Window::add_child` dispatches to `run_on_main_thread` and blocks on `rx.recv()`,
+// which deadlocks the Windows WebView2 main thread if called from a synchronous command.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn open_youtube_fallback(
+pub async fn open_youtube_fallback(
     app: AppHandle,
     state: State<'_, AppState>,
     video_id: String,
@@ -1044,22 +1049,34 @@ pub fn open_youtube_fallback(
     width: f64,
     height: f64,
 ) -> Result<(), String> {
-    youtube_fallback::open_fallback(
-        &app,
-        &state,
-        &video_id,
-        start_seconds,
-        youtube_fallback::FallbackRect {
-            x,
-            y,
-            width,
-            height,
-        },
-    )
+    let data_dir = state.data_dir.clone();
+    let active_cookies = {
+        let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
+        mgr.active_account_cookies()
+    };
+    let rect = youtube_fallback::FallbackRect {
+        x,
+        y,
+        width,
+        height,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        youtube_fallback::open_fallback(
+            &app,
+            &data_dir,
+            active_cookies,
+            &video_id,
+            start_seconds,
+            rect,
+        )
+    })
+    .await
+    .map_err(|e| format!("Fallback task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn resize_youtube_fallback(
+pub async fn resize_youtube_fallback(
     app: AppHandle,
     x: f64,
     y: f64,
@@ -1070,6 +1087,6 @@ pub fn resize_youtube_fallback(
 }
 
 #[tauri::command]
-pub fn close_youtube_fallback(app: AppHandle) {
+pub async fn close_youtube_fallback(app: AppHandle) {
     youtube_fallback::close_fallback(&app);
 }

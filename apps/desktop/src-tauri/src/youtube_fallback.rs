@@ -6,12 +6,14 @@
 //! - Loads only `https://www.youtube.com/watch?v=...`; external links open in the system browser.
 //! - Injects CSS hiding YouTube chrome so only `#movie_player` fills the player area.
 
+use std::path::Path;
+
 use tauri::webview::{Cookie, WebviewBuilder};
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::state::AppState;
+use ot_domain::AccountCookie;
 
 pub const FALLBACK_WEBVIEW_LABEL: &str = "ytfallback";
 
@@ -75,9 +77,13 @@ pub struct FallbackRect {
 
 /// Opens (or replaces) the isolated YouTube Player Fallback child WebView positioned
 /// directly over the player area inside the main window.
+///
+/// MUST be invoked from a background/blocking worker thread (never synchronously on the main
+/// UI thread), because `Window::add_child` dispatches onto the main thread and waits on a channel.
 pub fn open_fallback(
     app: &AppHandle,
-    state: &AppState,
+    data_dir: &Path,
+    active_cookies: Vec<AccountCookie>,
     video_id: &str,
     start_seconds: u32,
     rect: FallbackRect,
@@ -105,19 +111,14 @@ pub fn open_fallback(
     }
     let watch_url = Url::parse(&url_str).map_err(|e| e.to_string())?;
 
-    // Snapshot decrypted YouTube cookies only when the user explicitly enabled their account.
-    let active_cookies = {
-        let mut mgr = state.account.lock().map_err(|e| e.to_string())?;
-        mgr.active_account_cookies()
-    };
-
-    let fallback_profile = state.data_dir.join("ytfallback-profile");
+    let fallback_profile = data_dir.join("ytfallback-profile");
     let _ = std::fs::create_dir_all(&fallback_profile);
 
     let blank_url = Url::parse("about:blank").map_err(|e| e.to_string())?;
     let app_for_nav = app.clone();
     let builder = WebviewBuilder::new(FALLBACK_WEBVIEW_LABEL, WebviewUrl::External(blank_url))
         .data_directory(fallback_profile)
+        .incognito(true)
         .initialization_script(PLAYER_ONLY_INIT_SCRIPT)
         .on_navigation(move |target_url| {
             let s = target_url.as_str();
@@ -140,9 +141,8 @@ pub fn open_fallback(
         .add_child(builder, pos, size)
         .map_err(|e| format!("Failed to mount YouTube fallback WebView: {e}"))?;
 
-    // Clear prior session data before injecting fresh consent + optional account cookies.
-    let _ = webview.clear_all_browsing_data();
-
+    // Inject consent cookies and optional active signed-in cookies synchronously into the
+    // clean incognito session before navigating to YouTube (avoids async ClearBrowsingDataAll race).
     for (name, value) in [("SOCS", "CAI"), ("CONSENT", "YES+")] {
         let mut c = Cookie::new(name, value);
         c.set_domain(".youtube.com");

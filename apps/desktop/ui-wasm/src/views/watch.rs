@@ -803,12 +803,20 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
     let Some(stage) = dom::by_id("player-stage") else {
         return;
     };
-    let vid = match store.borrow().watch.as_ref() {
-        Some(w) => w.details.video_id.clone(),
-        None => return,
+    let (vid, already_fallback) = {
+        let st = store.borrow();
+        let Some(w) = st.watch.as_ref() else {
+            return;
+        };
+        (w.details.video_id.clone(), st.using_fallback)
     };
 
     if enable {
+        if already_fallback {
+            return;
+        }
+        // Mark active before awaiting so simultaneous Shaka + <video> error events cannot race.
+        store.borrow_mut().using_fallback = true;
         if let Some(v) = dom::by_id_video("video-player") {
             let _ = v.pause();
         }
@@ -824,7 +832,6 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
         .await
         {
             Ok(()) => {
-                store.borrow_mut().using_fallback = true;
                 if let Some(btn) = dom::by_id("btn-yt-fallback") {
                     btn.set_text_content(Some("Back to OpenTube Player"));
                 }
@@ -842,7 +849,10 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
                 tauri_ipc::bridge_observe_fallback_bounds(&stage, &dom::main_el(), &on_rect);
                 on_rect.forget();
             }
-            Err(e) => dom::toast(&format!("Could not open YouTube player fallback: {e}")),
+            Err(e) => {
+                store.borrow_mut().using_fallback = false;
+                dom::toast(&format!("Could not open YouTube player fallback: {e}"));
+            }
         }
     } else {
         store.borrow_mut().using_fallback = false;
