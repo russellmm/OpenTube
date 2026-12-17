@@ -140,6 +140,7 @@ fn crud_round_trip_across_all_tables() {
                 length_seconds: 95,
                 view_count: Some(1234),
                 published: Some(1_700_000_000),
+                published_text: None,
                 is_live: false,
                 is_upcoming: false,
                 thumbnail_url: None,

@@ -29,22 +29,60 @@ pub struct BufferedRange {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct ClientAbrState {
-    #[prost(int64, optional, tag = "16")]
+    #[prost(int64, optional, tag = "13")]
+    pub time_since_last_manual_format_selection_ms: Option<i64>,
+    #[prost(int32, optional, tag = "16")]
+    pub last_manual_selected_resolution: Option<i32>,
+    #[prost(int32, optional, tag = "18")]
+    pub client_viewport_width: Option<i32>,
+    #[prost(int32, optional, tag = "19")]
+    pub client_viewport_height: Option<i32>,
+    #[prost(int32, optional, tag = "21")]
+    pub sticky_resolution: Option<i32>,
+    #[prost(int64, optional, tag = "23")]
+    pub bandwidth_estimate: Option<i64>,
+    #[prost(int64, optional, tag = "28")]
     pub player_time_ms: Option<i64>,
-    #[prost(int32, optional, tag = "28")]
-    pub enabled_track_types_bitfield: Option<i32>,
-    #[prost(int32, optional, tag = "40")]
-    pub max_pacing_rate: Option<i32>,
-    #[prost(float, optional, tag = "43")]
+    #[prost(float, optional, tag = "35")]
     pub playback_rate: Option<f32>,
+    #[prost(int32, optional, tag = "40")]
+    pub enabled_track_types_bitfield: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ClientInfo {
+    #[prost(int32, optional, tag = "16")]
+    pub client_name: Option<i32>,
+    #[prost(string, optional, tag = "17")]
+    pub client_version: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SabrContext {
+    #[prost(int32, optional, tag = "1")]
+    pub r#type: Option<i32>,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub value: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SabrContextUpdate {
+    #[prost(int32, optional, tag = "1")]
+    pub r#type: Option<i32>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub value: Option<Vec<u8>>,
 }
 
 #[derive(Clone, PartialEq, Message)]
 pub struct StreamerContext {
+    #[prost(message, optional, tag = "1")]
+    pub client_info: Option<ClientInfo>,
     #[prost(bytes = "vec", optional, tag = "2")]
     pub po_token: Option<Vec<u8>>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub playback_cookie: Option<Vec<u8>>,
+    #[prost(message, repeated, tag = "5")]
+    pub sabr_contexts: Vec<SabrContext>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -52,11 +90,9 @@ pub struct VideoPlaybackAbrRequest {
     #[prost(message, optional, tag = "1")]
     pub client_abr_state: Option<ClientAbrState>,
     #[prost(message, repeated, tag = "2")]
-    pub selected_format_ids: Vec<FormatId>,
+    pub initialization_format_ids: Vec<FormatId>,
     #[prost(message, repeated, tag = "3")]
     pub buffered_ranges: Vec<BufferedRange>,
-    #[prost(int64, optional, tag = "4")]
-    pub player_time_ms: Option<i64>,
     #[prost(bytes = "vec", optional, tag = "5")]
     pub video_playback_ustreamer_config: Option<Vec<u8>>,
     #[prost(message, repeated, tag = "16")]
@@ -139,28 +175,37 @@ mod tests {
     fn prost_sabr_request_round_trips() {
         let req = VideoPlaybackAbrRequest {
             client_abr_state: Some(ClientAbrState {
+                time_since_last_manual_format_selection_ms: Some(0),
+                last_manual_selected_resolution: Some(1080),
+                client_viewport_width: Some(1920),
+                client_viewport_height: Some(1080),
+                sticky_resolution: Some(1080),
+                bandwidth_estimate: Some(5_000_000),
                 player_time_ms: Some(15_000),
+                playback_rate: Some(1.0),
                 enabled_track_types_bitfield: Some(0),
-                max_pacing_rate: None,
-                playback_rate: Some(1.25),
             }),
-            selected_format_ids: vec![FormatId {
-                itag: Some(248),
+            initialization_format_ids: vec![],
+            buffered_ranges: vec![],
+            video_playback_ustreamer_config: Some(vec![1, 2, 3]),
+            selected_audio_format_ids: vec![FormatId {
+                itag: Some(140),
                 last_modified: Some(1_700_000_000),
                 xtags: None,
             }],
-            buffered_ranges: vec![],
-            player_time_ms: Some(15_000),
-            video_playback_ustreamer_config: Some(vec![1, 2, 3]),
-            selected_audio_format_ids: vec![],
             selected_video_format_ids: vec![FormatId {
                 itag: Some(248),
                 last_modified: Some(1_700_000_000),
                 xtags: None,
             }],
             streamer_context: Some(StreamerContext {
+                client_info: Some(ClientInfo {
+                    client_name: Some(1),
+                    client_version: Some("2.20261216.00.00".into()),
+                }),
                 po_token: Some(b"potoken-bytes".to_vec()),
                 playback_cookie: None,
+                sabr_contexts: vec![],
             }),
         };
 

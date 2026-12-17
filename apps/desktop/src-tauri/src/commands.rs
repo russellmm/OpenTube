@@ -21,6 +21,7 @@ use ot_sponsorblock::SponsorBlockClient;
 use ot_storage::csv_json_import::export_subscriptions_csv;
 use ot_storage::opml::{export_opml, parse_opml};
 
+use crate::botguard::WebSabrOutcome;
 use crate::power;
 use crate::state::AppState;
 use crate::youtube_fallback;
@@ -276,6 +277,7 @@ pub async fn refresh_subscriptions(
                         length_seconds: v.length_seconds,
                         view_count: v.view_count,
                         published: v.published,
+                        published_text: None,
                         is_live: v.is_live,
                         is_upcoming: v.is_upcoming,
                         thumbnail_url: v.thumbnail_url,
@@ -291,6 +293,93 @@ pub async fn refresh_subscriptions(
                     let _ = store.upsert_cached_feed(&feed);
                 }
                 feeds_by_channel.insert(channel_id, feed);
+            }
+        }
+    }
+
+    // YouTube's Atom RSS XML omits upcoming-premiere and live flags, so any recent (<30d)
+    // low-view (<=50) RSS entry without duration is enriched once via InnerTube channel browse
+    // to detect upcoming premieres (and scheduled start times) accurately.
+    let now = now_millis();
+    let recent_cutoff = now - 30 * 86_400 * 1000;
+    let sub_names: std::collections::HashMap<String, String> = subs
+        .iter()
+        .map(|s| (s.channel_id.clone(), s.name.clone()))
+        .collect();
+
+    let candidate_channels: Vec<String> = feeds_by_channel
+        .iter()
+        .filter(|(id, feed)| {
+            subscribed_ids.contains(*id)
+                && feed.videos.iter().any(|v| {
+                    v.length_seconds == 0
+                        && !v.is_upcoming
+                        && v.view_count.unwrap_or(0) <= 50
+                        && v.published.unwrap_or(0) >= recent_cutoff
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .take(25)
+        .collect();
+
+    if !candidate_channels.is_empty() {
+        let creds = snapshot_creds(&state);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut handles = Vec::with_capacity(candidate_channels.len());
+        for cid in candidate_channels {
+            let client = state.innertube.clone();
+            let c = creds.clone();
+            let name = sub_names.get(&cid).cloned();
+            let permit_sem = std::sync::Arc::clone(&semaphore);
+            handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok()?;
+                let ch = client
+                    .channel(&cid, ChannelVideoSort::Newest, None, name.as_deref(), &c)
+                    .await
+                    .ok()?;
+                Some((cid, ch.videos))
+            }));
+        }
+
+        for handle in handles {
+            if let Ok(Some((cid, it_videos))) = handle.await {
+                if let Some(feed) = feeds_by_channel.get_mut(&cid) {
+                    let by_id: std::collections::HashMap<&str, &VideoSummary> = it_videos
+                        .iter()
+                        .map(|v| (v.video_id.as_str(), v))
+                        .collect();
+                    let mut changed = false;
+                    for item in &mut feed.videos {
+                        if let Some(meta) = by_id.get(item.video_id.as_str()) {
+                            if item.is_upcoming != meta.is_upcoming {
+                                item.is_upcoming = meta.is_upcoming;
+                                changed = true;
+                            }
+                            if item.is_live != meta.is_live {
+                                item.is_live = meta.is_live;
+                                changed = true;
+                            }
+                            if meta.length_seconds > 0 && item.length_seconds != meta.length_seconds {
+                                item.length_seconds = meta.length_seconds;
+                                changed = true;
+                            }
+                            if meta.is_upcoming && meta.published_text.is_some() {
+                                if item.published_text != meta.published_text {
+                                    item.published_text = meta.published_text.clone();
+                                    changed = true;
+                                }
+                            } else if !meta.is_upcoming && item.published_text.is_some() {
+                                item.published_text = None;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        if let Ok(store) = state.store.lock() {
+                            let _ = store.upsert_cached_feed(feed);
+                        }
+                    }
+                }
             }
         }
     }
@@ -334,7 +423,11 @@ fn flatten_cached_feeds(
             usize::MAX
         };
 
-        for v in feed.videos.into_iter().take(max_per_channel) {
+        let mut kept_for_channel = 0usize;
+        for v in feed.videos {
+            if kept_for_channel >= max_per_channel {
+                break;
+            }
             if !seen_video_ids.insert(v.video_id.clone()) {
                 continue;
             }
@@ -354,6 +447,7 @@ fn flatten_cached_feeds(
                 continue;
             }
 
+            kept_for_channel += 1;
             videos.push(VideoSummary {
                 video_id: v.video_id,
                 title: v.title,
@@ -362,7 +456,7 @@ fn flatten_cached_feeds(
                 length_seconds: v.length_seconds,
                 view_count: v.view_count,
                 published: v.published,
-                published_text: None,
+                published_text: v.published_text,
                 thumbnail_url: v.thumbnail_url,
                 is_live: v.is_live,
                 is_upcoming: v.is_upcoming,
@@ -518,50 +612,49 @@ pub async fn prepare_watch(
         store.load_settings().unwrap_or_default()
     };
 
-    // Engine 1 (Primary): IOS adaptive DASH (fast, ad-free, up to 4K) + ANDROID_VR fallback.
-    let mut payload = state
-        .innertube
-        .watch(&video_id, None, &creds)
+    // Engine 1 (Primary): WEB SABR UMP with watch-page `ytAtN` BotGuard content-bound PO token
+    // and `player_es6` `n`-sig deciphering — full-length, ad-free up to 4K.
+    let mut sabr_config: Option<SabrSessionConfig> = None;
+    let payload = match state
+        .botguard
+        .prepare_web_sabr_session(
+            &app,
+            state.data_dir.clone(),
+            &state.innertube,
+            &video_id,
+            &creds,
+        )
         .await
-        .map_err(|e| e.to_string())?;
-    let mut minted_po_token: Option<String> = None;
-
-    let primary_playable = payload.playability_status == "OK"
-        && payload.details.formats.iter().any(|f| !f.url.is_empty());
-
-    // Engine 2 (Secondary ad-free native insurance): BotGuard PO Token + WEB / SABR UMP.
-    if !primary_playable {
-        if let Ok(minted) = state
-            .botguard
-            .get_or_mint(
-                &app,
-                state.data_dir.clone(),
-                &state.proxy,
-                &state.innertube,
-                &creds,
-            )
-            .await
-        {
-            if let Ok(web_payload) = state
-                .innertube
-                .watch_web_with_po_token(
-                    &video_id,
-                    &minted.po_token,
-                    Some(&minted.visitor_data),
-                    &creds,
-                )
-                .await
-            {
-                let web_has_streams = web_payload.playability_status == "OK"
-                    && (web_payload.details.formats.iter().any(|f| !f.url.is_empty())
-                        || (web_payload.sabr.is_some() && !web_payload.details.formats.is_empty()));
-                if web_has_streams {
-                    minted_po_token = Some(minted.po_token);
-                    payload = web_payload;
-                }
-            }
+    {
+        Ok(WebSabrOutcome::Playable(resolved)) => {
+            let ust_bytes = resolved
+                .payload
+                .sabr
+                .as_ref()
+                .and_then(|s| s.ustreamer_config.as_deref())
+                .and_then(decode_base64_flex);
+            sabr_config = Some(SabrSessionConfig {
+                server_abr_streaming_url: resolved.deciphered_sabr_url,
+                ustreamer_config: ust_bytes,
+                po_token: decode_base64_flex(&resolved.po_token),
+                client_version: resolved.client_version,
+                duration_seconds: resolved.payload.details.length_seconds,
+                formats: resolved.payload.details.formats.clone(),
+            });
+            resolved.payload
         }
-    }
+        Ok(WebSabrOutcome::NonPlayable(payload)) => payload,
+        Err(err) => {
+            eprintln!("[OpenTube] WEB SABR setup failed for {video_id}: {err}");
+            // Retrieve clean WEB metadata/playability status so the Watch page can still render
+            // details or switch to the isolated YouTube Player fallback.
+            state
+                .innertube
+                .watch(&video_id, None, &creds)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
 
     let stream_ua = if payload.stream_user_agent.is_empty() {
         state.innertube.user_agent().to_string()
@@ -569,11 +662,6 @@ pub async fn prepare_watch(
         payload.stream_user_agent.clone()
     };
 
-    let sabr_config = payload.sabr.as_ref().map(|s| SabrSessionConfig {
-        server_abr_streaming_url: s.server_abr_streaming_url.clone(),
-        ustreamer_config: s.ustreamer_config.as_deref().and_then(decode_base64_flex),
-        po_token: minted_po_token.as_deref().and_then(decode_base64_flex),
-    });
     let allow_sabr = sabr_config.is_some();
 
     let (session_id, manifest_url) = state
@@ -627,8 +715,11 @@ pub async fn prepare_watch(
 
     let sponsor_segments = fetch_sponsorblock_if_enabled(&settings, &payload.details).await;
 
-    let should_fallback = payload.playability_status != "OK"
-        || (muxed_stream_url.is_none() && formats.is_empty());
+    let is_upcoming_premiere =
+        payload.details.is_upcoming || payload.playability_status == "LIVE_STREAM_OFFLINE";
+    let should_fallback = !is_upcoming_premiere
+        && (payload.playability_status != "OK"
+            || (muxed_stream_url.is_none() && formats.is_empty()));
 
     Ok(WatchSessionResponse {
         session_id,

@@ -21,10 +21,16 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 - Automatically backfill missing channel avatar (`thumbnail_url`) entries in SQLite for subscriptions imported from CSV or OPML (which do not include channel pictures).
 - Automatically updates the stored avatar whenever a subscribed channel is visited, runs a bounded background backfill after CSV/OPML import or on the Channels view, and offers a manual **Refresh Avatars** button.
 
-### 8. Secondary Native Stream Engine — BotGuard PO Token + Full SABR UMP *(Implemented)*
-- Add an optional, secondary ad-free native playback path behind OpenTube's primary `IOS` adaptive DASH engine (and before falling back to the isolated YouTube Player WebView):
-  - **BotGuard PO Token Minter:** Isolated, off-main-thread hidden WebView helper that runs YouTube's WebPo/BotGuard challenge to mint and cache `poToken` + `visitorData`.
-  - **Full SABR UMP Streaming Engine (`ot-sabr`):** Builds `VideoPlaybackAbrRequest` protobuf requests with `ClientAbrState`, selected format IDs, `ustreamerConfig`, and `poToken`, parses UMP responses (`MEDIA_HEADER`, `MEDIA`, `MEDIA_END`, `NEXT_REQUEST_POLICY`, `SABR_REDIRECT`, `SABR_ERROR`, `STREAM_PROTECTION_STATUS`), and streams requested video/audio ranges through OpenTube's authenticated `127.0.0.1` media proxy.
+### 8. Primary Native Stream Engine — BotGuard PO Token + Full `WEB` SABR UMP *(Implemented)*
+- Promoted `WEB` SABR UMP to OpenTube's **primary** ad-free native playback engine (replacing and removing the obsolete `IOS`/`ANDROID_VR` direct paths after YouTube began cutting off unattested mobile direct URLs at ~60s with HTTP 403 `epbp`):
+  - **BotGuard PO Token Minter & `player_es6` `n`-Sig Decipher (`botguard.rs`):** Fetches watch-page `ytcfg` + `window.ytAtN(...)` attestation data, caches `player_es6` `base.js` on disk (`%APPDATA%\OpenTube\player-cache`), and runs BotGuard VM → `GenerateIT` → content-bound `WebPoMinter` + `n`-parameter deciphering inside an isolated, off-main-thread hidden `.incognito(true)` WebView on `https://www.youtube.com/robots.txt` via cancelled `on_navigation` callbacks.
+  - **Full SABR UMP Streaming Engine (`ot-sabr`):** Builds verified `VideoPlaybackAbrRequest` protobuf requests (`ClientAbrState`, selected audio+video format IDs, `ustreamerConfig`, `poToken`, `playback_cookie`, and echoed `SabrContext`), parses UMP responses (`MEDIA_HEADER`, `MEDIA`, `MEDIA_END`, `NEXT_REQUEST_POLICY` backoff, `SABR_CONTEXT_UPDATE`, `SABR_REDIRECT`, `SABR_ERROR`, `STREAM_PROTECTION_STATUS`), and serves Shaka Player's `<SegmentBase>` HTTP byte-range requests (including arbitrary seeking) through OpenTube's authenticated `127.0.0.1` proxy with codec-family-grouped DASH `<AdaptationSet>`s.
+
+### Upcoming Premiere Detection, Badges & Hide Toggle *(Implemented)*
+- Detect unviewable scheduled premieres across InnerTube `lockupViewModel`, `videoRenderer`, watch `LIVE_STREAM_OFFLINE` payloads, and low-view RSS subscription entries (enriched automatically via InnerTube).
+- Visually distinguish upcoming premieres from playable videos with an amber card border, dimmed thumbnail, top-left **`Premiere`** badge, bottom-right **`UPCOMING`** pill, and scheduled start time (e.g., `Premieres 12/24/26, 8:00 AM`).
+- Provide a one-click **`Hide Premieres`** toggle in Subscriptions (synced with **Settings → Distraction Free → Hide Upcoming Premieres (Not Yet Viewable)**, filtering Subscriptions, Channels, and Search, and applying per-channel video limits *after* hiding premieres).
+- Display a clean **Upcoming Premiere • Not Yet Viewable** slate on the Watch page instead of mounting a broken player or marking it watched.
 
 ### Watched Video Indicator *(Implemented)*
 - Visually mark videos that have already been watched (recorded in local SQLite watch history) across Subscriptions, Channel pages, Search results, and Playlists:

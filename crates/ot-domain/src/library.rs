@@ -110,6 +110,8 @@ pub struct CachedVideoItem {
     #[serde(default)]
     pub published: Option<i64>,
     #[serde(default)]
+    pub published_text: Option<String>,
+    #[serde(default)]
     pub is_live: bool,
     #[serde(default)]
     pub is_upcoming: bool,

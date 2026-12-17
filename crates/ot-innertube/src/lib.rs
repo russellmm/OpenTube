@@ -6,6 +6,7 @@ pub mod parsers;
 pub mod rss;
 
 pub use client::{
-    AccountCredentials, InnerTubeClient, PlaylistPage, SabrMetadata, WatchPayload, WebPoChallenge,
+    prepare_player_es6_nsig, AccountCredentials, InnerTubeClient, PlaylistPage, SabrMetadata,
+    WatchPageBootstrap, WatchPayload,
 };
 pub use error::{InnerTubeError, Result};

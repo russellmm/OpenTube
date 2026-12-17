@@ -24,18 +24,6 @@ const WEB_CLIENT_VERSION: &str = "2.20261201.00.00";
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-const IOS_CLIENT_NAME: &str = "IOS";
-const IOS_CLIENT_NAME_HEADER: &str = "5";
-const IOS_CLIENT_VERSION: &str = "20.10.4";
-const IOS_USER_AGENT: &str =
-    "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
-
-const ANDROID_VR_CLIENT_NAME: &str = "ANDROID_VR";
-const ANDROID_VR_CLIENT_NAME_HEADER: &str = "28";
-const ANDROID_VR_CLIENT_VERSION: &str = "1.60.19";
-const ANDROID_VR_USER_AGENT: &str =
-    "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
-
 const ANON_CONSENT_COOKIE: &str = "SOCS=CAI; CONSENT=YES+";
 
 /// Optional credentials snapshot taken from `AccountManager` for outgoing YouTube requests.
@@ -66,16 +54,16 @@ pub struct SabrMetadata {
     pub ustreamer_config: Option<String>,
 }
 
-/// WebPo / BotGuard challenge returned by `/youtubei/v1/att/get`.
+/// Bootstrapped watch-page metadata needed for YouTube WebPo BotGuard attestation and WEB SABR.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct WebPoChallenge {
+pub struct WatchPageBootstrap {
     pub visitor_data: String,
-    pub challenge: String,
-    pub interpreter_url: String,
-    pub program: String,
-    pub global_name: String,
-    pub client_experiments_state_blob: Option<String>,
+    pub client_version: String,
+    pub player_id: String,
+    pub ytcfg: Value,
+    pub innertube_context: Value,
+    pub initial_attestation_raw: String,
 }
 
 /// Complete resolved watch payload returned by `InnerTubeClient::watch`.
@@ -458,45 +446,139 @@ impl InnerTubeClient {
         Ok(parse_playlist_response(&json, playlist_id))
     }
 
-    async fn post_native_innertube(
+    /// Fetches the YouTube watch page HTML and extracts `ytcfg`, `window.ytAtN(...)` initial
+    /// attestation data, `visitorData`, `clientVersion`, and `player_id` for WebPo + WEB SABR.
+    pub async fn fetch_watch_page_bootstrap(
         &self,
-        endpoint: &str,
-        body: &Value,
-        user_agent: &str,
-        client_name_header: &str,
-        client_version: &str,
-        creds: Option<&AccountCredentials>,
-    ) -> Result<Value> {
-        let mut headers = HeaderMap::new();
-        if let Ok(ua) = HeaderValue::from_str(user_agent) {
-            headers.insert(USER_AGENT, ua);
+        video_id: &str,
+        creds: &AccountCredentials,
+    ) -> Result<WatchPageBootstrap> {
+        let url = format!(
+            "https://www.youtube.com/watch?v={video_id}&bpctr=9999999999&has_verified=1"
+        );
+        let mut req = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, &self.user_agent)
+            .header("Accept-Language", "en-US");
+        if let Some(cookie) = &creds.cookie_header {
+            req = req.header(COOKIE, cookie);
+        } else {
+            req = req.header(COOKIE, ANON_CONSENT_COOKIE);
         }
-        if let Ok(cn) = HeaderValue::from_str(client_name_header) {
-            headers.insert("X-Youtube-Client-Name", cn);
+        let resp = req.send().await?;
+        let status = resp.status();
+        let html = resp.text().await?;
+        if !status.is_success() {
+            return Err(InnerTubeError::HttpStatus {
+                status: status.as_u16(),
+                body: html.chars().take(200).collect(),
+            });
         }
-        if let Ok(cv) = HeaderValue::from_str(client_version) {
-            headers.insert("X-Youtube-Client-Version", cv);
+
+        let ytcfg = extract_ytcfg_json(&html)
+            .ok_or_else(|| InnerTubeError::Parse("Missing ytcfg.set(...) in watch page".into()))?;
+        let initial_attestation_raw = extract_yt_atn_raw(&html).ok_or_else(|| {
+            InnerTubeError::Parse("Missing window.ytAtN(...) attestation data in watch page".into())
+        })?;
+        let visitor_data = ytcfg
+            .get("VISITOR_DATA")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let client_version = ytcfg
+            .get("INNERTUBE_CLIENT_VERSION")
+            .and_then(Value::as_str)
+            .unwrap_or(WEB_CLIENT_VERSION)
+            .to_string();
+        let player_id = ytcfg
+            .get("PLAYER_JS_URL")
+            .and_then(Value::as_str)
+            .and_then(extract_player_id_from_str)
+            .or_else(|| extract_player_id_from_str(&html))
+            .ok_or_else(|| InnerTubeError::Parse("Missing player revision ID in watch page".into()))?;
+
+        let mut innertube_context = ytcfg
+            .get("INNERTUBE_CONTEXT")
+            .cloned()
+            .unwrap_or_else(|| self.base_context());
+        if let Some(obj) = innertube_context.as_object_mut() {
+            obj.remove("clickTracking");
         }
-        if let Some(c) = creds {
-            if let (Some(cookie), Some(auth)) = (&c.cookie_header, &c.authorization_header) {
-                if let Ok(v) = HeaderValue::from_str(cookie) {
-                    headers.insert(COOKIE, v);
+
+        Ok(WatchPageBootstrap {
+            visitor_data,
+            client_version,
+            player_id,
+            ytcfg,
+            innertube_context,
+            initial_attestation_raw,
+        })
+    }
+
+    /// Downloads YouTube's `player_es6` `base.js` for `player_id`.
+    pub async fn fetch_player_es6_js(&self, player_id: &str) -> Result<String> {
+        let url = format!(
+            "https://www.youtube.com/s/player/{player_id}/player_es6.vflset/en_US/base.js"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, &self.user_agent)
+            .send()
+            .await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(InnerTubeError::HttpStatus {
+                status: status.as_u16(),
+                body: text.chars().take(200).collect(),
+            });
+        }
+        Ok(text)
+    }
+
+    /// Resolves a video via `WEB` `/youtubei/v1/player` using the exact watch-page `bootstrap`
+    /// context, `signature_timestamp`, and content-bound `po_token` (returns SABR UMP metadata
+    /// and full adaptive formats with `initRange`, `indexRange`, `lastModified`, `contentLength`).
+    pub async fn watch_web_with_bootstrap(
+        &self,
+        video_id: &str,
+        bootstrap: &WatchPageBootstrap,
+        signature_timestamp: u64,
+        po_token: &str,
+        creds: &AccountCredentials,
+    ) -> Result<WatchPayload> {
+        let player_body = json!({
+            "context": bootstrap.innertube_context,
+            "videoId": video_id,
+            "playbackContext": {
+                "contentPlaybackContext": {
+                    "signatureTimestamp": signature_timestamp,
                 }
-                if let Ok(v) = HeaderValue::from_str(auth) {
-                    headers.insert(AUTHORIZATION, v);
-                }
+            },
+            "serviceIntegrityDimensions": { "poToken": po_token },
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+
+        let mut headers = self.build_headers(creds);
+        if let Ok(v) = HeaderValue::from_str(&bootstrap.client_version) {
+            headers.insert("X-Youtube-Client-Version", v);
+        }
+        if !bootstrap.visitor_data.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&bootstrap.visitor_data) {
+                headers.insert("X-Goog-Visitor-Id", v);
             }
         }
 
-        let url = format!("https://www.youtube.com/youtubei/v1/{endpoint}?prettyPrint=false");
         let resp = self
             .http
-            .post(&url)
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .headers(headers)
-            .json(body)
+            .json(&player_body)
             .send()
             .await?;
-
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
@@ -505,123 +587,14 @@ impl InnerTubeClient {
                 body: text,
             });
         }
-        Ok(serde_json::from_str(&text)?)
-    }
-
-    async fn fetch_ios_visitor_data(&self) -> Option<String> {
-        let body = json!({
-            "context": {
-                "client": {
-                    "clientName": IOS_CLIENT_NAME,
-                    "clientVersion": IOS_CLIENT_VERSION,
-                    "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "en",
-                    "gl": "US"
-                }
-            }
-        });
-        let resp = self
-            .post_native_innertube(
-                "visitor_id",
-                &body,
-                IOS_USER_AGENT,
-                IOS_CLIENT_NAME_HEADER,
-                IOS_CLIENT_VERSION,
-                None,
-            )
-            .await
-            .ok()?;
-        resp.pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    }
-
-    /// Fetches a WebPo / BotGuard attestation challenge from `/youtubei/v1/att/get`.
-    pub async fn fetch_webpo_challenge(&self, creds: &AccountCredentials) -> Result<WebPoChallenge> {
-        let body = json!({
-            "context": self.base_context(),
-            "engagementType": "ENGAGEMENT_TYPE_UNBOUND",
-        });
-        let resp = self.post_innertube("att/get", &body, creds).await?;
-        let visitor_data = resp
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let challenge = resp
-            .get("challenge")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let bg = resp
-            .get("bgChallenge")
-            .ok_or_else(|| InnerTubeError::Parse("Missing bgChallenge in att/get response".into()))?;
-        let raw_url = bg
-            .pointer("/interpreterUrl/privateDoNotAccessOrElseTrustedResourceUrlWrappedValue")
-            .or_else(|| bg.get("interpreterUrl"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| InnerTubeError::Parse("Missing interpreterUrl in bgChallenge".into()))?;
-        let interpreter_url = if raw_url.starts_with("//") {
-            format!("https:{raw_url}")
-        } else {
-            raw_url.to_string()
-        };
-        let program = bg
-            .get("program")
-            .and_then(Value::as_str)
-            .ok_or_else(|| InnerTubeError::Parse("Missing program in bgChallenge".into()))?
-            .to_string();
-        let global_name = bg
-            .get("globalName")
-            .and_then(Value::as_str)
-            .ok_or_else(|| InnerTubeError::Parse("Missing globalName in bgChallenge".into()))?
-            .to_string();
-        let client_experiments_state_blob = bg
-            .get("clientExperimentsStateBlob")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-
-        Ok(WebPoChallenge {
-            visitor_data,
-            challenge,
-            interpreter_url,
-            program,
-            global_name,
-            client_experiments_state_blob,
-        })
-    }
-
-    /// Resolves a video specifically via the `WEB` client using a BotGuard `po_token` and
-    /// matching `visitor_data` (returns direct formats or SABR UMP streaming metadata).
-    pub async fn watch_web_with_po_token(
-        &self,
-        video_id: &str,
-        po_token: &str,
-        visitor_data: Option<&str>,
-        creds: &AccountCredentials,
-    ) -> Result<WatchPayload> {
-        let mut ctx = self.base_context();
-        if let Some(vd) = visitor_data.filter(|v| !v.is_empty()) {
-            ctx["client"]["visitorData"] = json!(vd);
-        }
-        let player_body = json!({
-            "context": ctx,
-            "videoId": video_id,
-            "serviceIntegrityDimensions": { "poToken": po_token },
-            "contentCheckOk": true,
-            "racyCheckOk": true,
-        });
-        let player_json = self.post_innertube("player", &player_body, creds).await?;
+        let player_json: Value = serde_json::from_str(&text)?;
         let mut payload = parse_watch_payload(&player_json, None)?;
         payload.stream_user_agent = self.user_agent.clone();
         payload.send_browser_headers = true;
 
         // Enrich with channel avatar & subscriber count from `/youtubei/v1/next`.
         let next_body = json!({
-            "context": self.base_context(),
+            "context": bootstrap.innertube_context,
             "videoId": video_id,
         });
         if let Ok(next_json) = self.post_innertube("next", &next_body, creds).await {
@@ -645,136 +618,28 @@ impl InnerTubeClient {
         Ok(payload)
     }
 
-    /// Fetches video details and streaming formats directly through `/youtubei/v1/player`
-    /// plus channel owner metadata from `/youtubei/v1/next`.
-    ///
-    /// Works both signed-out (anonymous) and signed-in:
-    /// 1. When a `po_token` is supplied (or signed-in `WEB` returns direct streams), uses `WEB`.
-    /// 2. Otherwise requests `IOS` with a fresh `visitorData` and matching iOS client headers,
-    ///    returning adaptive video+audio streams (up to 4K) without requiring login.
-    /// 3. Falls back to `ANDROID_VR` with matching VR headers if `IOS` does not return playable streams.
+    /// Fetches video details and playability status via the `WEB` `/youtubei/v1/player` and
+    /// `/youtubei/v1/next` endpoints (optionally with a BotGuard `po_token`).
     pub async fn watch(
         &self,
         video_id: &str,
         po_token: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<WatchPayload> {
-        let mut resolved: Option<WatchPayload> = None;
-
-        // 1. Try WEB when a BotGuard PO token is explicitly supplied.
-        if let Some(pot) = po_token {
-            let player_body = json!({
-                "context": self.base_context(),
-                "videoId": video_id,
-                "serviceIntegrityDimensions": { "poToken": pot },
-                "contentCheckOk": true,
-                "racyCheckOk": true,
-            });
-            if let Ok(player_json) = self.post_innertube("player", &player_body, creds).await {
-                if let Ok(mut parsed) = parse_watch_payload(&player_json, None) {
-                    if parsed.playability_status == "OK"
-                        && parsed.details.formats.iter().any(|f| !f.url.is_empty())
-                    {
-                        parsed.stream_user_agent = self.user_agent.clone();
-                        parsed.send_browser_headers = true;
-                        resolved = Some(parsed);
-                    }
-                }
-            }
+        let mut player_body = json!({
+            "context": self.base_context(),
+            "videoId": video_id,
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        if let Some(pot) = po_token.filter(|p| !p.is_empty()) {
+            player_body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
         }
 
-        // 2. Primary anonymous + signed-in path: IOS client with fresh visitorData & matching headers.
-        if resolved.is_none() {
-            let visitor_data = self.fetch_ios_visitor_data().await;
-            let mut client_obj = json!({
-                "clientName": IOS_CLIENT_NAME,
-                "clientVersion": IOS_CLIENT_VERSION,
-                "deviceMake": "Apple",
-                "deviceModel": "iPhone16,2",
-                "osName": "iPhone",
-                "osVersion": "18.3.2.22D82",
-                "hl": "en",
-                "gl": "US"
-            });
-            if let Some(vd) = &visitor_data {
-                client_obj["visitorData"] = json!(vd);
-            }
-            let ios_body = json!({
-                "context": { "client": client_obj },
-                "videoId": video_id,
-                "contentCheckOk": true,
-                "racyCheckOk": true,
-            });
-            let ios_creds = if creds.is_signed_in() {
-                Some(creds)
-            } else {
-                None
-            };
-            if let Ok(ios_json) = self
-                .post_native_innertube(
-                    "player",
-                    &ios_body,
-                    IOS_USER_AGENT,
-                    IOS_CLIENT_NAME_HEADER,
-                    IOS_CLIENT_VERSION,
-                    ios_creds,
-                )
-                .await
-            {
-                if let Ok(mut parsed) = parse_watch_payload(&ios_json, None) {
-                    if parsed.playability_status == "OK"
-                        && parsed.details.formats.iter().any(|f| !f.url.is_empty())
-                    {
-                        parsed.stream_user_agent = IOS_USER_AGENT.to_string();
-                        parsed.send_browser_headers = false;
-                        resolved = Some(parsed);
-                    }
-                }
-            }
-        }
-
-        // 3. Fallback: ANDROID_VR client with matching VR headers.
-        let mut payload = match resolved {
-            Some(p) => p,
-            None => {
-                let vr_body = json!({
-                    "context": {
-                        "client": {
-                            "clientName": ANDROID_VR_CLIENT_NAME,
-                            "clientVersion": ANDROID_VR_CLIENT_VERSION,
-                            "deviceMake": "Oculus",
-                            "deviceModel": "Quest 3",
-                            "osName": "Android",
-                            "osVersion": "12L",
-                            "hl": "en",
-                            "gl": "US"
-                        }
-                    },
-                    "videoId": video_id,
-                    "contentCheckOk": true,
-                    "racyCheckOk": true,
-                });
-                let vr_creds = if creds.is_signed_in() {
-                    Some(creds)
-                } else {
-                    None
-                };
-                let vr_json = self
-                    .post_native_innertube(
-                        "player",
-                        &vr_body,
-                        ANDROID_VR_USER_AGENT,
-                        ANDROID_VR_CLIENT_NAME_HEADER,
-                        ANDROID_VR_CLIENT_VERSION,
-                        vr_creds,
-                    )
-                    .await?;
-                let mut parsed = parse_watch_payload(&vr_json, None)?;
-                parsed.stream_user_agent = ANDROID_VR_USER_AGENT.to_string();
-                parsed.send_browser_headers = false;
-                parsed
-            }
-        };
+        let player_json = self.post_innertube("player", &player_body, creds).await?;
+        let mut payload = parse_watch_payload(&player_json, None)?;
+        payload.stream_user_agent = self.user_agent.clone();
+        payload.send_browser_headers = true;
 
         // Enrich with channel avatar & subscriber count from `/youtubei/v1/next`.
         let next_body = json!({
@@ -936,5 +801,180 @@ fn find_first_feedback_token(node: &Value) -> Option<String> {
             None
         }
         _ => None,
+    }
+}
+
+/// Extracts balanced `{...}` object starting at `open_idx` (skipping string literals).
+fn extract_balanced_braces(src: &str, open_idx: usize) -> Option<&str> {
+    let bytes = src.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut in_str: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(quote) = in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == quote {
+                in_str = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => in_str = Some(b),
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&src[open_idx..=i]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_ytcfg_json(html: &str) -> Option<Value> {
+    let mut merged = serde_json::Map::new();
+    let mut cursor = 0;
+    while let Some(pos) = html[cursor..].find("ytcfg.set(") {
+        let start = cursor + pos + "ytcfg.set(".len();
+        let trimmed = html[start..].trim_start();
+        let ws = html[start..].len() - trimmed.len();
+        let brace_pos = start + ws;
+        if let Some(obj_str) = extract_balanced_braces(html, brace_pos) {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(obj_str) {
+                for (k, v) in map {
+                    merged.insert(k, v);
+                }
+            }
+            cursor = brace_pos + obj_str.len();
+        } else {
+            cursor = start;
+        }
+    }
+    if merged.is_empty() {
+        None
+    } else {
+        Some(Value::Object(merged))
+    }
+}
+
+fn extract_yt_atn_raw(html: &str) -> Option<String> {
+    let mut cursor = 0;
+    while let Some(pos) = html[cursor..].find("window.ytAtN(") {
+        let start = cursor + pos + "window.ytAtN(".len();
+        let trimmed = html[start..].trim_start();
+        let ws = html[start..].len() - trimmed.len();
+        let brace_pos = start + ws;
+        if let Some(obj) = extract_balanced_braces(html, brace_pos) {
+            return Some(obj.to_string());
+        }
+        cursor = start;
+    }
+    None
+}
+
+fn extract_player_id_from_str(s: &str) -> Option<String> {
+    let marker = "/s/player/";
+    let pos = s.find(marker)? + marker.len();
+    let id = s[pos..].split('/').next()?;
+    if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        Some(id.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extracts `signatureTimestamp` and injects `window.__ot_nsig = <fn>;` into `player_es6` `base.js`.
+pub fn prepare_player_es6_nsig(pjs: &str) -> Option<(u64, String)> {
+    // 1. Extract signatureTimestamp (digits after `signatureTimestamp:` or `signatureTimestamp=`).
+    let sts_idx = pjs.find("signatureTimestamp")?;
+    let after_sts = &pjs[sts_idx + "signatureTimestamp".len()..];
+    let digits_start = after_sts.find(|c: char| c.is_ascii_digit())?;
+    let digits: String = after_sts[digits_start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let sts = digits.parse::<u64>().ok()?;
+
+    // 2. Locate the `("alr","yes")` URL-transform function with 3 params `fn=function(a,b="",c=""){...("alr","yes")`.
+    let mut search_pos = 0;
+    let mut fn_name: Option<String> = None;
+    while let Some(rel) = pjs[search_pos..].find("(\"alr\",\"yes\")") {
+        let alr_pos = search_pos + rel;
+        let win_start = alr_pos.saturating_sub(400);
+        let window = &pjs[win_start..alr_pos];
+        if let Some(eq_rel) = window.rfind("=function(") {
+            let eq_abs = win_start + eq_rel;
+            let header = &pjs[eq_abs..alr_pos];
+            // Must have default-empty-string parameters: `=function(a,b="",c=""){`
+            if header.contains("=\"\",") && header.contains("=\"\")") {
+                let before = &pjs[eq_abs.saturating_sub(40)..eq_abs];
+                let name_rev: String = before
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                    .collect();
+                let name: String = name_rev.chars().rev().collect();
+                if !name.is_empty() {
+                    fn_name = Some(name);
+                    break;
+                }
+            }
+        }
+        search_pos = alr_pos + 12;
+    }
+
+    let name = fn_name?;
+    let tail_marker = "})(_yt_player);";
+    let tail_pos = pjs.rfind(tail_marker)?;
+    let mut patched = String::with_capacity(pjs.len() + name.len() + 32);
+    patched.push_str(&pjs[..tail_pos]);
+    patched.push_str(";window.__ot_nsig=");
+    patched.push_str(&name);
+    patched.push(';');
+    patched.push_str(&pjs[tail_pos..]);
+    Some((sts, patched))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_ytcfg_ytatn_and_player_id_from_watch_html() {
+        let html = r#"<html><script>
+            ytcfg.set({"VISITOR_DATA":"Cgt123","INNERTUBE_CLIENT_VERSION":"2.20261216.00.00"});
+            ytcfg.set({"PLAYER_JS_URL":"/s/player/abc12345/player_es6_tcl.vflset/en_US/base.js"});
+            window.ytAtN(); delete window.ytAtN;
+            window.ytAtN({T:"eacr_token_xyz",R:{bgChallenge:{globalName:"bg"}}});
+        </script></html>"#;
+
+        let cfg = extract_ytcfg_json(html).expect("ytcfg");
+        assert_eq!(cfg["VISITOR_DATA"], "Cgt123");
+        assert_eq!(cfg["INNERTUBE_CLIENT_VERSION"], "2.20261216.00.00");
+
+        let atn = extract_yt_atn_raw(html).expect("ytAtN");
+        assert!(atn.contains("eacr_token_xyz"));
+
+        let pid = extract_player_id_from_str(cfg["PLAYER_JS_URL"].as_str().unwrap()).expect("pid");
+        assert_eq!(pid, "abc12345");
+    }
+
+    #[test]
+    fn patches_player_es6_nsig_and_extracts_sts() {
+        let fake_pjs = r#"var _yt_player={};(function(g){var x={signatureTimestamp:20801};var Faa=function(a,b="",c=""){var d=new G(a);d.set("alr","yes");return d};})(_yt_player);"#;
+        let (sts, patched) = prepare_player_es6_nsig(fake_pjs).expect("patched");
+        assert_eq!(sts, 20801);
+        assert!(patched.contains(";window.__ot_nsig=Faa;})(_yt_player);"));
     }
 }

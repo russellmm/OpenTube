@@ -27,8 +27,10 @@ where
     F: Fn(u32) -> String,
 {
     let dur = duration_seconds.max(1);
-    let mut video_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut audio_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    // Group strictly by (mimeType, codec_family) so e.g. avc1 and av01 (both video/mp4)
+    // never collide in the same AdaptationSet.
+    let mut video_groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut audio_groups: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
 
     for fmt in formats {
         if fmt.url.is_empty() && !allow_sabr_without_url {
@@ -40,6 +42,7 @@ where
         };
 
         let (mime, codecs) = split_mime_and_codecs(&fmt.mime_type);
+        let family = codec_family(codecs).to_string();
         let bandwidth = fmt.bitrate.unwrap_or(500_000).max(1);
         let base_url = xml_escape(&stream_url_for(fmt.itag));
         let codecs_attr = codecs
@@ -61,14 +64,20 @@ where
                 fmt.itag,
                 xml_escape(mime),
             );
-            video_groups.entry(mime.to_string()).or_default().push(rep);
+            video_groups
+                .entry((mime.to_string(), family))
+                .or_default()
+                .push(rep);
         } else if fmt.has_audio && !fmt.has_video {
             let rep = format!(
                 "      <Representation id=\"{}\" mimeType=\"{}\"{codecs_attr} bandwidth=\"{bandwidth}\">\n        <BaseURL>{base_url}</BaseURL>{seg_base}\n      </Representation>",
                 fmt.itag,
                 xml_escape(mime),
             );
-            audio_groups.entry(mime.to_string()).or_default().push(rep);
+            audio_groups
+                .entry((mime.to_string(), family))
+                .or_default()
+                .push(rep);
         }
     }
 
@@ -79,7 +88,7 @@ where
     );
 
     let mut set_id = 0usize;
-    for (mime, reps) in video_groups {
+    for ((mime, _family), reps) in video_groups {
         xml.push_str(&format!(
             "    <AdaptationSet id=\"{set_id}\" contentType=\"video\" mimeType=\"{}\" subsegmentAlignment=\"true\">\n",
             xml_escape(&mime)
@@ -92,7 +101,7 @@ where
         set_id += 1;
     }
 
-    for (mime, reps) in audio_groups {
+    for ((mime, _family), reps) in audio_groups {
         xml.push_str(&format!(
             "    <AdaptationSet id=\"{set_id}\" contentType=\"audio\" mimeType=\"{}\" subsegmentAlignment=\"true\">\n",
             xml_escape(&mime)
@@ -107,6 +116,13 @@ where
 
     xml.push_str("  </Period>\n</MPD>\n");
     xml
+}
+
+fn codec_family(codecs: Option<&str>) -> &str {
+    let Some(c) = codecs else {
+        return "";
+    };
+    c.split('.').next().unwrap_or(c).trim()
 }
 
 fn split_mime_and_codecs(mime_type: &str) -> (&str, Option<&str>) {
@@ -186,5 +202,47 @@ mod tests {
         assert!(mpd.contains("codecs=\"opus\""));
         assert!(mpd.contains("indexRange=\"741-1064\""));
         assert!(mpd.contains("token=abc&amp;x=1"));
+    }
+
+    #[test]
+    fn separates_avc1_and_av01_into_distinct_adaptation_sets() {
+        let formats = vec![
+            StreamFormat {
+                itag: 137,
+                url: "https://example.com/avc".into(),
+                mime_type: "video/mp4; codecs=\"avc1.640028\"".into(),
+                quality_label: Some("1080p".into()),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30),
+                bitrate: Some(4_000_000),
+                has_video: true,
+                has_audio: false,
+                init_range: Some((0, 740)),
+                index_range: Some((741, 1865)),
+                last_modified: None,
+                xtags: None,
+                content_length: None,
+            },
+            StreamFormat {
+                itag: 399,
+                url: "https://example.com/av1".into(),
+                mime_type: "video/mp4; codecs=\"av01.0.08M.08\"".into(),
+                quality_label: Some("1080p".into()),
+                width: Some(1920),
+                height: Some(1080),
+                fps: Some(30),
+                bitrate: Some(2_800_000),
+                has_video: true,
+                has_audio: false,
+                init_range: Some((0, 699)),
+                index_range: Some((700, 1823)),
+                last_modified: None,
+                xtags: None,
+                content_length: None,
+            },
+        ];
+        let mpd = build_dash_mpd(120, &formats, |itag| format!("http://127.0.0.1/s/{itag}"));
+        assert_eq!(mpd.matches("<AdaptationSet ").count(), 2);
     }
 }

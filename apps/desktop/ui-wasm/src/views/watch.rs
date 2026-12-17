@@ -172,13 +172,50 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         "watch-container"
     };
 
+    let is_upcoming_premiere =
+        watch.details.is_upcoming || watch.playability_status == "LIVE_STREAM_OFFLINE";
+
+    let player_stage_html = if is_upcoming_premiere {
+        let thumb = watch
+            .details
+            .thumbnail_url
+            .clone()
+            .unwrap_or_else(|| {
+                format!(
+                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                    watch.details.video_id
+                )
+            });
+        let reason = watch
+            .playability_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("This premiere has not started yet.");
+        format!(
+            r#"<div class="premiere-slate">
+      <img class="premiere-slate-bg" src="{thumb}" alt="" />
+      <div class="premiere-slate-overlay">
+        <span class="upcoming-badge premiere-slate-pill">Upcoming Premiere • Not Yet Viewable</span>
+        <div class="premiere-slate-reason">{reason}</div>
+        <button type="button" id="btn-premiere-open-yt" class="btn-primary">Open Premiere on YouTube</button>
+      </div>
+    </div>"#,
+            thumb = escape_html(&thumb),
+            reason = escape_html(reason),
+        )
+    } else {
+        format!(
+            r#"<video id="video-player" controls playsinline crossorigin="anonymous">
+      {caption_tracks}
+    </video>"#
+        )
+    };
+
     let main = dom::main_el();
     main.set_inner_html(&format!(
         r#"<div id="watch-container" class="{container_cls}">
   <div id="player-stage" class="player-stage">
-    <video id="video-player" controls playsinline crossorigin="anonymous">
-      {caption_tracks}
-    </video>
+    {player_stage_html}
   </div>
   {sb_markers}
 
@@ -224,147 +261,157 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         sub_lbl = if is_subbed { "Unsubscribe" } else { "Subscribe" },
     ));
 
-    let Some(video_el) = dom::by_id_video("video-player") else {
-        return;
-    };
-    video_el.set_volume(s.default_volume.clamp(0.0, 1.0));
-    video_el.set_playback_rate(s.default_playback);
-
-    // Description clickable timestamps
-    if let Some(desc_el) = dom::by_id("watch-desc") {
-        for btn in dom::query_all(&desc_el, "[data-ts]") {
-            let st_ts = store.clone();
-            let btn_c = btn.clone();
-            dom::on_click(&btn, move |_| {
-                if st_ts.borrow().using_fallback {
-                    return;
-                }
-                if let Some(ts) = btn_c.get_attribute("data-ts") {
-                    if let Some(secs) = parse_timestamp_seconds(&ts) {
-                        if let Some(v) = dom::by_id_video("video-player") {
-                            v.set_current_time(secs);
-                            let _ = v.play();
-                        }
-                    }
+    if is_upcoming_premiere {
+        let yt_url = format!("https://www.youtube.com/watch?v={}", watch.details.video_id);
+        dom::on_click_id("btn-premiere-open-yt", move |_| {
+            let u = yt_url.clone();
+            spawn_local(async move {
+                if let Err(e) = tauri_ipc::open_external_url(&u).await {
+                    dom::toast(&format!("Could not open URL: {e}"));
                 }
             });
-        }
-    }
+        });
+    } else if let Some(video_el) = dom::by_id_video("video-player") {
+        video_el.set_volume(s.default_volume.clamp(0.0, 1.0));
+        video_el.set_playback_rate(s.default_playback);
 
-    // Mount media stream (Audio-only, Shaka DASH, or legacy muxed)
-    mount_selected_stream(store, watch, start_time, audio_only).await;
-
-    // Default fullscreen if configured
-    if s.default_viewing_mode == DefaultViewingMode::Fullscreen {
-        let _ = tauri_ipc::toggle_fullscreen(&video_el).await;
-    }
-
-    // Record watch history & mark video as watched in live UI state
-    if s.remember_history {
-        mark_video_watched(store, &watch.details.video_id, start_time);
-    }
-    let entry = HistoryEntry {
-        video_id: watch.details.video_id.clone(),
-        title: watch.details.title.clone(),
-        author: watch.details.author.clone(),
-        author_id: watch.details.author_id.clone(),
-        length_seconds: watch.details.length_seconds,
-        published: watch.details.published,
-        watch_progress: start_time,
-        time_watched: now_millis(),
-        last_viewed_playlist_id: None,
-        last_viewed_playlist_type: None,
-        last_viewed_playlist_item_id: None,
-    };
-    spawn_local(async move {
-        let _ = tauri_ipc::record_watch_history(&entry).await;
-    });
-
-    // Wake lock events
-    dom::on_event(&video_el, "play", |_| {
-        spawn_local(async { tauri_ipc::set_prevent_sleep(true).await });
-    });
-    dom::on_event(&video_el, "pause", |_| {
-        spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
-    });
-    dom::on_event(&video_el, "ended", |_| {
-        spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
-    });
-
-    // SponsorBlock auto-skip + watch progress saving
-    let st_tu = store.clone();
-    let watch_tu = watch.clone();
-    dom::on_event(&video_el, "timeupdate", move |_| {
-        let Some(v) = dom::by_id_video("video-player") else {
-            return;
-        };
-        let t = v.current_time();
-        let (use_sb, show_toast, save_mode, settings_snap) = {
-            let st = st_tu.borrow();
-            (
-                st.settings.use_sponsor_block,
-                st.settings.sponsor_block_show_skipped_toast,
-                st.settings.watched_progress_saving_mode,
-                st.settings.clone(),
-            )
-        };
-
-        if use_sb && !watch_tu.sponsor_segments.is_empty() {
-            for seg in &watch_tu.sponsor_segments {
-                let cat_cfg = sponsor_category_setting(&settings_snap, seg.category);
-                if cat_cfg.skip != SponsorAction::AutoSkip {
-                    continue;
-                }
-                let already = st_tu.borrow().skipped_segments.contains(&seg.uuid);
-                if !already && t >= seg.start_seconds && t < seg.end_seconds - 0.5 {
-                    st_tu.borrow_mut().skipped_segments.insert(seg.uuid.clone());
-                    v.set_current_time(seg.end_seconds);
-                    if show_toast {
-                        dom::toast(&format!("Skipped {} segment", seg.category.api_name()));
+        // Description clickable timestamps
+        if let Some(desc_el) = dom::by_id("watch-desc") {
+            for btn in dom::query_all(&desc_el, "[data-ts]") {
+                let st_ts = store.clone();
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |_| {
+                    if st_ts.borrow().using_fallback {
+                        return;
                     }
-                    break;
-                }
-            }
-        }
-
-        if save_mode != WatchedProgressSavingMode::Never && t > 2.0 {
-            let now = js_sys::Date::now();
-            let last = st_tu.borrow().last_progress_save;
-            let interval = if save_mode == WatchedProgressSavingMode::SemiAuto {
-                20_000.0
-            } else {
-                5_000.0
-            };
-            if now - last > interval {
-                st_tu.borrow_mut().last_progress_save = now;
-                if settings_snap.remember_history {
-                    mark_video_watched(&st_tu, &watch_tu.details.video_id, t);
-                }
-                let vid = watch_tu.details.video_id.clone();
-                spawn_local(async move {
-                    let _ = tauri_ipc::update_watch_progress(&vid, t).await;
+                    if let Some(ts) = btn_c.get_attribute("data-ts") {
+                        if let Some(secs) = parse_timestamp_seconds(&ts) {
+                            if let Some(v) = dom::by_id_video("video-player") {
+                                v.set_current_time(secs);
+                                let _ = v.play();
+                            }
+                        }
+                    }
                 });
             }
         }
-    });
 
-    // Auto fallback on video element error
-    let st_err = store.clone();
-    dom::on_event(&video_el, "error", move |_| {
-        let st = st_err.clone();
+        // Mount media stream (Audio-only, Shaka DASH, or legacy muxed)
+        mount_selected_stream(store, watch, start_time, audio_only).await;
+
+        // Default fullscreen if configured
+        if s.default_viewing_mode == DefaultViewingMode::Fullscreen {
+            let _ = tauri_ipc::toggle_fullscreen(&video_el).await;
+        }
+
+        // Record watch history & mark video as watched in live UI state
+        if s.remember_history {
+            mark_video_watched(store, &watch.details.video_id, start_time);
+        }
+        let entry = HistoryEntry {
+            video_id: watch.details.video_id.clone(),
+            title: watch.details.title.clone(),
+            author: watch.details.author.clone(),
+            author_id: watch.details.author_id.clone(),
+            length_seconds: watch.details.length_seconds,
+            published: watch.details.published,
+            watch_progress: start_time,
+            time_watched: now_millis(),
+            last_viewed_playlist_id: None,
+            last_viewed_playlist_type: None,
+            last_viewed_playlist_item_id: None,
+        };
         spawn_local(async move {
-            let should = st.borrow().settings.use_youtube_player_fallback && !st.borrow().using_fallback;
-            if should {
-                let cur = dom::by_id_video("video-player")
-                    .map(|v| v.current_time().max(0.0) as u32)
-                    .unwrap_or(0);
-                dom::toast("OpenTube player failed — switching to YouTube's player.");
-                toggle_youtube_fallback(&st, true, cur).await;
-            } else {
-                dom::toast("Video stream failed to load. Try another quality or enable YouTube Player Fallback.");
+            let _ = tauri_ipc::record_watch_history(&entry).await;
+        });
+
+        // Wake lock events
+        dom::on_event(&video_el, "play", |_| {
+            spawn_local(async { tauri_ipc::set_prevent_sleep(true).await });
+        });
+        dom::on_event(&video_el, "pause", |_| {
+            spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
+        });
+        dom::on_event(&video_el, "ended", |_| {
+            spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
+        });
+
+        // SponsorBlock auto-skip + watch progress saving
+        let st_tu = store.clone();
+        let watch_tu = watch.clone();
+        dom::on_event(&video_el, "timeupdate", move |_| {
+            let Some(v) = dom::by_id_video("video-player") else {
+                return;
+            };
+            let t = v.current_time();
+            let (use_sb, show_toast, save_mode, settings_snap) = {
+                let st = st_tu.borrow();
+                (
+                    st.settings.use_sponsor_block,
+                    st.settings.sponsor_block_show_skipped_toast,
+                    st.settings.watched_progress_saving_mode,
+                    st.settings.clone(),
+                )
+            };
+
+            if use_sb && !watch_tu.sponsor_segments.is_empty() {
+                for seg in &watch_tu.sponsor_segments {
+                    let cat_cfg = sponsor_category_setting(&settings_snap, seg.category);
+                    if cat_cfg.skip != SponsorAction::AutoSkip {
+                        continue;
+                    }
+                    let already = st_tu.borrow().skipped_segments.contains(&seg.uuid);
+                    if !already && t >= seg.start_seconds && t < seg.end_seconds - 0.5 {
+                        st_tu.borrow_mut().skipped_segments.insert(seg.uuid.clone());
+                        v.set_current_time(seg.end_seconds);
+                        if show_toast {
+                            dom::toast(&format!("Skipped {} segment", seg.category.api_name()));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if save_mode != WatchedProgressSavingMode::Never && t > 2.0 {
+                let now = js_sys::Date::now();
+                let last = st_tu.borrow().last_progress_save;
+                let interval = if save_mode == WatchedProgressSavingMode::SemiAuto {
+                    20_000.0
+                } else {
+                    5_000.0
+                };
+                if now - last > interval {
+                    st_tu.borrow_mut().last_progress_save = now;
+                    if settings_snap.remember_history {
+                        mark_video_watched(&st_tu, &watch_tu.details.video_id, t);
+                    }
+                    let vid = watch_tu.details.video_id.clone();
+                    spawn_local(async move {
+                        let _ = tauri_ipc::update_watch_progress(&vid, t).await;
+                    });
+                }
             }
         });
-    });
+
+        // Auto fallback on video element error
+        let st_err = store.clone();
+        dom::on_event(&video_el, "error", move |_| {
+            let st = st_err.clone();
+            spawn_local(async move {
+                let should =
+                    st.borrow().settings.use_youtube_player_fallback && !st.borrow().using_fallback;
+                if should {
+                    let cur = dom::by_id_video("video-player")
+                        .map(|v| v.current_time().max(0.0) as u32)
+                        .unwrap_or(0);
+                    dom::toast("OpenTube player failed — switching to YouTube's player.");
+                    toggle_youtube_fallback(&st, true, cur).await;
+                } else {
+                    dom::toast("Video stream failed to load. Try another quality or enable YouTube Player Fallback.");
+                }
+            });
+        });
+    }
 
     // Toolbar controls
     dom::on_change_id("sel-speed", |_| {
@@ -622,7 +669,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     });
 
     // Auto-switch immediately if InnerTube reported unplayable and fallback is enabled
-    if watch.should_fallback && s.use_youtube_player_fallback {
+    if !is_upcoming_premiere && watch.should_fallback && s.use_youtube_player_fallback {
         dom::toast("Switching to YouTube's player (fallback).");
         toggle_youtube_fallback(store, true, start_time.max(0.0) as u32).await;
     }
@@ -693,7 +740,7 @@ async fn mount_selected_stream(
 
     if prefer_dash && has_adaptive {
         let st_err = store.clone();
-        let on_err = Closure::<dyn FnMut(String)>::new(move |_msg: String| {
+        let on_err = Closure::<dyn FnMut(String)>::new(move |msg: String| {
             let st = st_err.clone();
             spawn_local(async move {
                 if st.borrow().settings.use_youtube_player_fallback && !st.borrow().using_fallback {
@@ -702,6 +749,10 @@ async fn mount_selected_stream(
                         .unwrap_or(0);
                     dom::toast("OpenTube player error — switching to YouTube's player.");
                     toggle_youtube_fallback(&st, true, cur).await;
+                } else if !st.borrow().using_fallback {
+                    dom::toast(&format!(
+                        "Player error ({msg}). Try Reload or click 'YouTube Player'."
+                    ));
                 }
             });
         });

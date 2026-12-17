@@ -10,6 +10,6 @@ pub mod ump;
 
 pub use dash::{build_dash_mpd, build_dash_mpd_with_options};
 pub use error::{Result, SabrError};
-pub use proxy::{BotGuardResultPayload, MediaProxyServer, RegisteredSession};
+pub use proxy::{MediaProxyServer, RegisteredSession};
 pub use sabr_stream::{decode_base64_flex, SabrSessionConfig};
 pub use ump::{UmpPart, UmpPartId};

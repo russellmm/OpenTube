@@ -769,7 +769,7 @@ fn render_distraction_panel(s: &AppSettings) -> String {
     <input id="chk-hide-live" type="checkbox" {live} />
   </div>
   <div class="setting-row">
-    <label for="chk-hide-prem">Hide Upcoming Premieres in Subscriptions Feed</label>
+    <label for="chk-hide-prem">Hide Upcoming Premieres (Not Yet Viewable)</label>
     <input id="chk-hide-prem" type="checkbox" {prem} />
   </div>
 </section>

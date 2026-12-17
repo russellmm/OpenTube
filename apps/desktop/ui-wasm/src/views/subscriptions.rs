@@ -15,12 +15,16 @@ use crate::tauri_ipc;
 
 pub async fn render(store: &AppStore, force_refresh: bool) {
     let main = dom::main_el();
-    let list_type = store.borrow().settings.list_type;
+    let (list_type, hide_premieres) = {
+        let st = store.borrow();
+        (st.settings.list_type, st.settings.hide_upcoming_premieres)
+    };
 
     main.set_inner_html(&format!(
         r#"<div class="view-header">
   <h1 id="subs-heading">Subscriptions</h1>
   <div class="btn-row" style="margin:0">
+    <button type="button" id="btn-subs-hide-premieres" class="btn{prem_cls}" title="Hide upcoming premieres that are not yet viewable">{prem_lbl}</button>
     <button type="button" id="btn-subs-view-toggle" class="btn" title="Toggle Grid / List layout">{view_lbl}</button>
     <button type="button" id="btn-refresh-subs" class="btn">Refresh Feed</button>
     <button type="button" id="btn-import-file" class="btn-primary">Import File (.db / .csv / .json / .opml)</button>
@@ -29,12 +33,43 @@ pub async fn render(store: &AppStore, force_refresh: bool) {
 </div>
 <div id="subs-tag-bar" class="tag-filter-bar hidden"></div>
 <div id="subs-body" class="status-banner">Loading subscriptions...</div>"#,
+        prem_cls = if hide_premieres { " btn-active" } else { "" },
+        prem_lbl = if hide_premieres {
+            "Premieres Hidden"
+        } else {
+            "Hide Premieres"
+        },
         view_lbl = if list_type == VideoViewType::List {
             "⊞ Grid"
         } else {
             "☰ List"
         }
     ));
+
+    let st_prem = store.clone();
+    dom::on_click_id("btn-subs-hide-premieres", move |_| {
+        let st = st_prem.clone();
+        spawn_local(async move {
+            let mut next = st.borrow().settings.clone();
+            next.hide_upcoming_premieres = !next.hide_upcoming_premieres;
+            if let Ok(saved) = tauri_ipc::save_settings(&next).await {
+                let hidden = saved.hide_upcoming_premieres;
+                st.borrow_mut().settings = saved;
+                if let Some(btn) = dom::by_id("btn-subs-hide-premieres") {
+                    let _ = btn.class_list().toggle_with_force("btn-active", hidden);
+                    btn.set_text_content(Some(if hidden {
+                        "Premieres Hidden"
+                    } else {
+                        "Hide Premieres"
+                    }));
+                }
+                if let Ok(videos) = tauri_ipc::refresh_subscriptions(false).await {
+                    st.borrow_mut().feed_videos = videos;
+                }
+                paint_feed(&st);
+            }
+        });
+    });
 
     let st_ref = store.clone();
     dom::on_click_id("btn-refresh-subs", move |_| {

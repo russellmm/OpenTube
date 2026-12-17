@@ -12,11 +12,11 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
-use serde::{Deserialize, Serialize};
+use axum::routing::get;
+use axum::Router;
+use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
 use ot_domain::{CaptionTrack, StreamFormat};
@@ -38,27 +38,9 @@ pub struct RegisteredSession {
     pub sabr: Option<SabrSessionConfig>,
 }
 
-/// Payload posted back from the hidden BotGuard WebView harness.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BotGuardResultPayload {
-    pub ok: bool,
-    #[serde(default)]
-    pub botguard_response: Option<String>,
-    #[serde(default)]
-    pub po_token: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-}
-
 struct StoredSession {
     meta: RegisteredSession,
     sabr_state: Option<Arc<Mutex<SabrSessionState>>>,
-}
-
-struct BotGuardJob {
-    html: String,
-    tx: Option<oneshot::Sender<BotGuardResultPayload>>,
 }
 
 struct ProxyState {
@@ -66,7 +48,6 @@ struct ProxyState {
     token: String,
     http: reqwest::Client,
     sessions: RwLock<HashMap<String, StoredSession>>,
-    botguard_jobs: Mutex<HashMap<String, BotGuardJob>>,
 }
 
 #[derive(Deserialize)]
@@ -95,7 +76,6 @@ impl MediaProxyServer {
             token: token.clone(),
             http,
             sessions: RwLock::new(HashMap::new()),
-            botguard_jobs: Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
@@ -103,8 +83,6 @@ impl MediaProxyServer {
             .route("/manifest/:session_id", get(handle_manifest))
             .route("/stream/:session_id/:itag", get(handle_stream))
             .route("/caption/:session_id/:index", get(handle_caption))
-            .route("/botguard/harness/:job_id", get(handle_botguard_harness))
-            .route("/botguard/result/:job_id", post(handle_botguard_result))
             .with_state(Arc::clone(&state));
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -166,40 +144,6 @@ impl MediaProxyServer {
             self.token
         );
         (session_id, manifest_url)
-    }
-
-    /// Registers a one-shot BotGuard hidden-WebView harness job served strictly on `127.0.0.1`
-    /// with the proxy's secret token. `build_html` receives the exact `result_url` to POST back to.
-    /// Returns `(job_id, harness_url, receiver)`.
-    pub async fn register_botguard_job<F>(
-        &self,
-        build_html: F,
-    ) -> (String, String, oneshot::Receiver<BotGuardResultPayload>)
-    where
-        F: FnOnce(&str) -> String,
-    {
-        let job_id = Uuid::new_v4().to_string();
-        let harness_url = format!(
-            "{}/botguard/harness/{job_id}?token={}",
-            self.base_url(),
-            self.token
-        );
-        let result_url = format!(
-            "{}/botguard/result/{job_id}?token={}",
-            self.base_url(),
-            self.token
-        );
-        let html = build_html(&result_url);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut jobs = self.state.botguard_jobs.lock().await;
-            jobs.insert(job_id.clone(), BotGuardJob { html, tx: Some(tx) });
-        }
-        (job_id, harness_url, rx)
-    }
-
-    pub async fn remove_botguard_job(&self, job_id: &str) {
-        self.state.botguard_jobs.lock().await.remove(job_id);
     }
 
     pub async fn remove_session(&self, session_id: &str) {
@@ -489,48 +433,6 @@ async fn handle_caption(
         HeaderValue::from_static("text/vtt; charset=utf-8"),
     );
     (status, headers, body).into_response()
-}
-
-async fn handle_botguard_harness(
-    State(state): State<Arc<ProxyState>>,
-    Path(job_id): Path<String>,
-    Query(q): Query<TokenQuery>,
-) -> Response {
-    if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let html = {
-        let jobs = state.botguard_jobs.lock().await;
-        jobs.get(&job_id).map(|j| j.html.clone())
-    };
-    let Some(html) = html else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let mut headers = cors_headers();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    (StatusCode::OK, headers, html).into_response()
-}
-
-async fn handle_botguard_result(
-    State(state): State<Arc<ProxyState>>,
-    Path(job_id): Path<String>,
-    Query(q): Query<TokenQuery>,
-    Json(payload): Json<BotGuardResultPayload>,
-) -> Response {
-    if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let tx = {
-        let mut jobs = state.botguard_jobs.lock().await;
-        jobs.remove(&job_id).and_then(|mut j| j.tx.take())
-    };
-    if let Some(sender) = tx {
-        let _ = sender.send(payload);
-    }
-    (StatusCode::OK, cors_headers(), "ok").into_response()
 }
 
 #[cfg(test)]

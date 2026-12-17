@@ -210,7 +210,40 @@ pub fn parse_video_renderer(
         .and_then(best_thumbnail)
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")));
 
-    let is_upcoming = vr.get("upcomingEventData").is_some();
+    let overlay_upcoming = vr
+        .get("thumbnailOverlays")
+        .and_then(Value::as_array)
+        .is_some_and(|ovs| {
+            ovs.iter().any(|ov| {
+                let ts = ov.get("thumbnailOverlayTimeStatusRenderer");
+                let style = ts.and_then(|t| t.get("style")).and_then(Value::as_str);
+                let label = ts
+                    .and_then(|t| t.get("text"))
+                    .and_then(text_of)
+                    .map(|s| s.to_ascii_lowercase());
+                style == Some("UPCOMING")
+                    || matches!(label.as_deref(), Some("upcoming") | Some("premiere"))
+            })
+        });
+    let badge_upcoming = vr
+        .get("badges")
+        .and_then(Value::as_array)
+        .is_some_and(|badges| {
+            badges.iter().any(|b| {
+                let lbl = b
+                    .pointer("/metadataBadgeRenderer/label")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_ascii_lowercase());
+                matches!(lbl.as_deref(), Some("upcoming") | Some("premiere"))
+            })
+        });
+    let text_upcoming = published_text
+        .as_deref()
+        .map(|t| t.to_ascii_lowercase())
+        .is_some_and(|l| l.starts_with("premieres") || l.starts_with("scheduled for"));
+
+    let is_upcoming =
+        vr.get("upcomingEventData").is_some() || overlay_upcoming || badge_upcoming || text_upcoming;
     let is_live = vr
         .get("badges")
         .and_then(Value::as_array)
@@ -323,18 +356,14 @@ fn parse_video_lockup(
         .or_else(|| Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")));
 
     let mut length_seconds = 0i64;
+    let mut is_live = false;
+    let mut is_upcoming = false;
     if let Some(overlays) = lv
         .pointer("/contentImage/thumbnailViewModel/overlays")
         .and_then(Value::as_array)
     {
         for ov in overlays {
-            if let Some(txt) = find_badge_duration_text(ov) {
-                let secs = parse_duration_text(&txt);
-                if secs > 0 {
-                    length_seconds = secs;
-                    break;
-                }
-            }
+            inspect_lockup_overlay(ov, &mut length_seconds, &mut is_live, &mut is_upcoming);
         }
     }
 
@@ -354,7 +383,19 @@ fn parse_video_lockup(
                         continue;
                     };
                     let lower = txt.to_ascii_lowercase();
-                    if lower.contains("view") && view_count.is_none() {
+                    if lower.starts_with("premieres")
+                        || lower.starts_with("scheduled for")
+                        || lower == "upcoming"
+                    {
+                        is_upcoming = true;
+                        if published_text.is_none() {
+                            published_text = Some(txt);
+                        }
+                    } else if lower.contains("waiting") {
+                        is_upcoming = true;
+                    } else if lower.contains("watching") {
+                        is_live = true;
+                    } else if lower.contains("view") && view_count.is_none() {
                         view_count = parse_view_count(&txt);
                     } else if lower.contains("ago") && published_text.is_none() {
                         published_text = Some(txt);
@@ -376,37 +417,50 @@ fn parse_video_lockup(
         published: None,
         published_text,
         thumbnail_url,
-        is_live: false,
-        is_upcoming: false,
+        is_live,
+        is_upcoming,
     })
 }
 
-fn find_badge_duration_text(node: &Value) -> Option<String> {
+fn inspect_lockup_overlay(
+    node: &Value,
+    length_seconds: &mut i64,
+    is_live: &mut bool,
+    is_upcoming: &mut bool,
+) {
     match node {
         Value::Object(map) => {
             if let Some(badge) = map.get("thumbnailBadgeViewModel") {
+                if let Some(style) = badge.get("badgeStyle").and_then(Value::as_str) {
+                    if style == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" {
+                        *is_live = true;
+                    }
+                }
                 if let Some(txt) = badge.get("text").and_then(Value::as_str) {
-                    if txt.contains(':') {
-                        return Some(txt.to_string());
+                    let trimmed = txt.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    if matches!(lower.as_str(), "upcoming" | "premiere") {
+                        *is_upcoming = true;
+                    } else if lower == "live" {
+                        *is_live = true;
+                    } else if trimmed.contains(':') && *length_seconds == 0 {
+                        let secs = parse_duration_text(trimmed);
+                        if secs > 0 {
+                            *length_seconds = secs;
+                        }
                     }
                 }
             }
             for val in map.values() {
-                if let Some(found) = find_badge_duration_text(val) {
-                    return Some(found);
-                }
+                inspect_lockup_overlay(val, length_seconds, is_live, is_upcoming);
             }
-            None
         }
         Value::Array(arr) => {
             for val in arr {
-                if let Some(found) = find_badge_duration_text(val) {
-                    return Some(found);
-                }
+                inspect_lockup_overlay(val, length_seconds, is_live, is_upcoming);
             }
-            None
         }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -1181,10 +1235,21 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
         .unwrap_or("UNKNOWN")
         .to_string();
 
-    let playability_reason = player
+    let offline_subtitle = player
+        .pointer("/playabilityStatus/liveStreamability/liveStreamabilityRenderer/offlineSlate/liveStreamOfflineSlateRenderer/subtitleText")
+        .and_then(text_of);
+    let raw_reason = player
         .pointer("/playabilityStatus/reason")
         .and_then(Value::as_str)
         .map(ToString::to_string);
+    let playability_reason = match (raw_reason, offline_subtitle) {
+        (Some(r), Some(sub)) if !sub.is_empty() && !r.contains(&sub) => {
+            Some(format!("{r} — {sub}"))
+        }
+        (Some(r), _) => Some(r),
+        (None, Some(sub)) if !sub.is_empty() => Some(sub),
+        (None, _) => None,
+    };
 
     let vd = player.get("videoDetails").ok_or_else(|| {
         InnerTubeError::Unplayable {
@@ -1233,7 +1298,8 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
     let is_upcoming = vd
         .get("isUpcoming")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || playability_status == "LIVE_STREAM_OFFLINE";
     let is_unlisted = player
         .pointer("/microformat/playerMicroformatRenderer/isUnlisted")
         .and_then(Value::as_bool)
@@ -1809,5 +1875,78 @@ mod tests {
         assert_eq!(about.joined_date_text.as_deref(), Some("Joined Jan 1, 2020"));
         assert_eq!(about.links.len(), 1);
         assert_eq!(about.links[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn parses_upcoming_premiere_lockup_and_offline_watch_payload() {
+        let lockup = json!({
+            "contentId": "L6WPGoNKSAY",
+            "contentImage": {
+                "thumbnailViewModel": {
+                    "image": { "sources": [{ "url": "https://i.ytimg.com/vi/L6WPGoNKSAY/hq720.jpg" }] },
+                    "overlays": [{
+                        "thumbnailBottomOverlayViewModel": {
+                            "badges": [{
+                                "thumbnailBadgeViewModel": {
+                                    "text": "Upcoming",
+                                    "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT"
+                                }
+                            }]
+                        }
+                    }]
+                }
+            },
+            "metadata": {
+                "lockupMetadataViewModel": {
+                    "title": { "content": "DAY 7 FINALE WORKOUT" },
+                    "metadata": {
+                        "contentMetadataViewModel": {
+                            "metadataRows": [{
+                                "metadataParts": [{
+                                    "text": { "content": "Premieres 12/24/26, 8:00 AM" }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let v = parse_video_lockup(&lockup, Some("Creator"), Some("UC123")).expect("lockup");
+        assert!(v.is_upcoming);
+        assert!(!v.is_live);
+        assert_eq!(v.author, "Creator");
+        assert_eq!(v.published_text.as_deref(), Some("Premieres 12/24/26, 8:00 AM"));
+
+        let watch_json = json!({
+            "playabilityStatus": {
+                "status": "LIVE_STREAM_OFFLINE",
+                "reason": "Premieres in 7 days",
+                "liveStreamability": {
+                    "liveStreamabilityRenderer": {
+                        "offlineSlate": {
+                            "liveStreamOfflineSlateRenderer": {
+                                "subtitleText": { "simpleText": "December 24 at 8:00 AM PST" }
+                            }
+                        }
+                    }
+                }
+            },
+            "videoDetails": {
+                "videoId": "L6WPGoNKSAY",
+                "title": "DAY 7 FINALE WORKOUT",
+                "author": "Creator",
+                "channelId": "UC123",
+                "lengthSeconds": "0",
+                "isUpcoming": true
+            }
+        });
+        let wp = parse_watch_payload(&watch_json, None).expect("watch payload");
+        assert_eq!(wp.playability_status, "LIVE_STREAM_OFFLINE");
+        assert!(wp.details.is_upcoming);
+        assert_eq!(
+            wp.playability_reason.as_deref(),
+            Some("Premieres in 7 days — December 24 at 8:00 AM PST")
+        );
     }
 }

@@ -47,12 +47,19 @@ pub fn render_video_collection(
         let st = store.borrow();
         (st.settings.clone(), st.watched_videos.clone())
     };
+    let visible_videos: Vec<&VideoSummary> = videos
+        .iter()
+        .filter(|v| !(s.hide_upcoming_premieres && v.is_upcoming))
+        .collect();
+    if visible_videos.is_empty() {
+        return r#"<div class="empty-state">No videos to display.</div>"#.to_string();
+    }
     let is_list = s.list_type == VideoViewType::List;
     let blur_class = if s.blur_thumbnails { " thumb-blurred" } else { "" };
     let container_class = if is_list { "video-list" } else { "video-grid" };
 
     let mut html = format!("<div class=\"{container_class}\">");
-    for v in videos {
+    for v in visible_videos {
         let dur = format_duration(v.length_seconds);
         let thumb = thumbnail_url_for(&v.video_id, v.thumbnail_url.as_deref(), &s.thumbnail_preference);
         let watched_progress = watched_map.get(&v.video_id).copied();
@@ -85,12 +92,22 @@ pub fn render_video_collection(
             escape_html(&v.author_id),
             escape_html(&v.author)
         ));
-        if !s.hide_video_views {
+        if !s.hide_video_views && !v.is_upcoming {
             if let Some(views) = v.view_count {
                 meta_parts.push(format!("<span>{}</span>", escape_html(&format_views(views))));
             }
         }
-        if !uploaded.is_empty() {
+        if v.is_upcoming {
+            let sched = v
+                .published_text
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .unwrap_or("Upcoming Premiere");
+            meta_parts.push(format!(
+                "<span class=\"upcoming-meta-text\">{}</span>",
+                escape_html(sched)
+            ));
+        } else if !uploaded.is_empty() {
             let exact = v.published.map(format_exact_date).unwrap_or_default();
             if exact.is_empty() {
                 meta_parts.push(format!("<span>{}</span>", escape_html(&uploaded)));
@@ -113,24 +130,40 @@ pub fn render_video_collection(
             String::new()
         };
 
-        let show_watched = is_watched && opts.dim_watched;
-        let card_class = match (is_list, show_watched) {
-            (true, true) => "video-card video-card-list video-card-watched",
-            (true, false) => "video-card video-card-list",
-            (false, true) => "video-card video-card-watched",
-            (false, false) => "video-card",
-        };
-        let watched_badge = if show_watched {
+        let show_watched = is_watched && opts.dim_watched && !v.is_upcoming;
+        let mut classes = vec!["video-card"];
+        if is_list {
+            classes.push("video-card-list");
+        }
+        if show_watched {
+            classes.push("video-card-watched");
+        }
+        if v.is_upcoming {
+            classes.push("video-card-upcoming");
+        }
+        let card_class = classes.join(" ");
+        let top_left_badge = if v.is_upcoming {
+            r#"<span class="upcoming-badge">Premiere</span>"#
+        } else if show_watched {
             r#"<span class="watched-badge">Watched</span>"#
         } else {
             ""
+        };
+        let dur_badge = if v.is_upcoming {
+            r#"<span class="duration-badge duration-badge-upcoming">UPCOMING</span>"#.to_string()
+        } else if v.is_live {
+            r#"<span class="duration-badge duration-badge-live">LIVE</span>"#.to_string()
+        } else if dur.is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"duration-badge\">{}</span>", escape_html(&dur))
         };
 
         html.push_str(&format!(
             r#"<article class="{card_class}" data-watch-id="{vid}" data-video-title="{title}" data-video-author="{author}" data-video-author-id="{aid}" data-video-len="{len}"{resume_attr}>
   <div class="thumb-wrap{blur_class}">
     <img src="{thumb}" alt="" loading="lazy" />
-    {watched_badge}
+    {top_left_badge}
     {dur_badge}
     {prog_strip}
   </div>
@@ -148,12 +181,7 @@ pub fn render_video_collection(
             aid = escape_html(&v.author_id),
             len = v.length_seconds,
             thumb = escape_html(&thumb),
-            dur_badge = if dur.is_empty() {
-                String::new()
-            } else {
-                format!("<span class=\"duration-badge\">{}</span>", escape_html(&dur))
-            },
-            prog_strip = if pct > 0 {
+            prog_strip = if pct > 0 && !v.is_upcoming {
                 format!("<div class=\"progress-strip\"><div style=\"width:{pct}%\"></div></div>")
             } else {
                 String::new()
