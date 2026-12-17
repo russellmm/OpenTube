@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod botguard;
 mod commands;
 mod power;
 mod state;
@@ -214,10 +215,13 @@ fn main() {
             commands::subscribe_channel,
             commands::unsubscribe_channel,
             commands::update_subscription_tags,
+            commands::backfill_channel_avatars,
             commands::refresh_subscriptions,
             commands::search_videos,
             commands::search_suggestions,
             commands::get_channel,
+            commands::get_channel_home,
+            commands::get_channel_about,
             commands::get_playlist,
             commands::prepare_watch,
             commands::list_history,

@@ -180,6 +180,22 @@ impl OpenTubeStore {
         Ok(affected > 0)
     }
 
+    pub fn update_subscription_thumbnail(
+        &self,
+        channel_id: &str,
+        thumbnail_url: &str,
+    ) -> Result<bool> {
+        let trimmed = thumbnail_url.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let affected = self.conn.execute(
+            "UPDATE subscriptions SET thumbnail_url = ?1 WHERE channel_id = ?2",
+            params![trimmed, channel_id],
+        )?;
+        Ok(affected > 0)
+    }
+
     // -------------------------------------------------------------------------
     // Playlists
     // -------------------------------------------------------------------------

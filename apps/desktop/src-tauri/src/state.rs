@@ -7,12 +7,15 @@ use ot_innertube::InnerTubeClient;
 use ot_sabr::MediaProxyServer;
 use ot_storage::OpenTubeStore;
 
+use crate::botguard::BotGuardMinter;
+
 pub struct AppState {
     pub data_dir: PathBuf,
     pub store: Mutex<OpenTubeStore>,
     pub account: Mutex<AccountManager>,
     pub innertube: InnerTubeClient,
     pub proxy: MediaProxyServer,
+    pub botguard: BotGuardMinter,
     pub last_normal_bounds: Mutex<Option<WindowBounds>>,
 }
 
@@ -25,6 +28,7 @@ impl AppState {
         let account = AccountManager::new(&data_dir);
         let innertube = InnerTubeClient::new().map_err(|e| e.to_string())?;
         let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;
+        let botguard = BotGuardMinter::new();
 
         Ok(Self {
             data_dir,
@@ -32,6 +36,7 @@ impl AppState {
             account: Mutex::new(account),
             innertube,
             proxy,
+            botguard,
             last_normal_bounds: Mutex::new(initial_bounds),
         })
     }

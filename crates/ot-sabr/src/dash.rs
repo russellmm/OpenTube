@@ -7,7 +7,22 @@ use ot_domain::StreamFormat;
 
 /// Builds a static DASH MPD XML document for `duration_seconds` and `formats`,
 /// grouping `<AdaptationSet>` entries strictly by `(contentType, mimeType)` as required by Shaka Player.
+///
+/// When `allow_sabr_without_url` is `true`, formats lacking a direct `url` (served via SABR UMP)
+/// are still included as DASH representations routed through the local proxy.
 pub fn build_dash_mpd<F>(duration_seconds: i64, formats: &[StreamFormat], stream_url_for: F) -> String
+where
+    F: Fn(u32) -> String,
+{
+    build_dash_mpd_with_options(duration_seconds, formats, false, stream_url_for)
+}
+
+pub fn build_dash_mpd_with_options<F>(
+    duration_seconds: i64,
+    formats: &[StreamFormat],
+    allow_sabr_without_url: bool,
+    stream_url_for: F,
+) -> String
 where
     F: Fn(u32) -> String,
 {
@@ -16,7 +31,7 @@ where
     let mut audio_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     for fmt in formats {
-        if fmt.url.is_empty() {
+        if fmt.url.is_empty() && !allow_sabr_without_url {
             continue;
         }
         // Static on-demand DASH representations require initRange + indexRange for MSE seeking.
@@ -138,6 +153,9 @@ mod tests {
                 has_audio: false,
                 init_range: Some((0, 740)),
                 index_range: Some((741, 1064)),
+                last_modified: None,
+                xtags: None,
+                content_length: None,
             },
             StreamFormat {
                 itag: 251,
@@ -152,6 +170,9 @@ mod tests {
                 has_audio: true,
                 init_range: Some((0, 260)),
                 index_range: Some((261, 610)),
+                last_modified: None,
+                xtags: None,
+                content_length: None,
             },
         ];
 

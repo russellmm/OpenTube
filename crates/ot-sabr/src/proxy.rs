@@ -12,17 +12,18 @@ use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::Router;
-use serde::Deserialize;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::RwLock;
+use tokio::sync::{oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
 use ot_domain::{CaptionTrack, StreamFormat};
 
-use crate::dash::build_dash_mpd;
+use crate::dash::build_dash_mpd_with_options;
 use crate::error::Result;
+use crate::sabr_stream::{parse_http_range, SabrSessionConfig, SabrSessionState};
 
 /// Playback session data registered with the localhost media proxy.
 #[derive(Debug, Clone)]
@@ -34,13 +35,38 @@ pub struct RegisteredSession {
     pub user_agent: String,
     pub send_browser_headers: bool,
     pub cookie_header: Option<String>,
+    pub sabr: Option<SabrSessionConfig>,
+}
+
+/// Payload posted back from the hidden BotGuard WebView harness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotGuardResultPayload {
+    pub ok: bool,
+    #[serde(default)]
+    pub botguard_response: Option<String>,
+    #[serde(default)]
+    pub po_token: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+struct StoredSession {
+    meta: RegisteredSession,
+    sabr_state: Option<Arc<Mutex<SabrSessionState>>>,
+}
+
+struct BotGuardJob {
+    html: String,
+    tx: Option<oneshot::Sender<BotGuardResultPayload>>,
 }
 
 struct ProxyState {
     addr: SocketAddr,
     token: String,
     http: reqwest::Client,
-    sessions: RwLock<HashMap<String, RegisteredSession>>,
+    sessions: RwLock<HashMap<String, StoredSession>>,
+    botguard_jobs: Mutex<HashMap<String, BotGuardJob>>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +95,7 @@ impl MediaProxyServer {
             token: token.clone(),
             http,
             sessions: RwLock::new(HashMap::new()),
+            botguard_jobs: Mutex::new(HashMap::new()),
         });
 
         let app = Router::new()
@@ -76,6 +103,8 @@ impl MediaProxyServer {
             .route("/manifest/:session_id", get(handle_manifest))
             .route("/stream/:session_id/:itag", get(handle_stream))
             .route("/caption/:session_id/:index", get(handle_caption))
+            .route("/botguard/harness/:job_id", get(handle_botguard_harness))
+            .route("/botguard/result/:job_id", post(handle_botguard_result))
             .with_state(Arc::clone(&state));
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -111,6 +140,10 @@ impl MediaProxyServer {
     /// Registers a playback session and returns its unique `session_id` and manifest URL.
     pub async fn register_session(&self, session: RegisteredSession) -> (String, String) {
         let session_id = Uuid::new_v4().to_string();
+        let sabr_state = session
+            .sabr
+            .clone()
+            .map(|cfg| Arc::new(Mutex::new(SabrSessionState::new(cfg))));
         {
             let mut guard = self.state.sessions.write().await;
             // Keep memory bounded by retaining only the latest few active sessions.
@@ -119,7 +152,13 @@ impl MediaProxyServer {
                     guard.remove(&oldest);
                 }
             }
-            guard.insert(session_id.clone(), session);
+            guard.insert(
+                session_id.clone(),
+                StoredSession {
+                    meta: session,
+                    sabr_state,
+                },
+            );
         }
         let manifest_url = format!(
             "{}/manifest/{session_id}?token={}",
@@ -127,6 +166,40 @@ impl MediaProxyServer {
             self.token
         );
         (session_id, manifest_url)
+    }
+
+    /// Registers a one-shot BotGuard hidden-WebView harness job served strictly on `127.0.0.1`
+    /// with the proxy's secret token. `build_html` receives the exact `result_url` to POST back to.
+    /// Returns `(job_id, harness_url, receiver)`.
+    pub async fn register_botguard_job<F>(
+        &self,
+        build_html: F,
+    ) -> (String, String, oneshot::Receiver<BotGuardResultPayload>)
+    where
+        F: FnOnce(&str) -> String,
+    {
+        let job_id = Uuid::new_v4().to_string();
+        let harness_url = format!(
+            "{}/botguard/harness/{job_id}?token={}",
+            self.base_url(),
+            self.token
+        );
+        let result_url = format!(
+            "{}/botguard/result/{job_id}?token={}",
+            self.base_url(),
+            self.token
+        );
+        let html = build_html(&result_url);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut jobs = self.state.botguard_jobs.lock().await;
+            jobs.insert(job_id.clone(), BotGuardJob { html, tx: Some(tx) });
+        }
+        (job_id, harness_url, rx)
+    }
+
+    pub async fn remove_botguard_job(&self, job_id: &str) {
+        self.state.botguard_jobs.lock().await.remove(job_id);
     }
 
     pub async fn remove_session(&self, session_id: &str) {
@@ -215,7 +288,7 @@ async fn handle_manifest(
 
     let session = {
         let guard = state.sessions.read().await;
-        guard.get(&session_id).cloned()
+        guard.get(&session_id).map(|s| s.meta.clone())
     };
 
     let Some(session) = session else {
@@ -224,12 +297,18 @@ async fn handle_manifest(
 
     // Always anchor manifest URLs strictly to our bound loopback address (ignore untrusted Host headers).
     let bind_addr = state.addr;
-    let mpd = build_dash_mpd(session.duration_seconds, &session.formats, |itag| {
-        format!(
-            "http://{bind_addr}/stream/{session_id}/{itag}?token={}",
-            state.token
-        )
-    });
+    let allow_sabr = session.sabr.is_some();
+    let mpd = build_dash_mpd_with_options(
+        session.duration_seconds,
+        &session.formats,
+        allow_sabr,
+        |itag| {
+            format!(
+                "http://{bind_addr}/stream/{session_id}/{itag}?token={}",
+                state.token
+            )
+        },
+    );
 
     let mut headers = cors_headers();
     headers.insert(
@@ -249,13 +328,12 @@ async fn handle_stream(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let session = {
+    let (session, sabr_state) = {
         let guard = state.sessions.read().await;
-        guard.get(&session_id).cloned()
-    };
-
-    let Some(session) = session else {
-        return StatusCode::NOT_FOUND.into_response();
+        match guard.get(&session_id) {
+            Some(s) => (s.meta.clone(), s.sabr_state.clone()),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        }
     };
 
     let Some(fmt) = session.formats.iter().find(|f| f.itag == itag) else {
@@ -263,7 +341,59 @@ async fn handle_stream(
     };
 
     if fmt.url.is_empty() {
-        return StatusCode::BAD_GATEWAY.into_response();
+        // Route through SABR UMP streaming engine when no direct URL is present.
+        let Some(sabr_arc) = sabr_state else {
+            return StatusCode::BAD_GATEWAY.into_response();
+        };
+        let range = req_headers
+            .get(header::RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_http_range);
+        let mut sabr = sabr_arc.lock().await;
+        let slice = match sabr
+            .fetch_byte_range(
+                &state.http,
+                fmt,
+                range,
+                &session.user_agent,
+                session.cookie_header.as_deref(),
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        };
+
+        let mut headers = cors_headers();
+        let mime_only = fmt
+            .mime_type
+            .split(';')
+            .next()
+            .unwrap_or("application/octet-stream")
+            .trim();
+        if let Ok(v) = HeaderValue::from_str(mime_only) {
+            headers.insert(header::CONTENT_TYPE, v);
+        }
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(v) = HeaderValue::from_str(&slice.bytes.len().to_string()) {
+            headers.insert(header::CONTENT_LENGTH, v);
+        }
+
+        let status = if slice.is_partial && !slice.bytes.is_empty() {
+            let end = slice.start.saturating_add(slice.bytes.len() as u64 - 1);
+            let total_str = slice
+                .total_length
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "*".to_string());
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes {}-{}/{total_str}", slice.start, end)) {
+                headers.insert(header::CONTENT_RANGE, v);
+            }
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+
+        return (status, headers, slice.bytes).into_response();
     }
 
     let mut upstream_req = state
@@ -319,7 +449,7 @@ async fn handle_caption(
 
     let session = {
         let guard = state.sessions.read().await;
-        guard.get(&session_id).cloned()
+        guard.get(&session_id).map(|s| s.meta.clone())
     };
 
     let Some(session) = session else {
@@ -359,6 +489,48 @@ async fn handle_caption(
         HeaderValue::from_static("text/vtt; charset=utf-8"),
     );
     (status, headers, body).into_response()
+}
+
+async fn handle_botguard_harness(
+    State(state): State<Arc<ProxyState>>,
+    Path(job_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !authorize(&state, &q) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let html = {
+        let jobs = state.botguard_jobs.lock().await;
+        jobs.get(&job_id).map(|j| j.html.clone())
+    };
+    let Some(html) = html else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = cors_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    (StatusCode::OK, headers, html).into_response()
+}
+
+async fn handle_botguard_result(
+    State(state): State<Arc<ProxyState>>,
+    Path(job_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+    Json(payload): Json<BotGuardResultPayload>,
+) -> Response {
+    if !authorize(&state, &q) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let tx = {
+        let mut jobs = state.botguard_jobs.lock().await;
+        jobs.remove(&job_id).and_then(|mut j| j.tx.take())
+    };
+    if let Some(sender) = tx {
+        let _ = sender.send(payload);
+    }
+    (StatusCode::OK, cors_headers(), "ok").into_response()
 }
 
 #[cfg(test)]
@@ -404,11 +576,15 @@ mod tests {
                     has_audio: false,
                     init_range: Some((0, 740)),
                     index_range: Some((741, 1064)),
+                    last_modified: None,
+                    xtags: None,
+                    content_length: None,
                 }],
                 captions: vec![],
                 user_agent: "OpenTube/0.1".into(),
                 send_browser_headers: false,
                 cookie_header: None,
+                sabr: None,
             })
             .await;
 

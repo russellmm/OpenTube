@@ -143,6 +143,7 @@ fn paint_local_playlists(store: &AppStore) {
                     progress_map: None,
                     remove_attr: Some(&remove_attr),
                     remove_label: "Remove from playlist",
+                    dim_watched: true,
                 },
             )
         };

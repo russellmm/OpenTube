@@ -10,12 +10,15 @@ use ot_domain::{HistoryEntry, VideoSummary};
 use crate::components::{bind_video_cards, render_video_collection, VideoCardOptions};
 use crate::dom;
 use crate::fmt::escape_html;
-use crate::state::AppStore;
+use crate::state::{sync_watched_from_history, AppStore};
 use crate::tauri_ipc;
 
 pub async fn render(store: &AppStore) {
     let entries = match tauri_ipc::list_history().await {
-        Ok(e) => e,
+        Ok(e) => {
+            sync_watched_from_history(store, &e);
+            e
+        }
         Err(err) => {
             dom::toast(&format!("Failed to load history: {err}"));
             return;
@@ -88,6 +91,7 @@ pub async fn render(store: &AppStore) {
         let st = st_clr.clone();
         spawn_local(async move {
             if tauri_ipc::clear_history().await.is_ok() {
+                st.borrow_mut().watched_videos.clear();
                 dom::toast("Local watch history cleared.");
                 render(&st).await;
             }
@@ -147,6 +151,7 @@ fn paint_history(store: &AppStore, entries: &[HistoryEntry], query: &str) {
             progress_map: Some(&progress_map),
             remove_attr: Some("data-rem-history"),
             remove_label: "Remove from history",
+            dim_watched: false,
         },
     ));
     bind_video_cards(store, &container);
@@ -163,6 +168,7 @@ fn paint_history(store: &AppStore, entries: &[HistoryEntry], query: &str) {
             spawn_local(async move {
                 match tauri_ipc::remove_history_item(&vid).await {
                     Ok(updated) => {
+                        sync_watched_from_history(&st_in, &updated);
                         if let Some(h) = dom::by_id("history-heading") {
                             h.set_text_content(Some(&format!(
                                 "Watch History ({})",

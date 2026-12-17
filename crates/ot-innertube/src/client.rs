@@ -6,12 +6,15 @@ use serde_json::{json, Value};
 
 use ot_account::AccountManager;
 use ot_domain::{
-    ChannelDetails, ChannelVideoSort, PlaylistSummary, SearchResults, VideoDetails, VideoSummary,
+    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, PlaylistSummary, SearchFilters,
+    SearchResults, VideoDetails, VideoSummary,
 };
 
 use crate::error::{InnerTubeError, Result};
 use crate::parsers::{
-    parse_channel_response, parse_playlist_response, parse_search_response, parse_watch_payload,
+    encode_search_filters, extract_about_token, parse_channel_about_response,
+    parse_channel_home_response, parse_channel_response, parse_playlist_response,
+    parse_search_response, parse_watch_payload,
 };
 use crate::rss::parse_channel_rss_xml;
 
@@ -61,6 +64,18 @@ impl AccountCredentials {
 pub struct SabrMetadata {
     pub server_abr_streaming_url: String,
     pub ustreamer_config: Option<String>,
+}
+
+/// WebPo / BotGuard challenge returned by `/youtubei/v1/att/get`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPoChallenge {
+    pub visitor_data: String,
+    pub challenge: String,
+    pub interpreter_url: String,
+    pub program: String,
+    pub global_name: String,
+    pub client_experiments_state_blob: Option<String>,
 }
 
 /// Complete resolved watch payload returned by `InnerTubeClient::watch`.
@@ -187,10 +202,11 @@ impl InnerTubeClient {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Searches YouTube for videos, channels, and playlists.
+    /// Searches YouTube for videos, channels, and playlists with optional filters.
     pub async fn search(
         &self,
         query: &str,
+        filters: Option<&SearchFilters>,
         continuation: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<SearchResults> {
@@ -199,10 +215,16 @@ impl InnerTubeClient {
                 "context": self.base_context(),
                 "continuation": tok,
             }),
-            None => json!({
-                "context": self.base_context(),
-                "query": query,
-            }),
+            None => {
+                let mut obj = json!({
+                    "context": self.base_context(),
+                    "query": query,
+                });
+                if let Some(params) = filters.and_then(encode_search_filters) {
+                    obj["params"] = json!(params);
+                }
+                obj
+            }
         };
 
         let json = self.post_innertube("search", &body, creds).await?;
@@ -335,6 +357,79 @@ impl InnerTubeClient {
         Ok(details)
     }
 
+    /// Fetches a channel's Home tab (featured video + curated shelves).
+    pub async fn channel_home(
+        &self,
+        id_or_handle: &str,
+        fallback_name: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<ChannelHome> {
+        let browse_id = self.resolve_channel_id(id_or_handle, creds).await?;
+        let body = json!({
+            "context": self.base_context(),
+            "browseId": browse_id,
+            // Params for the "Home" / featured tab on YouTube channel pages.
+            "params": "EghmZWF0dXJlZPIGBAoCMgA%3D",
+        });
+        let json = self.post_innertube("browse", &body, creds).await?;
+        Ok(parse_channel_home_response(&json, &browse_id, fallback_name))
+    }
+
+    /// Fetches a channel's About details (description, stats, country, joined date, links).
+    ///
+    /// If `about_token` was already extracted from `ChannelDetails`, skips the initial browse
+    /// round-trip and fetches the About continuation directly.
+    pub async fn channel_about(
+        &self,
+        id_or_handle: &str,
+        about_token: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<ChannelAbout> {
+        let browse_id = self.resolve_channel_id(id_or_handle, creds).await?;
+
+        if let Some(tok) = about_token.filter(|t| !t.is_empty()) {
+            let body = json!({
+                "context": self.base_context(),
+                "continuation": tok,
+            });
+            let json = self.post_innertube("browse", &body, creds).await?;
+            return Ok(parse_channel_about_response(&json, &browse_id));
+        }
+
+        // First load the channel header to obtain its About engagement-panel continuation token.
+        let header_body = json!({
+            "context": self.base_context(),
+            "browseId": browse_id,
+        });
+        let header_json = self.post_innertube("browse", &header_body, creds).await?;
+        if let Some(tok) = extract_about_token(&header_json) {
+            let cont_body = json!({
+                "context": self.base_context(),
+                "continuation": tok,
+            });
+            let about_json = self.post_innertube("browse", &cont_body, creds).await?;
+            return Ok(parse_channel_about_response(&about_json, &browse_id));
+        }
+
+        Ok(parse_channel_about_response(&header_json, &browse_id))
+    }
+
+    /// Fetches only a channel's avatar URL (used for backfilling CSV/OPML imported subscriptions).
+    pub async fn fetch_channel_avatar(
+        &self,
+        channel_id: &str,
+        creds: &AccountCredentials,
+    ) -> Result<Option<String>> {
+        let browse_id = self.resolve_channel_id(channel_id, creds).await?;
+        let body = json!({
+            "context": self.base_context(),
+            "browseId": browse_id,
+        });
+        let json = self.post_innertube("browse", &body, creds).await?;
+        let details = parse_channel_response(&json, &browse_id, None, ChannelVideoSort::Newest);
+        Ok(details.avatar_url)
+    }
+
     /// Fetches a YouTube playlist by ID (`PL...`, `UU...`, etc.).
     pub async fn playlist(
         &self,
@@ -442,6 +537,112 @@ impl InnerTubeClient {
         resp.pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
             .map(ToString::to_string)
+    }
+
+    /// Fetches a WebPo / BotGuard attestation challenge from `/youtubei/v1/att/get`.
+    pub async fn fetch_webpo_challenge(&self, creds: &AccountCredentials) -> Result<WebPoChallenge> {
+        let body = json!({
+            "context": self.base_context(),
+            "engagementType": "ENGAGEMENT_TYPE_UNBOUND",
+        });
+        let resp = self.post_innertube("att/get", &body, creds).await?;
+        let visitor_data = resp
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let challenge = resp
+            .get("challenge")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let bg = resp
+            .get("bgChallenge")
+            .ok_or_else(|| InnerTubeError::Parse("Missing bgChallenge in att/get response".into()))?;
+        let raw_url = bg
+            .pointer("/interpreterUrl/privateDoNotAccessOrElseTrustedResourceUrlWrappedValue")
+            .or_else(|| bg.get("interpreterUrl"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| InnerTubeError::Parse("Missing interpreterUrl in bgChallenge".into()))?;
+        let interpreter_url = if raw_url.starts_with("//") {
+            format!("https:{raw_url}")
+        } else {
+            raw_url.to_string()
+        };
+        let program = bg
+            .get("program")
+            .and_then(Value::as_str)
+            .ok_or_else(|| InnerTubeError::Parse("Missing program in bgChallenge".into()))?
+            .to_string();
+        let global_name = bg
+            .get("globalName")
+            .and_then(Value::as_str)
+            .ok_or_else(|| InnerTubeError::Parse("Missing globalName in bgChallenge".into()))?
+            .to_string();
+        let client_experiments_state_blob = bg
+            .get("clientExperimentsStateBlob")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        Ok(WebPoChallenge {
+            visitor_data,
+            challenge,
+            interpreter_url,
+            program,
+            global_name,
+            client_experiments_state_blob,
+        })
+    }
+
+    /// Resolves a video specifically via the `WEB` client using a BotGuard `po_token` and
+    /// matching `visitor_data` (returns direct formats or SABR UMP streaming metadata).
+    pub async fn watch_web_with_po_token(
+        &self,
+        video_id: &str,
+        po_token: &str,
+        visitor_data: Option<&str>,
+        creds: &AccountCredentials,
+    ) -> Result<WatchPayload> {
+        let mut ctx = self.base_context();
+        if let Some(vd) = visitor_data.filter(|v| !v.is_empty()) {
+            ctx["client"]["visitorData"] = json!(vd);
+        }
+        let player_body = json!({
+            "context": ctx,
+            "videoId": video_id,
+            "serviceIntegrityDimensions": { "poToken": po_token },
+            "contentCheckOk": true,
+            "racyCheckOk": true,
+        });
+        let player_json = self.post_innertube("player", &player_body, creds).await?;
+        let mut payload = parse_watch_payload(&player_json, None)?;
+        payload.stream_user_agent = self.user_agent.clone();
+        payload.send_browser_headers = true;
+
+        // Enrich with channel avatar & subscriber count from `/youtubei/v1/next`.
+        let next_body = json!({
+            "context": self.base_context(),
+            "videoId": video_id,
+        });
+        if let Ok(next_json) = self.post_innertube("next", &next_body, creds).await {
+            if let Ok(enriched) = parse_watch_payload(
+                &json!({
+                    "playabilityStatus": { "status": payload.playability_status },
+                    "videoDetails": {
+                        "videoId": payload.details.video_id,
+                        "title": payload.details.title,
+                        "author": payload.details.author,
+                        "channelId": payload.details.author_id,
+                        "lengthSeconds": payload.details.length_seconds.to_string(),
+                    }
+                }),
+                Some(&next_json),
+            ) {
+                payload.details.author_thumbnail_url = enriched.details.author_thumbnail_url;
+                payload.details.subscriber_count_text = enriched.details.subscriber_count_text;
+            }
+        }
+        Ok(payload)
     }
 
     /// Fetches video details and streaming formats directly through `/youtubei/v1/player`

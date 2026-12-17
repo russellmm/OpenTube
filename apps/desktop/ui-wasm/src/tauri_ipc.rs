@@ -8,9 +8,10 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Element, HtmlVideoElement};
 
 use ot_domain::{
-    AccountActionResult, AccountStatus, AppSettings, ChannelDetails, ChannelVideoSort,
-    HistoryEntry, PlaylistSummary, PlaylistVideo, SearchHistoryEntry, SearchResults,
-    SponsorSegment, Subscription, UserPlaylist, VideoDetails, VideoSummary,
+    AccountActionResult, AccountStatus, AppSettings, ChannelAbout, ChannelDetails, ChannelHome,
+    ChannelVideoSort, HistoryEntry, PlaylistSummary, PlaylistVideo, SearchFilters,
+    SearchHistoryEntry, SearchResults, SponsorSegment, Subscription, UserPlaylist, VideoDetails,
+    VideoSummary,
 };
 use ot_ipc::ImportReport;
 
@@ -302,6 +303,14 @@ pub async fn update_subscription_tags(
     invoke("update_subscription_tags", &Args { channel_id, tags }).await
 }
 
+pub async fn backfill_channel_avatars(force: bool) -> Result<Vec<Subscription>, String> {
+    #[derive(Serialize)]
+    struct Args {
+        force: bool,
+    }
+    invoke("backfill_channel_avatars", &Args { force }).await
+}
+
 pub async fn refresh_subscriptions(force: bool) -> Result<Vec<VideoSummary>, String> {
     #[derive(Serialize)]
     struct Args {
@@ -312,14 +321,24 @@ pub async fn refresh_subscriptions(force: bool) -> Result<Vec<VideoSummary>, Str
 
 pub async fn search_videos(
     query: &str,
+    filters: Option<&SearchFilters>,
     continuation: Option<&str>,
 ) -> Result<SearchResults, String> {
     #[derive(Serialize)]
     struct Args<'a> {
         query: &'a str,
+        filters: Option<&'a SearchFilters>,
         continuation: Option<&'a str>,
     }
-    invoke("search_videos", &Args { query, continuation }).await
+    invoke(
+        "search_videos",
+        &Args {
+            query,
+            filters,
+            continuation,
+        },
+    )
+    .await
 }
 
 pub async fn search_suggestions(query: &str) -> Result<Vec<String>, String> {
@@ -351,6 +370,46 @@ pub async fn get_channel(
             sort,
             continuation,
             channel_name,
+        },
+    )
+    .await
+}
+
+pub async fn get_channel_home(
+    id_or_handle: &str,
+    channel_name: Option<&str>,
+) -> Result<ChannelHome, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        id_or_handle: &'a str,
+        channel_name: Option<&'a str>,
+    }
+    invoke(
+        "get_channel_home",
+        &Args {
+            id_or_handle,
+            channel_name,
+        },
+    )
+    .await
+}
+
+pub async fn get_channel_about(
+    id_or_handle: &str,
+    about_token: Option<&str>,
+) -> Result<ChannelAbout, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        id_or_handle: &'a str,
+        about_token: Option<&'a str>,
+    }
+    invoke(
+        "get_channel_about",
+        &Args {
+            id_or_handle,
+            about_token,
         },
     )
     .await

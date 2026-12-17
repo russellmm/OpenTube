@@ -4,9 +4,9 @@ A slim, private desktop YouTube client built in Rust for **Windows and Linux**, 
 
 ## Features Implemented (All Phases 1–6 Complete)
 
-- **Rust WASM Desktop Frontend (`apps/desktop/ui-wasm`):** Pure-Rust `wasm32-unknown-unknown` UI compiled via `wasm-bindgen`, sharing `ot-domain` and `ot-ipc` types directly with a minimal Shaka/Canvas/PiP JS bridge (`player-bridge.js`). Includes Back/Forward history, right-click video context menus, Keyboard Shortcuts modal (`?`), Search History dropdown, direct video/playlist URL paste, Grid/List view toggle, UI scale (`50%–200%`), base themes + Main/Secondary accent palettes, window size/position/maximized & sidebar layout persistence across restarts, custom multi-resolution OpenTube icon, and all 10 Settings panels.
-- **Subscriptions & Channels:** Unified subscription list with a circular-avatar **Channels tile grid**, inline tag editing & tag filter pills, concurrent **long-form `UULF` RSS refresh** (excludes YouTube Shorts), strict newest-first sorting, relative upload timestamps with exact-date tooltips, per-channel recent video limit (`1–15`), Load More pagination, and channel video sorting (**Newest**, **Most Popular**, **Oldest**) with pagination.
-- **Signed-Out & Signed-In Playback:** Direct adaptive video+audio playback up to 4K via YouTube's `IOS` InnerTube client + fresh `visitorData` (with `ANDROID_VR` / `WEB` support), synthesized W3C DASH MPD proxied through an authenticated `127.0.0.1` loopback server, played in vendored Apache-2.0 Shaka Player (`0.25x–2x` speed, resolution selector, **Audio-Only mode**, caption track selector, **Theater mode**, PiP, fullscreen, **canvas screenshots**, clickable description timestamps, keyboard shortcuts).
+- **Rust WASM Desktop Frontend (`apps/desktop/ui-wasm`):** Pure-Rust `wasm32-unknown-unknown` UI compiled via `wasm-bindgen`, sharing `ot-domain` and `ot-ipc` types directly with a minimal Shaka/Canvas/PiP JS bridge (`player-bridge.js`). Includes Back/Forward history, right-click video context menus (with **Mark as Watched / Unwatched**), dimmed **Watched** video cards with top-left `Watched` badge & bottom progress strip, Keyboard Shortcuts modal (`?`), YouTube **Search Filters** (Sort By / Upload Date / Type / Duration), Search History dropdown, direct video/playlist URL paste, Grid/List view toggle, UI scale (`50%–200%`), base themes + Main/Secondary accent palettes, window size/position/maximized & sidebar layout persistence across restarts, custom multi-resolution OpenTube icon, and all 10 Settings panels.
+- **Subscriptions & Channels:** Unified subscription list with a circular-avatar **Channels tile grid** (with automatic & manual **avatar backfill** for CSV/OPML imports), inline tag editing & tag filter pills, concurrent **long-form `UULF` RSS refresh** (excludes YouTube Shorts), strict newest-first sorting, relative upload timestamps with exact-date tooltips, per-channel recent video limit (`1–15`), Load More pagination, and full channel pages with **Home**, **Videos** (**Newest**, **Most Popular**, **Oldest** + Load More), and **About** tabs.
+- **Signed-Out & Signed-In Playback:** Direct adaptive video+audio playback up to 4K via YouTube's `IOS` InnerTube client + fresh `visitorData` (with `ANDROID_VR` fallback), backed by a secondary ad-free native engine using an isolated off-main-thread **BotGuard PO-token minter** + full **SABR UMP** streaming in `ot-sabr`. Synthesized W3C DASH MPD is proxied through an authenticated `127.0.0.1` loopback server into vendored Apache-2.0 Shaka Player (`0.25x–2x` speed, resolution selector, **Audio-Only mode**, caption track selector, **Theater mode**, PiP, fullscreen, **canvas screenshots**, clickable description timestamps, keyboard shortcuts).
 - **Optional YouTube Account & Fallback Player:** Real-browser sign-in (isolated profile, zero automation flags), private headless `--remote-debugging-pipe` cookie capture (no TCP ports), Netscape `cookies.txt` import, Windows DPAPI / Linux Secret Service encryption, `SAPISIDHASH` request signing, remote watch-history clear, and an isolated Tauri child WebView YouTube Player Fallback with native `Webview::set_cookie` signed-in cookie injection.
 - **SponsorBlock & Distraction Free:** Privacy-preserving 4-hex-char SHA-256 hash-prefix segment skipping & custom-colored seekbar markers with per-category actions (`Auto Skip` / `Show in Seek Bar` / `Do Nothing`), excluded channels, hidden channels, and forbidden title filters.
 - **Data Migration & Portability:** Unified file picker importing standalone FreeTube `.db` files, YouTube/FreeTube `.csv`, YouTube Takeout `.json`, OpenTube JSON backups, `.opml`, or a full FreeTube data folder; exports full `.json` backups, `.csv`, and `.opml`. Local data lives in SQLite WAL (`%APPDATA%\OpenTube\opentube.sqlite` on Windows, `~/.config/OpenTube/opentube.sqlite` on Linux).
@@ -21,10 +21,10 @@ OpenTube uses a **Tauri v2** desktop shell backed by a UI-agnostic **Cargo works
 - `crates/ot-account` — Browser discovery, headless `--remote-debugging-pipe` (Win32 CRT fd 3/4 + Unix `dup2`), `cookies.txt`, Windows DPAPI / Linux Secret Service encryption, `SAPISIDHASH`.
 - `crates/ot-sponsorblock` — Privacy-preserving SHA-256 prefix SponsorBlock client.
 - `crates/ot-player-js` — Pure-Rust Boa JS sandbox with execution limits + on-disk player JS cache.
-- `crates/ot-innertube` — Focused InnerTube HTTP client (Search, Suggestions, Channels with `lockupViewModel` + signed-in `externalId` + **Newest / Most Popular / Oldest** sort chips, Playlists, Watch/Player via `IOS`/`ANDROID_VR`/`WEB`, Watch History clear) + `UULF` long-form Atom RSS parser.
-- `crates/ot-sabr` — UMP binary framing, pure-Rust `prost` SABR protobufs, MIME-grouped DASH MPD synthesis, and authenticated localhost media/caption proxy (`127.0.0.1:0`).
+- `crates/ot-innertube` — Focused InnerTube HTTP client (Search with Sort/Date/Type/Duration protobuf filters, Suggestions, Channels with **Home / Videos / About** tabs, `lockupViewModel`, signed-in `externalId`, **Newest / Most Popular / Oldest** sort chips, and avatar lookup, Playlists, Watch/Player via `IOS`/`ANDROID_VR`/`WEB` + `/att/get` WebPo challenge, Watch History clear) + `UULF` long-form Atom RSS parser.
+- `crates/ot-sabr` — UMP binary framing, pure-Rust `prost` SABR protobufs, full SABR UMP stream client (`sabr_stream.rs`), MIME-grouped DASH MPD synthesis, and authenticated localhost media/caption/BotGuard proxy (`127.0.0.1:0`).
 - `crates/ot-cli` — Headless verification and management CLI for storage migration, account sign-in/CDP testing, and live YouTube/SponsorBlock smoke checks.
-- `apps/desktop/src-tauri` — Tauri v2 desktop host (`OpenTube.exe`, ~17 MB release binary), system tray, wake lock, window layout persistence, GPU flag handling, isolated YouTube Player Fallback child WebView (with native cookie injection), screenshot writer, custom multi-resolution icon, and full IPC command surface.
+- `apps/desktop/src-tauri` — Tauri v2 desktop host (`OpenTube.exe`, ~17.5 MB release binary), system tray, wake lock, window layout persistence, GPU flag handling, isolated off-main-thread BotGuard PO-token minter (`botguard.rs`), isolated YouTube Player Fallback child WebView (with native cookie injection), screenshot writer, custom multi-resolution icon, and full IPC command surface.
 - `apps/desktop/ui-wasm` — Clean-room Rust WASM frontend (`ot-ui-wasm`) compiled to `wasm32-unknown-unknown` via `wasm-bindgen`.
 - `apps/desktop/frontend` — HTML/CSS shell, custom app icon, minimal `player-bridge.js`, generated WASM output (`wasm/`), and vendored Apache-2.0 `shaka-player@5.3.8`.
 - `scripts/` — Cross-platform build & packaging scripts (`build-wasm-ui.ps1`/`.sh`, `build-windows-portable.ps1`, `build-linux-release.sh`).
@@ -32,6 +32,7 @@ OpenTube uses a **Tauri v2** desktop shell backed by a UI-agnostic **Cargo works
 ## Documentation
 
 - [Architecture & Scope Specification](docs/architecture.md)
+- [Feature Roadmap](docs/roadmap.md)
 - [YouTube Account Login & Player Fallback](docs/youtube-account-login.md)
 - [Security Audit, Packaging & Parity Sign-Off](docs/security-and-packaging.md)
 
@@ -57,6 +58,9 @@ cargo run -p ot-cli -- account detect-browser
 cargo run -p ot-cli -- account test-cdp-pipe
 cargo run -p ot-cli -- storage import-file "path\to\subscriptions.db"
 cargo run -p ot-cli -- channel UC_x5XG1OV2P6uZZ5FSM9Ttw --sort popular
+cargo run -p ot-cli -- channel UC_x5XG1OV2P6uZZ5FSM9Ttw --tab home
+cargo run -p ot-cli -- channel UC_x5XG1OV2P6uZZ5FSM9Ttw --tab about
+cargo run -p ot-cli -- search "rust programming" --sort views --date month --type video --duration long
 cargo run -p ot-cli -- watch 5C_HPTJg5ek
 ```
 

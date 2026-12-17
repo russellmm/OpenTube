@@ -6,7 +6,10 @@ use std::process::ExitCode;
 
 use ot_account::cdp_pipe::read_profile_cookies;
 use ot_account::{find_browser, AccountManager};
-use ot_domain::{ChannelVideoSort, SearchItem, SponsorCategory};
+use ot_domain::{
+    ChannelVideoSort, SearchDuration, SearchFilters, SearchItem, SearchResultType, SearchSortBy,
+    SearchUploadDate, SponsorCategory,
+};
 use ot_innertube::{AccountCredentials, InnerTubeClient};
 use ot_sabr::{MediaProxyServer, RegisteredSession};
 use ot_sponsorblock::SponsorBlockClient;
@@ -262,16 +265,69 @@ async fn handle_search(args: &[String]) -> Result<(), String> {
     let query = args
         .first()
         .ok_or_else(|| "Missing <query> argument".to_string())?;
+    let sort_by = match parse_flag_value(args, "--sort")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("relevance") => SearchSortBy::Relevance,
+        Some("date") | Some("upload_date") | Some("newest") => SearchSortBy::UploadDate,
+        Some("views") | Some("view_count") | Some("popular") => SearchSortBy::ViewCount,
+        Some("rating") => SearchSortBy::Rating,
+        Some(other) => return Err(format!("Invalid --sort value '{other}'")),
+    };
+    let upload_date = match parse_flag_value(args, "--date")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("any") => SearchUploadDate::Any,
+        Some("hour") | Some("last_hour") => SearchUploadDate::LastHour,
+        Some("today") => SearchUploadDate::Today,
+        Some("week") | Some("this_week") => SearchUploadDate::ThisWeek,
+        Some("month") | Some("this_month") => SearchUploadDate::ThisMonth,
+        Some("year") | Some("this_year") => SearchUploadDate::ThisYear,
+        Some(other) => return Err(format!("Invalid --date value '{other}'")),
+    };
+    let result_type = match parse_flag_value(args, "--type")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("all") => SearchResultType::All,
+        Some("video") | Some("videos") => SearchResultType::Video,
+        Some("channel") | Some("channels") => SearchResultType::Channel,
+        Some("playlist") | Some("playlists") => SearchResultType::Playlist,
+        Some(other) => return Err(format!("Invalid --type value '{other}'")),
+    };
+    let duration = match parse_flag_value(args, "--duration")
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("any") => SearchDuration::Any,
+        Some("short") => SearchDuration::Short,
+        Some("medium") => SearchDuration::Medium,
+        Some("long") => SearchDuration::Long,
+        Some(other) => return Err(format!("Invalid --duration value '{other}'")),
+    };
+    let filters = SearchFilters {
+        sort_by,
+        upload_date,
+        result_type,
+        duration,
+    };
     let creds = load_creds(args);
     let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
     let res = client
-        .search(query, None, &creds)
+        .search(query, Some(&filters), None, &creds)
         .await
         .map_err(|e| e.to_string())?;
 
     println!(
-        "Search results for {:?} (signed_in={}, items={}, has_more={}):",
+        "Search results for {:?} (filters={:?}, signed_in={}, items={}, has_more={}):",
         query,
+        filters,
         creds.is_signed_in(),
         res.items.len(),
         res.continuation.is_some()
@@ -279,7 +335,10 @@ async fn handle_search(args: &[String]) -> Result<(), String> {
     for item in res.items.iter().take(8) {
         match item {
             SearchItem::Video(v) => {
-                println!("  [Video] {} — {} ({}s) [{}]", v.video_id, v.title, v.length_seconds, v.author);
+                println!(
+                    "  [Video] {} — {} ({}s, views={:?}, uploaded={:?}) [{}]",
+                    v.video_id, v.title, v.length_seconds, v.view_count, v.published_text, v.author
+                );
             }
             SearchItem::Channel(c) => {
                 println!("  [Channel] {} — {}", c.channel_id, c.name);
@@ -312,6 +371,46 @@ async fn handle_channel(args: &[String]) -> Result<(), String> {
     let target = args
         .first()
         .ok_or_else(|| "Missing <channel-id-or-handle> argument".to_string())?;
+    let tab = parse_flag_value(args, "--tab")
+        .unwrap_or_else(|| "videos".to_string())
+        .to_ascii_lowercase();
+    let creds = load_creds(args);
+    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
+
+    if tab == "home" {
+        let home = client
+            .channel_home(target, None, &creds)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!(
+            "Channel Home ({}): featured={} | shelves={}",
+            home.channel_id,
+            home.featured_video.as_ref().map(|v| v.title.as_str()).unwrap_or("<none>"),
+            home.shelves.len()
+        );
+        for s in &home.shelves {
+            println!("  Shelf {:?} ({} videos)", s.title, s.videos.len());
+        }
+        return Ok(());
+    }
+    if tab == "about" {
+        let about = client
+            .channel_about(target, None, &creds)
+            .await
+            .map_err(|e| e.to_string())?;
+        println!("Channel About ({}):", about.channel_id);
+        println!("  Subs:    {:?}", about.subscriber_count_text);
+        println!("  Views:   {:?}", about.view_count_text);
+        println!("  Videos:  {:?}", about.video_count_text);
+        println!("  Joined:  {:?}", about.joined_date_text);
+        println!("  Country: {:?}", about.country);
+        println!("  Links:   {}", about.links.len());
+        for l in about.links.iter().take(5) {
+            println!("    - {} -> {}", l.title, l.url);
+        }
+        return Ok(());
+    }
+
     let sort = match parse_flag_value(args, "--sort")
         .as_deref()
         .map(str::to_ascii_lowercase)
@@ -328,19 +427,18 @@ async fn handle_channel(args: &[String]) -> Result<(), String> {
             ));
         }
     };
-    let creds = load_creds(args);
-    let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
     let ch = client
         .channel(target, sort, None, None, &creds)
         .await
         .map_err(|e| e.to_string())?;
     println!(
-        "Channel: {} ({}) | sort={:?} | subs={:?} | videos={}",
+        "Channel: {} ({}) | sort={:?} | subs={:?} | videos={} | has_about_tok={}",
         ch.name,
         ch.channel_id,
         ch.sort,
         ch.subscriber_count_text,
-        ch.videos.len()
+        ch.videos.len(),
+        ch.about_token.is_some()
     );
     for v in ch.videos.iter().take(5) {
         println!(
@@ -386,6 +484,7 @@ async fn handle_watch(args: &[String]) -> Result<(), String> {
             },
             send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
+            sabr: None,
         })
         .await;
     println!("  Local proxy manifest ready (ephemeral): {}", manifest_url.split('?').next().unwrap_or(""));

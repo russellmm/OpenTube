@@ -18,7 +18,7 @@ use crate::fmt::{
     parse_timestamp_seconds, render_description_with_timestamps, sponsor_category_setting,
     sponsor_color_hex,
 };
-use crate::state::{confirm_unsubscribe, AppStore, Route};
+use crate::state::{confirm_unsubscribe, mark_video_watched, AppStore, Route};
 use crate::tauri_ipc::{self, WatchSessionResponse};
 use crate::views::navigate;
 
@@ -259,7 +259,10 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         let _ = tauri_ipc::toggle_fullscreen(&video_el).await;
     }
 
-    // Record watch history
+    // Record watch history & mark video as watched in live UI state
+    if s.remember_history {
+        mark_video_watched(store, &watch.details.video_id, start_time);
+    }
     let entry = HistoryEntry {
         video_id: watch.details.video_id.clone(),
         title: watch.details.title.clone(),
@@ -334,6 +337,9 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             };
             if now - last > interval {
                 st_tu.borrow_mut().last_progress_save = now;
+                if settings_snap.remember_history {
+                    mark_video_watched(&st_tu, &watch_tu.details.video_id, t);
+                }
                 let vid = watch_tu.details.video_id.clone();
                 spawn_local(async move {
                     let _ = tauri_ipc::update_watch_progress(&vid, t).await;

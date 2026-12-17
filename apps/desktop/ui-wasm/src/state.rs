@@ -1,14 +1,15 @@
 //! Shared reactive application state, route history, and theme/shell synchronization.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use wasm_bindgen::JsCast;
 
 use ot_domain::{
-    AccountStatus, AppSettings, ChannelDetails, ChannelVideoSort, LandingPage, SearchResults,
-    Subscription, UserPlaylist, VideoSummary,
+    AccountStatus, AppSettings, ChannelAbout, ChannelDetails, ChannelHome, ChannelTab,
+    ChannelVideoSort, HistoryEntry, LandingPage, SearchFilters, SearchResults, Subscription,
+    UserPlaylist, VideoSummary,
 };
 
 use crate::dom;
@@ -67,13 +68,20 @@ pub struct AppState {
     pub account: AccountStatus,
     pub subscriptions: Vec<Subscription>,
     pub playlists: Vec<UserPlaylist>,
+    pub watched_videos: HashMap<String, f64>,
     pub feed_videos: Vec<VideoSummary>,
     pub feed_visible_count: usize,
     pub selected_sub_tag: Option<String>,
     pub channel_filter_query: String,
     pub channel_filter_tag: Option<String>,
+    pub avatar_backfill_running: bool,
     pub search_results: Option<SearchResults>,
+    pub search_filters: SearchFilters,
+    pub search_filters_open: bool,
     pub channel: Option<ChannelDetails>,
+    pub channel_tab: ChannelTab,
+    pub channel_home: Option<ChannelHome>,
+    pub channel_about: Option<ChannelAbout>,
     pub remote_playlist: Option<RemotePlaylistPage>,
     pub watch: Option<WatchSessionResponse>,
     pub using_fallback: bool,
@@ -99,13 +107,20 @@ impl Default for AppState {
             },
             subscriptions: Vec::new(),
             playlists: Vec::new(),
+            watched_videos: HashMap::new(),
             feed_videos: Vec::new(),
             feed_visible_count: 100,
             selected_sub_tag: None,
             channel_filter_query: String::new(),
             channel_filter_tag: None,
+            avatar_backfill_running: false,
             search_results: None,
+            search_filters: SearchFilters::default(),
+            search_filters_open: false,
             channel: None,
+            channel_tab: ChannelTab::Videos,
+            channel_home: None,
+            channel_about: None,
             remote_playlist: None,
             watch: None,
             using_fallback: false,
@@ -123,6 +138,22 @@ pub type AppStore = Rc<RefCell<AppState>>;
 
 pub fn new_store() -> AppStore {
     Rc::new(RefCell::new(AppState::default()))
+}
+
+pub fn sync_watched_from_history(store: &AppStore, entries: &[HistoryEntry]) {
+    let mut map = HashMap::with_capacity(entries.len());
+    for e in entries {
+        map.insert(e.video_id.clone(), e.watch_progress);
+    }
+    store.borrow_mut().watched_videos = map;
+}
+
+pub fn mark_video_watched(store: &AppStore, video_id: &str, progress: f64) {
+    let mut st = store.borrow_mut();
+    let entry = st.watched_videos.entry(video_id.to_string()).or_insert(0.0);
+    if progress > *entry {
+        *entry = progress;
+    }
 }
 
 pub fn apply_appearance(settings: &AppSettings) {

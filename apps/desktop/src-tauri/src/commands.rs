@@ -10,13 +10,13 @@ use tauri_plugin_opener::OpenerExt;
 
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
-    ChannelDetails, ChannelVideoSort, HistoryEntry, PlaylistVideo, SearchHistoryEntry,
-    SearchResults, SponsorAction, SponsorCategory, SponsorSegment, StreamFormat, Subscription,
-    UserPlaylist, VideoDetails, VideoSummary,
+    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, HistoryEntry, PlaylistVideo,
+    SearchFilters, SearchHistoryEntry, SearchResults, SponsorAction, SponsorCategory,
+    SponsorSegment, StreamFormat, Subscription, UserPlaylist, VideoDetails, VideoSummary,
 };
 use ot_innertube::{AccountCredentials, PlaylistPage};
 use ot_ipc::ImportReport;
-use ot_sabr::RegisteredSession;
+use ot_sabr::{decode_base64_flex, RegisteredSession, SabrSessionConfig};
 use ot_sponsorblock::SponsorBlockClient;
 use ot_storage::csv_json_import::export_subscriptions_csv;
 use ot_storage::opml::{export_opml, parse_opml};
@@ -147,6 +147,62 @@ pub fn update_subscription_tags(
     store
         .update_subscription_tags(&channel_id, &tags)
         .map_err(|e| e.to_string())?;
+    store.list_subscriptions().map_err(|e| e.to_string())
+}
+
+/// Fetches and persists missing channel avatars (`thumbnail_url`) for subscribed channels
+/// (e.g. after importing CSV or OPML files that do not contain avatar URLs).
+#[tauri::command]
+pub async fn backfill_channel_avatars(
+    state: State<'_, AppState>,
+    force: Option<bool>,
+) -> Result<Vec<Subscription>, String> {
+    let force_all = force.unwrap_or(false);
+    let subs = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.list_subscriptions().map_err(|e| e.to_string())?
+    };
+
+    let targets: Vec<Subscription> = subs
+        .into_iter()
+        .filter(|s| {
+            force_all
+                || s.thumbnail_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+        })
+        .collect();
+
+    if !targets.is_empty() {
+        let creds = snapshot_creds(&state);
+        let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
+        let mut handles = Vec::with_capacity(targets.len());
+
+        for sub in targets {
+            let client = state.innertube.clone();
+            let c = creds.clone();
+            let permit_sem = std::sync::Arc::clone(&semaphore);
+            handles.push(tokio::spawn(async move {
+                let _permit = permit_sem.acquire_owned().await.ok()?;
+                let avatar = client
+                    .fetch_channel_avatar(&sub.channel_id, &c)
+                    .await
+                    .ok()
+                    .flatten()?;
+                Some((sub.channel_id, avatar))
+            }));
+        }
+
+        for handle in handles {
+            if let Ok(Some((channel_id, avatar_url))) = handle.await {
+                if let Ok(store) = state.store.lock() {
+                    let _ = store.update_subscription_thumbnail(&channel_id, &avatar_url);
+                }
+            }
+        }
+    }
+
+    let store = state.store.lock().map_err(|e| e.to_string())?;
     store.list_subscriptions().map_err(|e| e.to_string())
 }
 
@@ -332,6 +388,7 @@ fn flatten_cached_feeds(
 pub async fn search_videos(
     state: State<'_, AppState>,
     query: String,
+    filters: Option<SearchFilters>,
     continuation: Option<String>,
 ) -> Result<SearchResults, String> {
     if continuation.is_none() {
@@ -352,7 +409,7 @@ pub async fn search_videos(
     let creds = snapshot_creds(&state);
     state
         .innertube
-        .search(&query, continuation.as_deref(), &creds)
+        .search(&query, filters.as_ref(), continuation.as_deref(), &creds)
         .await
         .map_err(|e| e.to_string())
 }
@@ -378,7 +435,7 @@ pub async fn get_channel(
     channel_name: Option<String>,
 ) -> Result<ChannelDetails, String> {
     let creds = snapshot_creds(&state);
-    state
+    let details = state
         .innertube
         .channel(
             &id_or_handle,
@@ -387,6 +444,45 @@ pub async fn get_channel(
             channel_name.as_deref(),
             &creds,
         )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Automatically backfill/refresh stored subscription avatar when opening a channel page.
+    if let Some(ref avatar) = details.avatar_url {
+        if !avatar.is_empty() {
+            if let Ok(store) = state.store.lock() {
+                let _ = store.update_subscription_thumbnail(&details.channel_id, avatar);
+            }
+        }
+    }
+
+    Ok(details)
+}
+
+#[tauri::command]
+pub async fn get_channel_home(
+    state: State<'_, AppState>,
+    id_or_handle: String,
+    channel_name: Option<String>,
+) -> Result<ChannelHome, String> {
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .channel_home(&id_or_handle, channel_name.as_deref(), &creds)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_channel_about(
+    state: State<'_, AppState>,
+    id_or_handle: String,
+    about_token: Option<String>,
+) -> Result<ChannelAbout, String> {
+    let creds = snapshot_creds(&state);
+    state
+        .innertube
+        .channel_about(&id_or_handle, about_token.as_deref(), &creds)
         .await
         .map_err(|e| e.to_string())
 }
@@ -411,6 +507,7 @@ pub async fn get_playlist(
 
 #[tauri::command]
 pub async fn prepare_watch(
+    app: AppHandle,
     state: State<'_, AppState>,
     video_id: String,
 ) -> Result<WatchSessionResponse, String> {
@@ -421,17 +518,63 @@ pub async fn prepare_watch(
         store.load_settings().unwrap_or_default()
     };
 
-    let payload = state
+    // Engine 1 (Primary): IOS adaptive DASH (fast, ad-free, up to 4K) + ANDROID_VR fallback.
+    let mut payload = state
         .innertube
         .watch(&video_id, None, &creds)
         .await
         .map_err(|e| e.to_string())?;
+    let mut minted_po_token: Option<String> = None;
+
+    let primary_playable = payload.playability_status == "OK"
+        && payload.details.formats.iter().any(|f| !f.url.is_empty());
+
+    // Engine 2 (Secondary ad-free native insurance): BotGuard PO Token + WEB / SABR UMP.
+    if !primary_playable {
+        if let Ok(minted) = state
+            .botguard
+            .get_or_mint(
+                &app,
+                state.data_dir.clone(),
+                &state.proxy,
+                &state.innertube,
+                &creds,
+            )
+            .await
+        {
+            if let Ok(web_payload) = state
+                .innertube
+                .watch_web_with_po_token(
+                    &video_id,
+                    &minted.po_token,
+                    Some(&minted.visitor_data),
+                    &creds,
+                )
+                .await
+            {
+                let web_has_streams = web_payload.playability_status == "OK"
+                    && (web_payload.details.formats.iter().any(|f| !f.url.is_empty())
+                        || (web_payload.sabr.is_some() && !web_payload.details.formats.is_empty()));
+                if web_has_streams {
+                    minted_po_token = Some(minted.po_token);
+                    payload = web_payload;
+                }
+            }
+        }
+    }
 
     let stream_ua = if payload.stream_user_agent.is_empty() {
         state.innertube.user_agent().to_string()
     } else {
         payload.stream_user_agent.clone()
     };
+
+    let sabr_config = payload.sabr.as_ref().map(|s| SabrSessionConfig {
+        server_abr_streaming_url: s.server_abr_streaming_url.clone(),
+        ustreamer_config: s.ustreamer_config.as_deref().and_then(decode_base64_flex),
+        po_token: minted_po_token.as_deref().and_then(decode_base64_flex),
+    });
+    let allow_sabr = sabr_config.is_some();
 
     let (session_id, manifest_url) = state
         .proxy
@@ -443,6 +586,7 @@ pub async fn prepare_watch(
             user_agent: stream_ua,
             send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
+            sabr: sabr_config,
         })
         .await;
 
@@ -450,7 +594,7 @@ pub async fn prepare_watch(
         .details
         .formats
         .iter()
-        .filter(|f| !f.url.is_empty())
+        .filter(|f| !f.url.is_empty() || allow_sabr)
         .map(|f| ProxiedFormat {
             itag: f.itag,
             label: format_label(f),

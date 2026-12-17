@@ -17,7 +17,9 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::components::{close_modal, hide_context_menu, show_shortcuts_modal};
 use crate::fmt::{escape_html, extract_playlist_id_from_input, extract_video_id_from_input};
-use crate::state::{apply_appearance, new_store, update_account_pill, AppStore, Route};
+use crate::state::{
+    apply_appearance, new_store, sync_watched_from_history, update_account_pill, AppStore, Route,
+};
 use crate::views::{navigate, navigate_back, navigate_forward, navigate_replace};
 
 #[wasm_bindgen(start)]
@@ -37,6 +39,9 @@ pub fn start() {
                 if let Ok(acc) = tauri_ipc::account_status().await {
                     update_account_pill(&acc);
                     st_boot.borrow_mut().account = acc;
+                }
+                if let Ok(hist) = tauri_ipc::list_history().await {
+                    sync_watched_from_history(&st_boot, &hist);
                 }
                 navigate_replace(&st_boot, landing);
             }
@@ -150,6 +155,7 @@ fn wire_search_bar(store: &AppStore) {
             } else if let Some(pid) = extract_playlist_id_from_input(&q) {
                 navigate(&st, Route::RemotePlaylist(pid));
             } else {
+                st.borrow_mut().search_filters = ot_domain::SearchFilters::default();
                 navigate(&st, Route::Search(q));
             }
         });
@@ -254,6 +260,7 @@ fn show_suggestion_items(store: &AppStore, items: &[String], is_history: bool) {
                 if let Some(dd) = dom::by_id("search-suggestions") {
                     let _ = dd.class_list().add_1("hidden");
                 }
+                st.borrow_mut().search_filters = ot_domain::SearchFilters::default();
                 navigate(&st, Route::Search(q));
             }
         });

@@ -21,6 +21,7 @@ pub struct VideoCardOptions<'a> {
     pub progress_map: Option<&'a HashMap<String, f64>>,
     pub remove_attr: Option<&'a str>,
     pub remove_label: &'a str,
+    pub dim_watched: bool,
 }
 
 impl Default for VideoCardOptions<'_> {
@@ -29,6 +30,7 @@ impl Default for VideoCardOptions<'_> {
             progress_map: None,
             remove_attr: None,
             remove_label: "Remove",
+            dim_watched: true,
         }
     }
 }
@@ -41,7 +43,10 @@ pub fn render_video_collection(
     if videos.is_empty() {
         return r#"<div class="empty-state">No videos to display.</div>"#.to_string();
     }
-    let s = store.borrow().settings.clone();
+    let (s, watched_map) = {
+        let st = store.borrow();
+        (st.settings.clone(), st.watched_videos.clone())
+    };
     let is_list = s.list_type == VideoViewType::List;
     let blur_class = if s.blur_thumbnails { " thumb-blurred" } else { "" };
     let container_class = if is_list { "video-list" } else { "video-grid" };
@@ -50,14 +55,20 @@ pub fn render_video_collection(
     for v in videos {
         let dur = format_duration(v.length_seconds);
         let thumb = thumbnail_url_for(&v.video_id, v.thumbnail_url.as_deref(), &s.thumbnail_preference);
-        let progress = opts.progress_map.and_then(|m| m.get(&v.video_id).copied());
+        let watched_progress = watched_map.get(&v.video_id).copied();
+        let is_watched = watched_progress.is_some();
+        let progress = opts
+            .progress_map
+            .and_then(|m| m.get(&v.video_id).copied())
+            .or(watched_progress);
         let pct = match progress {
             Some(p) if v.length_seconds > 0 && p > 0.0 => {
-                ((p / v.length_seconds as f64) * 100.0).round().clamp(1.0, 100.0) as u32
+                ((p / v.length_seconds as f64) * 100.0).round().clamp(4.0, 100.0) as u32
             }
+            Some(_) if is_watched => 8,
             _ => 0,
         };
-        let resume_attr = match progress {
+        let resume_attr = match opts.progress_map.and_then(|m| m.get(&v.video_id).copied()) {
             Some(p) if p > 5.0 => format!(" data-start-time=\"{}\"", p.floor() as u64),
             _ => String::new(),
         };
@@ -102,16 +113,24 @@ pub fn render_video_collection(
             String::new()
         };
 
-        let card_class = if is_list {
-            "video-card video-card-list"
+        let show_watched = is_watched && opts.dim_watched;
+        let card_class = match (is_list, show_watched) {
+            (true, true) => "video-card video-card-list video-card-watched",
+            (true, false) => "video-card video-card-list",
+            (false, true) => "video-card video-card-watched",
+            (false, false) => "video-card",
+        };
+        let watched_badge = if show_watched {
+            r#"<span class="watched-badge">Watched</span>"#
         } else {
-            "video-card"
+            ""
         };
 
         html.push_str(&format!(
             r#"<article class="{card_class}" data-watch-id="{vid}" data-video-title="{title}" data-video-author="{author}" data-video-author-id="{aid}" data-video-len="{len}"{resume_attr}>
   <div class="thumb-wrap{blur_class}">
     <img src="{thumb}" alt="" loading="lazy" />
+    {watched_badge}
     {dur_badge}
     {prog_strip}
   </div>
@@ -236,13 +255,20 @@ fn show_video_context_menu(
     let Some(menu) = dom::by_id_html("context-menu") else {
         return;
     };
+    let is_watched = store.borrow().watched_videos.contains_key(&video_id);
+    let watched_item_html = if is_watched {
+        r#"<button type="button" class="ctx-item" id="ctx-toggle-watched">👁 Mark as Unwatched</button>"#
+    } else {
+        r#"<button type="button" class="ctx-item" id="ctx-toggle-watched">✓ Mark as Watched</button>"#
+    };
     let yt_url = format!("https://www.youtube.com/watch?v={video_id}");
-    menu.set_inner_html(
+    menu.set_inner_html(&format!(
         r#"<button type="button" class="ctx-item" id="ctx-copy-link">📋 Copy YouTube Link</button>
 <button type="button" class="ctx-item" id="ctx-open-browser">🌐 Open in Browser</button>
 <button type="button" class="ctx-item" id="ctx-add-playlist">📑 Add to Playlist...</button>
-<button type="button" class="ctx-item" id="ctx-open-channel">👤 Open Channel</button>"#,
-    );
+{watched_item_html}
+<button type="button" class="ctx-item" id="ctx-open-channel">👤 Open Channel</button>"#
+    ));
 
     let style = menu.style();
     let _ = style.set_property("left", &format!("{x}px"));
@@ -273,9 +299,9 @@ fn show_video_context_menu(
     });
 
     let st_pl = store.clone();
-    let vid_pl = video_id;
-    let title_pl = title;
-    let author_pl = author;
+    let vid_pl = video_id.clone();
+    let title_pl = title.clone();
+    let author_pl = author.clone();
     let aid_pl = author_id.clone();
     dom::on_click_id("ctx-add-playlist", move |_| {
         hide_context_menu();
@@ -292,6 +318,50 @@ fn show_video_context_menu(
                 time_added: now_millis(),
             },
         );
+    });
+
+    let st_wt = store.clone();
+    let vid_wt = video_id;
+    let title_wt = title;
+    let author_wt = author;
+    let aid_wt = author_id.clone();
+    dom::on_click_id("ctx-toggle-watched", move |_| {
+        hide_context_menu();
+        let st = st_wt.clone();
+        let vid = vid_wt.clone();
+        let title_c = title_wt.clone();
+        let author_c = author_wt.clone();
+        let aid_c = aid_wt.clone();
+        spawn_local(async move {
+            if is_watched {
+                if let Ok(updated) = tauri_ipc::remove_history_item(&vid).await {
+                    crate::state::sync_watched_from_history(&st, &updated);
+                    dom::toast("Marked as unwatched.");
+                    let route = st.borrow().route.clone();
+                    crate::views::navigate_replace(&st, route);
+                }
+            } else {
+                let entry = ot_domain::HistoryEntry {
+                    video_id: vid.clone(),
+                    title: title_c,
+                    author: author_c,
+                    author_id: aid_c,
+                    length_seconds,
+                    published: None,
+                    watch_progress: length_seconds.max(0) as f64,
+                    time_watched: now_millis(),
+                    last_viewed_playlist_id: None,
+                    last_viewed_playlist_type: None,
+                    last_viewed_playlist_item_id: None,
+                };
+                if tauri_ipc::record_watch_history(&entry).await.is_ok() {
+                    crate::state::mark_video_watched(&st, &vid, entry.watch_progress);
+                    dom::toast("Marked as watched.");
+                    let route = st.borrow().route.clone();
+                    crate::views::navigate_replace(&st, route);
+                }
+            }
+        });
     });
 
     let st_ch = store.clone();

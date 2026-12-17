@@ -8,7 +8,7 @@
 | **Zero open TCP ports during browser sign-in** | Sign-in launches a normal Chromium window with zero debugging flags (`browser.rs`). Cookie capture launches headless Chromium with `--remote-debugging-pipe` over anonymous OS pipes on fd 3 / fd 4 (`cdp_pipe.rs`, Win32 `lpReserved2` / Unix `dup2`). Verified live with `ot-cli account test-cdp-pipe`. | Verified |
 | **Strict `youtube.com` cookie scoping** | `is_youtube_domain` rejects all non-YouTube domains before persisting cookies; `sign_out()` clears memory, deletes encrypted cookies, and removes `account-browser-profile/`. | Verified |
 | **Loopback-only authenticated media proxy** | `ot-sabr::MediaProxyServer` binds strictly to `127.0.0.1:0`, enforces a random per-launch UUID v4 token via constant-time comparison, anchors DASH MPD segment URLs strictly to the bound loopback address (ignoring untrusted `Host` headers), and returns `X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. | Verified |
-| **Isolated YouTube Player Fallback** | Child WebView `ytfallback` uses an isolated data directory (`ytfallback-profile`) with `.incognito(true)` launched off the main UI thread (`spawn_blocking`), has **zero** Tauri IPC capability grants (`capabilities/default.json` grants access only to `"main"`), injects consent + active signed-in cookies natively via `Webview::set_cookie`, and opens non-watch links externally. | Verified |
+| **Isolated YouTube Player Fallback & BotGuard WebViews** | Both `ytfallback` and the temporary hidden `otbotguard` PO-token minter WebView run in isolated `.incognito(true)` profiles, are mounted/destroyed strictly off the main UI thread (`spawn_blocking`), have **zero** Tauri IPC capability grants (`capabilities/default.json` grants access only to `"main"`), and communicate only with YouTube or OpenTube's token-authenticated `127.0.0.1` loopback proxy. `ytfallback` injects consent + active signed-in cookies natively via `Webview::set_cookie` and opens non-watch links externally. | Verified |
 | **No tracking cookies leaked** | `reqwest` is compiled without the `cookies` feature across `ot-innertube`, `ot-sabr`, and `ot-sponsorblock`; SponsorBlock uses 4-hex-char SHA-256 hash-prefix lookups only. | Verified |
 | **Clean-room `MIT OR Apache-2.0` licensing** | Zero files copied from FreeTube; all crates, Rust WASM UI, CSS, and custom OpenTube icon are original; vendored `shaka-player@5.3.8` is Apache-2.0 (`apps/desktop/frontend/vendor/SHAKA-LICENSE`). | Verified |
 
@@ -49,10 +49,10 @@ bash ./scripts/build-linux-release.sh
 
 ## Feature Parity Sign-Off (Confirmed Scope)
 
-- [x] Signed-out adaptive DASH playback (up to 4K) + optional signed-in playback
-- [x] Subscriptions: unified list with tags & filter pills, long-form `UULF` RSS (no Shorts), strict newest-first sorting, relative upload dates + exact tooltips, per-channel limit (`1–15`), Grid/List view, Load More pagination
-- [x] Channels: circular-avatar Subscribed Channels tile grid with search & tag filters, `lockupViewModel` + signed-in `externalId`, avatar, **Sort By (Newest / Most Popular / Oldest)**, Load More pagination
-- [x] Search + live suggestions + Search History + direct Video & Playlist URL paste
+- [x] Signed-out adaptive DASH playback (up to 4K) + optional signed-in playback + secondary BotGuard PO-token & full SABR UMP native stream engine
+- [x] Subscriptions: unified list with tags & filter pills, long-form `UULF` RSS (no Shorts), strict newest-first sorting, relative upload dates + exact tooltips, per-channel limit (`1–15`), Grid/List view, Load More pagination, and dimmed **Watched** video cards with `Watched` badge & progress strip
+- [x] Channels: circular-avatar Subscribed Channels tile grid with search, tag filters, and automatic/manual avatar backfill for CSV/OPML imports; individual channel pages with **Home**, **Videos** (**Sort By: Newest / Most Popular / Oldest** + Load More), and **About** tabs
+- [x] Search with **Sort By / Upload Date / Type / Duration** filters + live suggestions + Search History + direct Video & Playlist URL paste
 - [x] Local Playlists (create, rename, delete, sort, remove videos) + Remote YouTube Playlists
 - [x] Watch History (sort modes, filter, resume progress, remove item, clear local history)
 - [x] Watch Player: Shaka DASH, quality selector, `0.25x–2x` speed, Audio-Only mode, captions selector, Theater mode, PiP, Fullscreen, Canvas Screenshots, clickable description timestamps, keyboard shortcuts (`?`), per-category SponsorBlock colors & actions, YouTube Player Fallback

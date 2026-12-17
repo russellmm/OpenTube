@@ -246,6 +246,21 @@ pub fn handle_import_file(store: AppStore) {
                     apply_appearance(&settings);
                     store.borrow_mut().settings = settings;
                 }
+                if let Ok(hist) = tauri_ipc::list_history().await {
+                    crate::state::sync_watched_from_history(&store, &hist);
+                }
+                // Silently backfill missing channel avatars (e.g. from CSV/OPML imports).
+                if report.subscriptions_imported > 0 {
+                    let st_bg = store.clone();
+                    spawn_local(async move {
+                        if let Ok(subs) = tauri_ipc::backfill_channel_avatars(false).await {
+                            st_bg.borrow_mut().subscriptions = subs;
+                            if st_bg.borrow().route == Route::Channels {
+                                crate::views::channels::refresh_subscribed_channels_grid(&st_bg);
+                            }
+                        }
+                    });
+                }
                 let route = store.borrow().route.clone();
                 if route == Route::Subscriptions {
                     render(&store, true).await;
@@ -273,6 +288,21 @@ pub fn handle_import_freetube(store: AppStore) {
                 if let Ok(settings) = tauri_ipc::get_settings().await {
                     apply_appearance(&settings);
                     store.borrow_mut().settings = settings;
+                }
+                if let Ok(hist) = tauri_ipc::list_history().await {
+                    crate::state::sync_watched_from_history(&store, &hist);
+                }
+                // Silently backfill missing channel avatars (e.g. from CSV/OPML imports).
+                if report.subscriptions_imported > 0 {
+                    let st_bg = store.clone();
+                    spawn_local(async move {
+                        if let Ok(subs) = tauri_ipc::backfill_channel_avatars(false).await {
+                            st_bg.borrow_mut().subscriptions = subs;
+                            if st_bg.borrow().route == Route::Channels {
+                                crate::views::channels::refresh_subscribed_channels_grid(&st_bg);
+                            }
+                        }
+                    });
                 }
                 let route = store.borrow().route.clone();
                 if route == Route::Subscriptions {

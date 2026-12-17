@@ -1,12 +1,12 @@
-//! Subscribed Channels management view (search, tag filter, edit tags, export)
-//! and individual Channel view (avatar, subscribe toggle, Sort By Newest/Most Popular/Oldest,
-//! and Load More Videos pagination).
+//! Subscribed Channels management view (circular-avatar tile grid, search, tag filter,
+//! edit tags, automatic avatar backfill, export) and individual Channel view
+//! (Home, Videos with Sort By Newest/Most Popular/Oldest + Load More, and About tabs).
 
 use std::collections::BTreeSet;
 
 use wasm_bindgen_futures::spawn_local;
 
-use ot_domain::ChannelVideoSort;
+use ot_domain::{ChannelTab, ChannelVideoSort};
 
 use crate::components::{bind_video_cards, render_video_collection, VideoCardOptions};
 use crate::dom;
@@ -38,6 +38,7 @@ pub async fn render_subscribed_channels(store: &AppStore) {
   <h1>Subscribed Channels ({count})</h1>
   <div class="btn-row" style="margin:0">
     <button type="button" id="btn-ch-import-file" class="btn-primary">Import (.db / .csv / .json / .opml)</button>
+    <button type="button" id="btn-refresh-avatars" class="btn" title="Fetch missing channel pictures from YouTube">Refresh Avatars</button>
     <button type="button" id="btn-export-csv" class="btn">Export CSV</button>
     <button type="button" id="btn-export-opml" class="btn">Export OPML</button>
   </div>
@@ -54,6 +55,11 @@ pub async fn render_subscribed_channels(store: &AppStore) {
     let st_imp = store.clone();
     dom::on_click_id("btn-ch-import-file", move |_| {
         handle_import_file(st_imp.clone());
+    });
+
+    let st_av = store.clone();
+    dom::on_click_id("btn-refresh-avatars", move |_| {
+        trigger_avatar_backfill(st_av.clone(), false, true);
     });
 
     dom::on_click_id("btn-export-csv", |_| {
@@ -82,6 +88,90 @@ pub async fn render_subscribed_channels(store: &AppStore) {
 
     paint_channel_tag_pills(store);
     paint_subscribed_channels_list(store);
+
+    // Automatically backfill any missing avatars (e.g. from CSV/OPML imports) silently in background.
+    let missing = store
+        .borrow()
+        .subscriptions
+        .iter()
+        .filter(|s| s.thumbnail_url.as_deref().is_none_or(|u| u.trim().is_empty()))
+        .count();
+    if missing > 0 {
+        trigger_avatar_backfill(store.clone(), false, false);
+    }
+}
+
+pub fn refresh_subscribed_channels_grid(store: &AppStore) {
+    paint_channel_tag_pills(store);
+    paint_subscribed_channels_list(store);
+}
+
+fn trigger_avatar_backfill(store: AppStore, force: bool, notify: bool) {
+    if store.borrow().avatar_backfill_running {
+        if notify {
+            dom::toast("Channel avatar refresh is already running...");
+        }
+        return;
+    }
+
+    let missing_before = store
+        .borrow()
+        .subscriptions
+        .iter()
+        .filter(|s| s.thumbnail_url.as_deref().is_none_or(|u| u.trim().is_empty()))
+        .count();
+
+    // If user clicked the manual button when all channels already have avatars, force a fresh pass.
+    let effective_force = force || (notify && missing_before == 0);
+    store.borrow_mut().avatar_backfill_running = true;
+
+    if let Some(btn) = dom::by_id("btn-refresh-avatars") {
+        let _ = btn.set_attribute("disabled", "true");
+        btn.set_text_content(Some("Fetching Avatars..."));
+    }
+    if notify {
+        if effective_force {
+            dom::toast("Refreshing channel avatars...");
+        } else {
+            dom::toast(&format!("Fetching {missing_before} missing channel avatar(s)..."));
+        }
+    }
+
+    spawn_local(async move {
+        let res = tauri_ipc::backfill_channel_avatars(effective_force).await;
+        store.borrow_mut().avatar_backfill_running = false;
+        if let Some(btn) = dom::by_id("btn-refresh-avatars") {
+            let _ = btn.remove_attribute("disabled");
+            btn.set_text_content(Some("Refresh Avatars"));
+        }
+        match res {
+            Ok(subs) => {
+                let missing_after = subs
+                    .iter()
+                    .filter(|s| s.thumbnail_url.as_deref().is_none_or(|u| u.trim().is_empty()))
+                    .count();
+                store.borrow_mut().subscriptions = subs;
+                if store.borrow().route == Route::Channels {
+                    paint_subscribed_channels_list(&store);
+                }
+                if notify {
+                    let filled = missing_before.saturating_sub(missing_after);
+                    if effective_force {
+                        dom::toast("Channel avatars refreshed.");
+                    } else if filled > 0 {
+                        dom::toast(&format!("Updated {filled} channel avatar(s)."));
+                    } else {
+                        dom::toast("All channel avatars are up to date.");
+                    }
+                }
+            }
+            Err(e) => {
+                if notify {
+                    dom::toast(&format!("Avatar refresh failed: {e}"));
+                }
+            }
+        }
+    });
 }
 
 fn paint_channel_tag_pills(store: &AppStore) {
@@ -161,7 +251,9 @@ fn paint_subscribed_channels_list(store: &AppStore) {
     }
 
     if filtered.is_empty() {
-        list_el.set_inner_html(r#"<div class="empty-state" style="grid-column:1/-1">No subscribed channels match.</div>"#);
+        list_el.set_inner_html(
+            r#"<div class="empty-state" style="grid-column:1/-1">No subscribed channels match.</div>"#,
+        );
         return;
     }
 
@@ -302,10 +394,17 @@ fn paint_subscribed_channels_list(store: &AppStore) {
 }
 
 // -----------------------------------------------------------------------------
-// Individual Channel View
+// Individual Channel View (Home / Videos / About Tabs)
 // -----------------------------------------------------------------------------
 
 pub async fn render_channel(store: &AppStore, id_or_handle: String, sort: ChannelVideoSort) {
+    {
+        let mut st = store.borrow_mut();
+        st.channel_tab = ChannelTab::Videos;
+        st.channel_home = None;
+        st.channel_about = None;
+    }
+
     let main = dom::main_el();
     main.set_inner_html(r#"<div class="status-banner">Loading channel...</div>"#);
 
@@ -343,7 +442,7 @@ fn str_to_sort(s: &str) -> ChannelVideoSort {
 }
 
 fn paint_channel_view(store: &AppStore) {
-    let (ch, is_subbed, hide_subs) = {
+    let (ch, active_tab, is_subbed, hide_subs) = {
         let st = store.borrow();
         let Some(ch) = st.channel.clone() else {
             return;
@@ -352,7 +451,12 @@ fn paint_channel_view(store: &AppStore) {
             .subscriptions
             .iter()
             .any(|s| s.channel_id == ch.channel_id);
-        (ch, is_subbed, st.settings.hide_channel_subscriptions)
+        (
+            ch,
+            st.channel_tab,
+            is_subbed,
+            st.settings.hide_channel_subscriptions,
+        )
     };
 
     let mut meta_bits = Vec::new();
@@ -368,10 +472,33 @@ fn paint_channel_view(store: &AppStore) {
     let avatar_html = ch
         .avatar_url
         .as_deref()
-        .map(|u| format!("<img class=\"channel-avatar\" src=\"{}\" alt=\"\" />", escape_html(u)))
+        .map(|u| {
+            format!(
+                "<img class=\"channel-avatar\" src=\"{}\" alt=\"\" />",
+                escape_html(u)
+            )
+        })
         .unwrap_or_default();
 
     let cur_sort = sort_to_str(ch.sort);
+    let sort_control_html = if active_tab == ChannelTab::Videos {
+        format!(
+            r#"<div class="channel-sort-control">
+    <label for="sel-channel-sort" class="sort-label">⇅ Sort By</label>
+    <select id="sel-channel-sort" class="sort-select">
+      <option value="newest" {sel_n}>Newest</option>
+      <option value="mostPopular" {sel_p}>Most Popular</option>
+      <option value="oldest" {sel_o}>Oldest</option>
+    </select>
+  </div>"#,
+            sel_n = if cur_sort == "newest" { "selected" } else { "" },
+            sel_p = if cur_sort == "mostPopular" { "selected" } else { "" },
+            sel_o = if cur_sort == "oldest" { "selected" } else { "" },
+        )
+    } else {
+        String::new()
+    };
+
     let main = dom::main_el();
     main.set_inner_html(&format!(
         r#"<div class="view-header">
@@ -385,28 +512,41 @@ fn paint_channel_view(store: &AppStore) {
   <button type="button" id="btn-sub-toggle" class="{sub_cls}">{sub_lbl}</button>
 </div>
 <div class="channel-controls-bar">
-  <span class="channel-tab-title">Videos</span>
-  <div class="channel-sort-control">
-    <label for="sel-channel-sort" class="sort-label">⇅ Sort By</label>
-    <select id="sel-channel-sort" class="sort-select">
-      <option value="newest" {sel_n}>Newest</option>
-      <option value="mostPopular" {sel_p}>Most Popular</option>
-      <option value="oldest" {sel_o}>Oldest</option>
-    </select>
-  </div>
+  <nav class="channel-tabs" role="tablist">
+    <button type="button" class="channel-tab{t_home}" data-ch-tab="home">Home</button>
+    <button type="button" class="channel-tab{t_videos}" data-ch-tab="videos">Videos</button>
+    <button type="button" class="channel-tab{t_about}" data-ch-tab="about">About</button>
+  </nav>
+  {sort_control_html}
 </div>
-<div id="channel-videos"></div>"#,
+<div id="channel-tab-body"></div>"#,
         name = escape_html(&ch.name),
         meta = meta_bits.join(" <span class=\"meta-dot\">•</span> "),
         sub_cls = if is_subbed { "btn-danger" } else { "btn-primary" },
         sub_lbl = if is_subbed { "Unsubscribe" } else { "Subscribe" },
-        sel_n = if cur_sort == "newest" { "selected" } else { "" },
-        sel_p = if cur_sort == "mostPopular" { "selected" } else { "" },
-        sel_o = if cur_sort == "oldest" { "selected" } else { "" },
+        t_home = if active_tab == ChannelTab::Home { " active" } else { "" },
+        t_videos = if active_tab == ChannelTab::Videos { " active" } else { "" },
+        t_about = if active_tab == ChannelTab::About { " active" } else { "" },
     ));
 
-    paint_channel_videos(store);
+    // Wire tab buttons
+    for btn in dom::query_all(&main, "[data-ch-tab]") {
+        let st = store.clone();
+        let btn_c = btn.clone();
+        dom::on_click(&btn, move |_| {
+            let next_tab = match btn_c.get_attribute("data-ch-tab").as_deref() {
+                Some("home") => ChannelTab::Home,
+                Some("about") => ChannelTab::About,
+                _ => ChannelTab::Videos,
+            };
+            if st.borrow().channel_tab != next_tab {
+                st.borrow_mut().channel_tab = next_tab;
+                paint_channel_view(&st);
+            }
+        });
+    }
 
+    // Wire subscribe toggle
     let st_sub = store.clone();
     let cid = ch.channel_id.clone();
     let cname = ch.name.clone();
@@ -440,6 +580,17 @@ fn paint_channel_view(store: &AppStore) {
         }
     });
 
+    match active_tab {
+        ChannelTab::Home => paint_channel_home_tab(store),
+        ChannelTab::Videos => {
+            wire_channel_sort_dropdown(store);
+            paint_channel_videos_tab(store);
+        }
+        ChannelTab::About => paint_channel_about_tab(store),
+    }
+}
+
+fn wire_channel_sort_dropdown(store: &AppStore) {
     let st_sort = store.clone();
     dom::on_change_id("sel-channel-sort", move |_| {
         let Some(sel) = dom::by_id_select("sel-channel-sort") else {
@@ -447,7 +598,7 @@ fn paint_channel_view(store: &AppStore) {
         };
         let next_sort = str_to_sort(&sel.value());
         sel.set_disabled(true);
-        if let Some(v_el) = dom::by_id("channel-videos") {
+        if let Some(v_el) = dom::by_id("channel-tab-body") {
             v_el.set_inner_html(r#"<div class="status-banner">Sorting videos...</div>"#);
         }
 
@@ -473,7 +624,9 @@ fn paint_channel_view(store: &AppStore) {
                         ch.continuation = page.continuation;
                         ch.sort_tokens.merge_from(page.sort_tokens);
                     }
-                    paint_channel_videos(&st);
+                    if st.borrow().channel_tab == ChannelTab::Videos {
+                        paint_channel_videos_tab(&st);
+                    }
                 }
                 Err(e) => {
                     dom::toast(&format!("Failed to sort channel videos: {e}"));
@@ -482,7 +635,9 @@ fn paint_channel_view(store: &AppStore) {
                             sel.set_value(sort_to_str(ch.sort));
                         }
                     }
-                    paint_channel_videos(&st);
+                    if st.borrow().channel_tab == ChannelTab::Videos {
+                        paint_channel_videos_tab(&st);
+                    }
                 }
             }
             if let Some(sel) = dom::by_id_select("sel-channel-sort") {
@@ -492,8 +647,8 @@ fn paint_channel_view(store: &AppStore) {
     });
 }
 
-fn paint_channel_videos(store: &AppStore) {
-    let Some(container) = dom::by_id("channel-videos") else {
+fn paint_channel_videos_tab(store: &AppStore) {
+    let Some(container) = dom::by_id("channel-tab-body") else {
         return;
     };
     let (videos, has_more) = {
@@ -541,13 +696,284 @@ fn paint_channel_videos(store: &AppStore) {
                         ch.videos.extend(next.videos);
                         ch.continuation = next.continuation;
                     }
-                    paint_channel_videos(&st);
+                    if st.borrow().channel_tab == ChannelTab::Videos {
+                        paint_channel_videos_tab(&st);
+                    }
                 }
                 Err(e) => {
                     dom::toast(&format!("Failed to load more videos: {e}"));
-                    paint_channel_videos(&st);
+                    if st.borrow().channel_tab == ChannelTab::Videos {
+                        paint_channel_videos_tab(&st);
+                    }
                 }
             }
         });
     });
+}
+
+fn paint_channel_home_tab(store: &AppStore) {
+    let Some(container) = dom::by_id("channel-tab-body") else {
+        return;
+    };
+
+    let cached = store.borrow().channel_home.clone();
+    if let Some(home) = cached {
+        render_channel_home_content(store, &container, &home);
+        return;
+    }
+
+    container.set_inner_html(r#"<div class="status-banner">Loading channel home...</div>"#);
+
+    let (cid, cname) = {
+        let st = store.borrow();
+        let Some(ref ch) = st.channel else {
+            return;
+        };
+        (ch.channel_id.clone(), ch.name.clone())
+    };
+
+    let st = store.clone();
+    spawn_local(async move {
+        match tauri_ipc::get_channel_home(&cid, Some(&cname)).await {
+            Ok(home) => {
+                st.borrow_mut().channel_home = Some(home.clone());
+                if st.borrow().channel_tab == ChannelTab::Home {
+                    if let Some(el) = dom::by_id("channel-tab-body") {
+                        render_channel_home_content(&st, &el, &home);
+                    }
+                }
+            }
+            Err(e) => {
+                if st.borrow().channel_tab == ChannelTab::Home {
+                    if let Some(el) = dom::by_id("channel-tab-body") {
+                        el.set_inner_html(&format!(
+                            "<div class=\"status-banner\">Failed to load Home tab: {}</div>",
+                            escape_html(&e)
+                        ));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn render_channel_home_content(
+    store: &AppStore,
+    container: &web_sys::Element,
+    home: &ot_domain::ChannelHome,
+) {
+    if home.featured_video.is_none() && home.shelves.is_empty() {
+        container.set_inner_html(
+            r#"<div class="empty-state">This channel has no featured home shelves. Check the Videos tab.</div>"#,
+        );
+        return;
+    }
+
+    let mut html = String::new();
+    if let Some(ref feat) = home.featured_video {
+        html.push_str(r#"<section class="channel-home-shelf">
+  <h2 class="shelf-title">Featured</h2>"#);
+        html.push_str(&render_video_collection(
+            store,
+            std::slice::from_ref(feat),
+            &VideoCardOptions::default(),
+        ));
+        html.push_str("</section>");
+    }
+
+    for shelf in &home.shelves {
+        let sub_html = shelf
+            .subtitle
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("<p class=\"shelf-subtitle\">{}</p>", escape_html(s)))
+            .unwrap_or_default();
+        html.push_str(&format!(
+            r#"<section class="channel-home-shelf">
+  <h2 class="shelf-title">{title}</h2>
+  {sub_html}"#,
+            title = escape_html(&shelf.title),
+        ));
+        html.push_str(&render_video_collection(
+            store,
+            &shelf.videos,
+            &VideoCardOptions::default(),
+        ));
+        html.push_str("</section>");
+    }
+
+    container.set_inner_html(&html);
+    bind_video_cards(store, container);
+}
+
+fn paint_channel_about_tab(store: &AppStore) {
+    let Some(container) = dom::by_id("channel-tab-body") else {
+        return;
+    };
+
+    let cached = store.borrow().channel_about.clone();
+    if let Some(about) = cached {
+        render_channel_about_content(store, &container, &about);
+        return;
+    }
+
+    container.set_inner_html(r#"<div class="status-banner">Loading channel info...</div>"#);
+
+    let (cid, about_token) = {
+        let st = store.borrow();
+        let Some(ref ch) = st.channel else {
+            return;
+        };
+        (ch.channel_id.clone(), ch.about_token.clone())
+    };
+
+    let st = store.clone();
+    spawn_local(async move {
+        match tauri_ipc::get_channel_about(&cid, about_token.as_deref()).await {
+            Ok(about) => {
+                st.borrow_mut().channel_about = Some(about.clone());
+                if st.borrow().channel_tab == ChannelTab::About {
+                    if let Some(el) = dom::by_id("channel-tab-body") {
+                        render_channel_about_content(&st, &el, &about);
+                    }
+                }
+            }
+            Err(e) => {
+                if st.borrow().channel_tab == ChannelTab::About {
+                    if let Some(el) = dom::by_id("channel-tab-body") {
+                        el.set_inner_html(&format!(
+                            "<div class=\"status-banner\">Failed to load About tab: {}</div>",
+                            escape_html(&e)
+                        ));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn render_channel_about_content(
+    store: &AppStore,
+    container: &web_sys::Element,
+    about: &ot_domain::ChannelAbout,
+) {
+    let hide_subs = store.borrow().settings.hide_channel_subscriptions;
+    let desc_text = about
+        .description
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("No channel description provided.");
+
+    let mut stat_rows = Vec::new();
+    if let Some(ref joined) = about.joined_date_text {
+        stat_rows.push(format!("<div class=\"about-stat-row\">📅 {}</div>", escape_html(joined)));
+    }
+    if !hide_subs {
+        if let Some(ref subs) = about.subscriber_count_text {
+            stat_rows.push(format!("<div class=\"about-stat-row\">👥 {}</div>", escape_html(subs)));
+        }
+    }
+    if let Some(ref videos) = about.video_count_text {
+        stat_rows.push(format!("<div class=\"about-stat-row\">🎬 {}</div>", escape_html(videos)));
+    }
+    if let Some(ref views) = about.view_count_text {
+        stat_rows.push(format!("<div class=\"about-stat-row\">👁 {}</div>", escape_html(views)));
+    }
+    if let Some(ref country) = about.country {
+        stat_rows.push(format!("<div class=\"about-stat-row\">🌍 {}</div>", escape_html(country)));
+    }
+
+    let url_display = about
+        .canonical_url
+        .clone()
+        .unwrap_or_else(|| format!("https://www.youtube.com/channel/{}", about.channel_id));
+
+    let links_html = if about.links.is_empty() {
+        String::new()
+    } else {
+        let items: String = about
+            .links
+            .iter()
+            .map(|l| {
+                let disp = l.display_url.as_deref().unwrap_or(&l.url);
+                format!(
+                    r#"<button type="button" class="about-link-item" data-ext-url="{url}">
+  <strong>{title}</strong>
+  <span class="video-meta">{disp}</span>
+</button>"#,
+                    url = escape_html(&l.url),
+                    title = escape_html(&l.title),
+                    disp = escape_html(disp),
+                )
+            })
+            .collect();
+        format!(
+            r#"<div class="card about-section">
+  <h3>Links</h3>
+  <div class="channel-about-links">{items}</div>
+</div>"#
+        )
+    };
+
+    container.set_inner_html(&format!(
+        r#"<div class="channel-about-grid">
+  <div class="channel-about-main">
+    <div class="card about-section">
+      <h3>Description</h3>
+      <div class="channel-about-desc">{desc}</div>
+    </div>
+    {links_html}
+  </div>
+  <aside class="channel-about-sidebar">
+    <div class="card about-section">
+      <h3>Channel Details</h3>
+      <div class="channel-about-stats">{stats}</div>
+      <div class="btn-row" style="margin-top:14px">
+        <button type="button" id="btn-copy-ch-url" class="btn">Copy Channel URL</button>
+        <button type="button" id="btn-open-ch-yt" class="btn">Open on YouTube</button>
+      </div>
+    </div>
+  </aside>
+</div>"#,
+        desc = escape_html(desc_text),
+        stats = if stat_rows.is_empty() {
+            "<div class=\"video-meta\">No additional details available.</div>".to_string()
+        } else {
+            stat_rows.join("")
+        },
+    ));
+
+    let url_copy = url_display.clone();
+    dom::on_click_id("btn-copy-ch-url", move |_| {
+        let u = url_copy.clone();
+        spawn_local(async move {
+            match tauri_ipc::copy_text(&u).await {
+                Ok(()) => dom::toast("Copied channel URL."),
+                Err(e) => dom::toast(&format!("Copy failed: {e}")),
+            }
+        });
+    });
+
+    let url_open = url_display;
+    dom::on_click_id("btn-open-ch-yt", move |_| {
+        let u = url_open.clone();
+        spawn_local(async move {
+            if let Err(e) = tauri_ipc::open_external_url(&u).await {
+                dom::toast(&format!("Could not open URL: {e}"));
+            }
+        });
+    });
+
+    for btn in dom::query_all(container, "[data-ext-url]") {
+        let btn_c = btn.clone();
+        dom::on_click(&btn, move |_| {
+            if let Some(u) = btn_c.get_attribute("data-ext-url") {
+                spawn_local(async move {
+                    if let Err(e) = tauri_ipc::open_external_url(&u).await {
+                        dom::toast(&format!("Could not open link: {e}"));
+                    }
+                });
+            }
+        });
+    }
 }

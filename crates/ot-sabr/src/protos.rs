@@ -40,6 +40,14 @@ pub struct ClientAbrState {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct StreamerContext {
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub po_token: Option<Vec<u8>>,
+    #[prost(bytes = "vec", optional, tag = "3")]
+    pub playback_cookie: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct VideoPlaybackAbrRequest {
     #[prost(message, optional, tag = "1")]
     pub client_abr_state: Option<ClientAbrState>,
@@ -47,10 +55,16 @@ pub struct VideoPlaybackAbrRequest {
     pub selected_format_ids: Vec<FormatId>,
     #[prost(message, repeated, tag = "3")]
     pub buffered_ranges: Vec<BufferedRange>,
+    #[prost(int64, optional, tag = "4")]
+    pub player_time_ms: Option<i64>,
     #[prost(bytes = "vec", optional, tag = "5")]
     pub video_playback_ustreamer_config: Option<Vec<u8>>,
-    #[prost(bytes = "vec", optional, tag = "17")]
-    pub po_token: Option<Vec<u8>>,
+    #[prost(message, repeated, tag = "16")]
+    pub selected_audio_format_ids: Vec<FormatId>,
+    #[prost(message, repeated, tag = "17")]
+    pub selected_video_format_ids: Vec<FormatId>,
+    #[prost(message, optional, tag = "19")]
+    pub streamer_context: Option<StreamerContext>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -136,8 +150,18 @@ mod tests {
                 xtags: None,
             }],
             buffered_ranges: vec![],
+            player_time_ms: Some(15_000),
             video_playback_ustreamer_config: Some(vec![1, 2, 3]),
-            po_token: Some(b"potoken-bytes".to_vec()),
+            selected_audio_format_ids: vec![],
+            selected_video_format_ids: vec![FormatId {
+                itag: Some(248),
+                last_modified: Some(1_700_000_000),
+                xtags: None,
+            }],
+            streamer_context: Some(StreamerContext {
+                po_token: Some(b"potoken-bytes".to_vec()),
+                playback_cookie: None,
+            }),
         };
 
         let encoded = req.encode_to_vec();

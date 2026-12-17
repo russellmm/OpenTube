@@ -6,8 +6,10 @@
 use serde_json::Value;
 
 use ot_domain::{
-    CaptionTrack, ChannelDetails, ChannelSortTokens, ChannelSummary, ChannelVideoSort,
-    PlaylistSummary, SearchItem, StreamFormat, VideoDetails, VideoSummary,
+    CaptionTrack, ChannelAbout, ChannelDetails, ChannelHome, ChannelHomeShelf, ChannelLink,
+    ChannelSortTokens, ChannelSummary, ChannelVideoSort, PlaylistSummary, SearchDuration,
+    SearchFilters, SearchItem, SearchResultType, SearchSortBy, SearchUploadDate, StreamFormat,
+    VideoDetails, VideoSummary,
 };
 
 use crate::client::{PlaylistPage, SabrMetadata, WatchPayload};
@@ -490,6 +492,7 @@ pub fn parse_channel_response(
 
     let mut sort_tokens = ChannelSortTokens::default();
     collect_channel_sort_tokens(root, &mut sort_tokens);
+    let about_token = extract_about_token(root);
 
     let mut videos = Vec::new();
     let mut continuation = None;
@@ -505,9 +508,472 @@ pub fn parse_channel_response(
         subscriber_count_text,
         sort,
         sort_tokens,
+        about_token,
         videos,
         continuation,
     }
+}
+
+/// Extracts the About engagement-panel continuation token from a channel header if present.
+pub fn extract_about_token(root: &Value) -> Option<String> {
+    let header = root.get("header")?;
+    find_about_engagement_token(header)
+}
+
+fn find_about_engagement_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(ep) = map.get("showEngagementPanelEndpoint") {
+                if let Some(tok) = find_first_continuation_token(ep) {
+                    return Some(tok);
+                }
+            }
+            for val in map.values() {
+                if let Some(tok) = find_about_engagement_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                if let Some(tok) = find_about_engagement_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_first_continuation_token(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => {
+            if let Some(tok) = node
+                .pointer("/continuationCommand/token")
+                .and_then(Value::as_str)
+            {
+                return Some(tok.to_string());
+            }
+            for val in map.values() {
+                if let Some(tok) = find_first_continuation_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                if let Some(tok) = find_first_continuation_token(val) {
+                    return Some(tok);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Parses a channel's Home tab response into an optional featured video and video shelves.
+pub fn parse_channel_home_response(
+    root: &Value,
+    requested_id: &str,
+    fallback_name: Option<&str>,
+) -> ChannelHome {
+    let meta = root.pointer("/metadata/channelMetadataRenderer");
+    let channel_id = meta
+        .and_then(|m| m.get("externalId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(requested_id)
+        .to_string();
+    let channel_name = meta
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or(fallback_name.filter(|s| !s.is_empty()))
+        .unwrap_or(&channel_id)
+        .to_string();
+
+    let mut featured_video: Option<VideoSummary> = None;
+    let mut shelves: Vec<ChannelHomeShelf> = Vec::new();
+
+    // Locate the Home tab's section list (selected tab or first tab with sectionListRenderer).
+    let tabs = root
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+        .and_then(Value::as_array);
+    let sections = tabs.and_then(|arr| {
+        arr.iter()
+            .filter_map(|t| t.get("tabRenderer"))
+            .find(|tr| tr.get("selected").and_then(Value::as_bool) == Some(true))
+            .or_else(|| arr.first().and_then(|t| t.get("tabRenderer")))
+            .and_then(|tr| tr.pointer("/content/sectionListRenderer/contents"))
+            .and_then(Value::as_array)
+    });
+
+    if let Some(section_list) = sections {
+        for section in section_list {
+            let Some(items) = section
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for item in items {
+                if let Some(player) = item.get("channelVideoPlayerRenderer") {
+                    if featured_video.is_none() {
+                        featured_video =
+                            parse_channel_video_player(player, &channel_name, &channel_id);
+                    }
+                    continue;
+                }
+                if let Some(featured) = item.get("channelFeaturedContentRenderer") {
+                    let mut vids = Vec::new();
+                    let mut dummy = None;
+                    collect_channel_videos(featured, &channel_name, &channel_id, &mut vids, &mut dummy);
+                    if !vids.is_empty() {
+                        if featured_video.is_none() {
+                            featured_video = Some(vids.remove(0));
+                        }
+                        if !vids.is_empty() {
+                            let title = featured
+                                .get("title")
+                                .and_then(text_of)
+                                .unwrap_or_else(|| "Featured".to_string());
+                            shelves.push(ChannelHomeShelf {
+                                title,
+                                subtitle: None,
+                                videos: vids,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if let Some(shelf) = item.get("shelfRenderer") {
+                    let title = shelf
+                        .get("title")
+                        .and_then(text_of)
+                        .unwrap_or_else(|| "Videos".to_string());
+                    let title_lower = title.to_ascii_lowercase();
+                    if title_lower == "posts" || title_lower == "shorts" {
+                        continue;
+                    }
+                    let subtitle = shelf.get("subtitle").and_then(text_of);
+                    let mut vids = Vec::new();
+                    let mut dummy = None;
+                    if let Some(content) = shelf.get("content") {
+                        collect_channel_videos(
+                            content,
+                            &channel_name,
+                            &channel_id,
+                            &mut vids,
+                            &mut dummy,
+                        );
+                    }
+                    // Deduplicate within shelf
+                    let mut seen = std::collections::HashSet::new();
+                    vids.retain(|v| seen.insert(v.video_id.clone()));
+                    if !vids.is_empty() {
+                        shelves.push(ChannelHomeShelf {
+                            title,
+                            subtitle,
+                            videos: vids,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    ChannelHome {
+        channel_id,
+        featured_video,
+        shelves,
+    }
+}
+
+fn parse_channel_video_player(
+    node: &Value,
+    channel_name: &str,
+    channel_id: &str,
+) -> Option<VideoSummary> {
+    let video_id = node.get("videoId")?.as_str()?.to_string();
+    let title = node.get("title").and_then(text_of).unwrap_or_default();
+    let view_count = node
+        .get("viewCountText")
+        .and_then(text_of)
+        .and_then(|s| parse_view_count(&s));
+    let published_text = node.get("publishedTimeText").and_then(text_of);
+    Some(VideoSummary {
+        video_id: video_id.clone(),
+        title,
+        author: channel_name.to_string(),
+        author_id: channel_id.to_string(),
+        length_seconds: 0,
+        view_count,
+        published: None,
+        published_text,
+        thumbnail_url: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
+        is_live: false,
+        is_upcoming: false,
+    })
+}
+
+/// Parses a channel About continuation/browse response (`aboutChannelViewModel` or legacy metadata).
+pub fn parse_channel_about_response(root: &Value, requested_id: &str) -> ChannelAbout {
+    if let Some(vm) = find_named_object(root, "aboutChannelViewModel") {
+        let channel_id = vm
+            .get("channelId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(requested_id)
+            .to_string();
+        let description = vm
+            .get("description")
+            .and_then(text_of)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let country = vm
+            .get("country")
+            .and_then(text_of)
+            .filter(|s| !s.is_empty());
+        let joined_date_text = vm
+            .get("joinedDateText")
+            .and_then(text_of)
+            .filter(|s| !s.is_empty());
+        let subscriber_count_text = vm
+            .get("subscriberCountText")
+            .and_then(text_of)
+            .filter(|s| !s.is_empty());
+        let view_count_text = vm
+            .get("viewCountText")
+            .and_then(text_of)
+            .filter(|s| !s.is_empty());
+        let video_count_text = vm
+            .get("videoCountText")
+            .and_then(text_of)
+            .filter(|s| !s.is_empty());
+        let canonical_url = vm
+            .get("canonicalChannelUrl")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut links = Vec::new();
+        if let Some(arr) = vm.get("links").and_then(Value::as_array) {
+            for item in arr {
+                let Some(lvm) = item.get("channelExternalLinkViewModel") else {
+                    continue;
+                };
+                let title = lvm
+                    .get("title")
+                    .and_then(text_of)
+                    .unwrap_or_else(|| "Link".to_string());
+                let display_url = lvm
+                    .get("link")
+                    .and_then(text_of)
+                    .filter(|s| !s.is_empty());
+                let raw_url = lvm
+                    .pointer("/link/commandRuns/0/onTap/innertubeCommand/commandMetadata/webCommandMetadata/url")
+                    .or_else(|| {
+                        lvm.pointer("/link/commandRuns/0/onTap/innertubeCommand/urlEndpoint/url")
+                    })
+                    .and_then(Value::as_str)
+                    .map(unwrap_youtube_redirect)
+                    .or_else(|| {
+                        display_url.as_ref().map(|d| {
+                            if d.starts_with("http://") || d.starts_with("https://") {
+                                d.clone()
+                            } else {
+                                format!("https://{d}")
+                            }
+                        })
+                    });
+                if let Some(url) = raw_url {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        links.push(ChannelLink {
+                            title,
+                            url,
+                            display_url,
+                        });
+                    }
+                }
+            }
+        }
+
+        return ChannelAbout {
+            channel_id,
+            description,
+            country,
+            joined_date_text,
+            subscriber_count_text,
+            view_count_text,
+            video_count_text,
+            canonical_url,
+            links,
+        };
+    }
+
+    // Fallback: basic info from channelMetadataRenderer if engagement panel wasn't returned.
+    let meta = root.pointer("/metadata/channelMetadataRenderer");
+    ChannelAbout {
+        channel_id: meta
+            .and_then(|m| m.get("externalId"))
+            .and_then(Value::as_str)
+            .unwrap_or(requested_id)
+            .to_string(),
+        description: meta
+            .and_then(|m| m.get("description"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        country: None,
+        joined_date_text: None,
+        subscriber_count_text: find_subscriber_text_in_header(root),
+        view_count_text: None,
+        video_count_text: None,
+        canonical_url: meta
+            .and_then(|m| m.get("channelUrl"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        links: Vec::new(),
+    }
+}
+
+fn find_named_object<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    match node {
+        Value::Object(map) => {
+            if let Some(found) = map.get(key) {
+                return Some(found);
+            }
+            for val in map.values() {
+                if let Some(found) = find_named_object(val, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                if let Some(found) = find_named_object(val, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Unwraps `https://www.youtube.com/redirect?...&q=<target>` links directly to `<target>`.
+pub fn unwrap_youtube_redirect(raw: &str) -> String {
+    if let Ok(parsed) = url::Url::parse(raw) {
+        if parsed.host_str().is_some_and(|h| h.ends_with("youtube.com"))
+            && parsed.path() == "/redirect"
+        {
+            if let Some((_, target)) = parsed.query_pairs().find(|(k, _)| k == "q") {
+                return target.into_owned();
+            }
+        }
+    }
+    raw.to_string()
+}
+
+/// Encodes `SearchFilters` into YouTube's InnerTube `/youtubei/v1/search` protobuf `params` string.
+///
+/// Returns `None` when all filters are set to their defaults.
+pub fn encode_search_filters(filters: &SearchFilters) -> Option<String> {
+    if filters.is_default() {
+        return None;
+    }
+
+    let mut outer = Vec::with_capacity(16);
+
+    // Field 1 (varint): Sort order (0=relevance, 1=rating, 2=upload_date, 3=view_count).
+    let sort_code: Option<u8> = match filters.sort_by {
+        SearchSortBy::Relevance => None,
+        SearchSortBy::Rating => Some(1),
+        SearchSortBy::UploadDate => Some(2),
+        SearchSortBy::ViewCount => Some(3),
+    };
+    if let Some(code) = sort_code {
+        outer.push(0x08);
+        outer.push(code);
+    }
+
+    // Field 2 (length-delimited submessage): filter facets.
+    let mut sub = Vec::with_capacity(12);
+    let date_code: Option<u8> = match filters.upload_date {
+        SearchUploadDate::Any => None,
+        SearchUploadDate::LastHour => Some(1),
+        SearchUploadDate::Today => Some(2),
+        SearchUploadDate::ThisWeek => Some(3),
+        SearchUploadDate::ThisMonth => Some(4),
+        SearchUploadDate::ThisYear => Some(5),
+    };
+    if let Some(code) = date_code {
+        sub.push(0x08);
+        sub.push(code);
+    }
+
+    let type_code: Option<u8> = match filters.result_type {
+        SearchResultType::All => None,
+        SearchResultType::Video => Some(1),
+        SearchResultType::Channel => Some(2),
+        SearchResultType::Playlist => Some(3),
+    };
+    if let Some(code) = type_code {
+        sub.push(0x10);
+        sub.push(code);
+    }
+
+    let dur_code: Option<u8> = match filters.duration {
+        SearchDuration::Any => None,
+        SearchDuration::Short => Some(1),
+        SearchDuration::Long => Some(2),
+        SearchDuration::Medium => Some(3),
+    };
+    if let Some(code) = dur_code {
+        sub.push(0x18);
+        sub.push(code);
+    }
+
+    if !sub.is_empty() {
+        outer.push(0x12);
+        outer.push(sub.len() as u8);
+        outer.extend_from_slice(&sub);
+    }
+
+    if outer.is_empty() {
+        None
+    } else {
+        Some(base64_encode_standard(&outer))
+    }
+}
+
+fn base64_encode_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn assign_sort_chip_token(label: &str, token: String, out: &mut ChannelSortTokens) {
@@ -898,6 +1364,25 @@ fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
     let has_audio = mime_type.starts_with("audio/") || raw.get("audioChannels").is_some();
     let init_range = parse_byte_range(raw.get("initRange"));
     let index_range = parse_byte_range(raw.get("indexRange"));
+    let last_modified = raw
+        .get("lastModified")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        });
+    let xtags = raw
+        .get("xtags")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let content_length = raw
+        .get("contentLength")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| v.as_u64())
+        });
 
     Some(StreamFormat {
         itag,
@@ -912,6 +1397,9 @@ fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
         has_audio,
         init_range,
         index_range,
+        last_modified,
+        xtags,
+        content_length,
     })
 }
 
@@ -1166,5 +1654,160 @@ mod tests {
             payload.sabr.as_ref().unwrap().ustreamer_config.as_deref(),
             Some("BASE64_CONFIG")
         );
+    }
+
+    #[test]
+    fn encodes_search_filter_params_correctly() {
+        assert_eq!(encode_search_filters(&SearchFilters::default()), None);
+
+        // Popularity / ViewCount => 0x08 0x03 => "CAM="
+        let f_views = SearchFilters {
+            sort_by: SearchSortBy::ViewCount,
+            ..Default::default()
+        };
+        assert_eq!(encode_search_filters(&f_views).as_deref(), Some("CAM="));
+
+        // Videos type => 0x12 0x02 0x10 0x01 => "EgIQAQ=="
+        let f_vid = SearchFilters {
+            result_type: SearchResultType::Video,
+            ..Default::default()
+        };
+        assert_eq!(encode_search_filters(&f_vid).as_deref(), Some("EgIQAQ=="));
+
+        // Channels type => 0x12 0x02 0x10 0x02 => "EgIQAg=="
+        let f_ch = SearchFilters {
+            result_type: SearchResultType::Channel,
+            ..Default::default()
+        };
+        assert_eq!(encode_search_filters(&f_ch).as_deref(), Some("EgIQAg=="));
+
+        // Today + Long + UploadDate => 0x08 0x02 0x12 0x04 0x08 0x02 0x18 0x02
+        let f_combo = SearchFilters {
+            sort_by: SearchSortBy::UploadDate,
+            upload_date: SearchUploadDate::Today,
+            result_type: SearchResultType::All,
+            duration: SearchDuration::Long,
+        };
+        assert!(encode_search_filters(&f_combo).is_some());
+    }
+
+    #[test]
+    fn parses_channel_home_and_about_and_unwraps_redirects() {
+        assert_eq!(
+            unwrap_youtube_redirect(
+                "https://www.youtube.com/redirect?event=channel_description&q=https%3A%2F%2Fexample.com%2Fdocs"
+            ),
+            "https://example.com/docs"
+        );
+
+        let home_json = json!({
+            "metadata": {
+                "channelMetadataRenderer": {
+                    "externalId": "UC_HOME",
+                    "title": "Home Channel"
+                }
+            },
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "selected": true,
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "channelVideoPlayerRenderer": {
+                                                        "videoId": "feat1234567",
+                                                        "title": { "runs": [{ "text": "Channel Trailer" }] },
+                                                        "viewCountText": { "simpleText": "12K views" }
+                                                    }
+                                                }]
+                                            }
+                                        },
+                                        {
+                                            "itemSectionRenderer": {
+                                                "contents": [{
+                                                    "shelfRenderer": {
+                                                        "title": { "runs": [{ "text": "Popular Uploads" }] },
+                                                        "content": {
+                                                            "horizontalListRenderer": {
+                                                                "items": [{
+                                                                    "gridVideoRenderer": {
+                                                                        "videoId": "shlf1234567",
+                                                                        "title": { "simpleText": "Shelf Video" },
+                                                                        "viewCountText": { "simpleText": "50K views" }
+                                                                    }
+                                                                }]
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let home = parse_channel_home_response(&home_json, "UC_HOME", None);
+        assert_eq!(home.featured_video.as_ref().unwrap().video_id, "feat1234567");
+        assert_eq!(home.shelves.len(), 1);
+        assert_eq!(home.shelves[0].title, "Popular Uploads");
+        assert_eq!(home.shelves[0].videos[0].video_id, "shlf1234567");
+
+        let about_json = json!({
+            "onResponseReceivedEndpoints": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [{
+                        "aboutChannelRenderer": {
+                            "metadata": {
+                                "aboutChannelViewModel": {
+                                    "channelId": "UC_HOME",
+                                    "description": "About description here.",
+                                    "country": "United States",
+                                    "subscriberCountText": "1.2M subscribers",
+                                    "viewCountText": "50,000,000 views",
+                                    "videoCountText": "420 videos",
+                                    "joinedDateText": { "content": "Joined Jan 1, 2020" },
+                                    "canonicalChannelUrl": "https://www.youtube.com/@home",
+                                    "links": [{
+                                        "channelExternalLinkViewModel": {
+                                            "title": { "content": "Website" },
+                                            "link": {
+                                                "content": "example.com",
+                                                "commandRuns": [{
+                                                    "onTap": {
+                                                        "innertubeCommand": {
+                                                            "commandMetadata": {
+                                                                "webCommandMetadata": {
+                                                                    "url": "https://www.youtube.com/redirect?q=https%3A%2F%2Fexample.com"
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }]
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }]
+        });
+
+        let about = parse_channel_about_response(&about_json, "UC_HOME");
+        assert_eq!(about.description.as_deref(), Some("About description here."));
+        assert_eq!(about.country.as_deref(), Some("United States"));
+        assert_eq!(about.joined_date_text.as_deref(), Some("Joined Jan 1, 2020"));
+        assert_eq!(about.links.len(), 1);
+        assert_eq!(about.links[0].url, "https://example.com");
     }
 }

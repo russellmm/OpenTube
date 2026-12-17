@@ -82,6 +82,12 @@ pub struct StreamFormat {
     pub init_range: Option<(u64, u64)>,
     #[serde(default)]
     pub index_range: Option<(u64, u64)>,
+    #[serde(default)]
+    pub last_modified: Option<u64>,
+    #[serde(default)]
+    pub xtags: Option<String>,
+    #[serde(default)]
+    pub content_length: Option<u64>,
 }
 
 /// Subtitle / closed-caption track metadata.
@@ -155,6 +161,71 @@ impl ChannelSortTokens {
     }
 }
 
+/// Active tab on a channel page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChannelTab {
+    Home,
+    #[default]
+    Videos,
+    About,
+}
+
+/// A horizontal/grid shelf on a channel's Home tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelHomeShelf {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub videos: Vec<VideoSummary>,
+}
+
+/// Channel Home tab content (featured video + shelves).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelHome {
+    pub channel_id: String,
+    #[serde(default)]
+    pub featured_video: Option<VideoSummary>,
+    #[serde(default)]
+    pub shelves: Vec<ChannelHomeShelf>,
+}
+
+/// External link displayed on a channel's About tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelLink {
+    pub title: String,
+    pub url: String,
+    #[serde(default)]
+    pub display_url: Option<String>,
+}
+
+/// Detailed metadata displayed on a channel's About tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelAbout {
+    pub channel_id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub joined_date_text: Option<String>,
+    #[serde(default)]
+    pub subscriber_count_text: Option<String>,
+    #[serde(default)]
+    pub view_count_text: Option<String>,
+    #[serde(default)]
+    pub video_count_text: Option<String>,
+    #[serde(default)]
+    pub canonical_url: Option<String>,
+    #[serde(default)]
+    pub links: Vec<ChannelLink>,
+}
+
 /// Full channel metadata for the Channel view.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,9 +247,77 @@ pub struct ChannelDetails {
     #[serde(default)]
     pub sort_tokens: ChannelSortTokens,
     #[serde(default)]
+    pub about_token: Option<String>,
+    #[serde(default)]
     pub videos: Vec<VideoSummary>,
     #[serde(default)]
     pub continuation: Option<String>,
+}
+
+/// Sort order for YouTube search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchSortBy {
+    #[default]
+    Relevance,
+    UploadDate,
+    ViewCount,
+    Rating,
+}
+
+/// Upload date filter for YouTube search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchUploadDate {
+    #[default]
+    Any,
+    LastHour,
+    Today,
+    ThisWeek,
+    ThisMonth,
+    ThisYear,
+}
+
+/// Content type filter for YouTube search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchResultType {
+    #[default]
+    All,
+    Video,
+    Channel,
+    Playlist,
+}
+
+/// Video duration filter for YouTube search results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchDuration {
+    #[default]
+    Any,
+    Short,
+    Medium,
+    Long,
+}
+
+/// Combined YouTube search filter options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFilters {
+    #[serde(default)]
+    pub sort_by: SearchSortBy,
+    #[serde(default)]
+    pub upload_date: SearchUploadDate,
+    #[serde(default)]
+    pub result_type: SearchResultType,
+    #[serde(default)]
+    pub duration: SearchDuration,
+}
+
+impl SearchFilters {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// Remote YouTube playlist summary.
