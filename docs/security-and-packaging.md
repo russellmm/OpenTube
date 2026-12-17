@@ -51,7 +51,7 @@ bash ./scripts/build-linux-release.sh
 
 - [x] Signed-out adaptive DASH playback (up to 4K) + optional signed-in playback
 - [x] Subscriptions: unified list with tags & filter pills, long-form `UULF` RSS (no Shorts), strict newest-first sorting, relative upload dates + exact tooltips, per-channel limit (`1–15`), Grid/List view, Load More pagination
-- [x] Channels: `lockupViewModel` + signed-in `externalId`, avatar, **Sort By (Newest / Most Popular / Oldest)**, Load More pagination
+- [x] Channels: circular-avatar Subscribed Channels tile grid with search & tag filters, `lockupViewModel` + signed-in `externalId`, avatar, **Sort By (Newest / Most Popular / Oldest)**, Load More pagination
 - [x] Search + live suggestions + Search History + direct Video & Playlist URL paste
 - [x] Local Playlists (create, rename, delete, sort, remove videos) + Remote YouTube Playlists
 - [x] Watch History (sort modes, filter, resume progress, remove item, clear local history)

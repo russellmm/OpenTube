@@ -42,11 +42,12 @@ pub async fn render_subscribed_channels(store: &AppStore) {
     <button type="button" id="btn-export-opml" class="btn">Export OPML</button>
   </div>
 </div>
-<div class="filter-bar">
-  <input id="inp-ch-filter" type="search" placeholder="Filter channels by name or tag..." value="{filter}" />
-  <div id="ch-tag-pills" class="tag-filter-bar"></div>
+<div class="channels-search-wrap">
+  <input id="inp-ch-filter" type="search" placeholder="Search Channels..." value="{filter}" />
+  <div id="ch-tag-pills" class="tag-filter-bar" style="margin:0"></div>
 </div>
-<div id="channels-list" class="settings-grid"></div>"#,
+<div id="channels-count" class="channels-count-label"></div>
+<div id="channels-list" class="channel-tile-grid"></div>"#,
         filter = escape_html(&filter_val)
     ));
 
@@ -155,34 +156,62 @@ fn paint_subscribed_channels_list(store: &AppStore) {
             .collect::<Vec<_>>()
     };
 
+    if let Some(cnt_el) = dom::by_id("channels-count") {
+        cnt_el.set_text_content(Some(&format!("{} channel(s) found.", filtered.len())));
+    }
+
     if filtered.is_empty() {
-        list_el.set_inner_html(r#"<div class="empty-state">No subscribed channels match.</div>"#);
+        list_el.set_inner_html(r#"<div class="empty-state" style="grid-column:1/-1">No subscribed channels match.</div>"#);
         return;
     }
 
     let html: String = filtered
         .iter()
         .map(|sub| {
+            let initial = sub
+                .name
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let avatar_html = match sub.thumbnail_url.as_deref().filter(|u| !u.is_empty()) {
+                Some(url) => format!(
+                    r#"<img class="channel-tile-img" src="{url}" alt="{name}" loading="lazy" />"#,
+                    url = escape_html(url),
+                    name = escape_html(&sub.name),
+                ),
+                None => format!(
+                    r#"<div class="channel-tile-fallback">{init}</div>"#,
+                    init = escape_html(&initial),
+                ),
+            };
             let tags_html = if sub.tags.is_empty() {
                 String::new()
             } else {
                 format!(
-                    "<div class=\"video-meta\">Tags: {}</div>",
-                    escape_html(&sub.tags.join(", "))
+                    "<div class=\"channel-tile-tags\">{}</div>",
+                    sub.tags
+                        .iter()
+                        .map(|t| format!(
+                            "<span class=\"channel-tile-tag\">{}</span>",
+                            escape_html(t)
+                        ))
+                        .collect::<String>()
                 )
             };
             format!(
-                r#"<div class="card setting-row">
-  <div>
-    <strong class="channel-link" data-open-channel="{id}">{name}</strong>
-    {tags_html}
+                r#"<article class="channel-tile">
+  <div class="channel-tile-avatar" data-open-channel="{id}" title="Open {name}">
+    {avatar_html}
   </div>
-  <div class="btn-row" style="margin:0">
-    <button type="button" class="btn" data-edit-tags="{id}">Tags</button>
-    <button type="button" class="btn" data-open-channel="{id}">Open</button>
-    <button type="button" class="btn-danger" data-unsub-id="{id}">Unsubscribe</button>
+  <div class="channel-tile-name" data-open-channel="{id}" title="{name}">{name}</div>
+  {tags_html}
+  <div class="channel-tile-actions">
+    <button type="button" class="tile-unsub-btn" data-unsub-id="{id}">Unsubscribe</button>
+    <button type="button" class="tile-tags-btn" data-edit-tags="{id}" title="Edit channel tags">▾</button>
   </div>
-</div>"#,
+</article>"#,
                 id = escape_html(&sub.channel_id),
                 name = escape_html(&sub.name),
             )
