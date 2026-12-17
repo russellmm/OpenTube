@@ -485,6 +485,16 @@ html, body {
   border-radius: var(--radius);
   overflow: hidden;
   border: 1px solid var(--border);
+  user-select: none;
+}
+
+.player-stage:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: none;
 }
 
 .player-stage video {
@@ -492,6 +502,195 @@ html, body {
   height: 100%;
   display: block;
   background: #000;
+  cursor: pointer;
+}
+
+/* Custom YouTube-style overlay controls & storyboard seekbar */
+.player-controls {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 28px 14px 10px;
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.78) 55%, rgba(0, 0, 0, 0.92));
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  z-index: 4;
+}
+
+.player-stage.controls-visible .player-controls,
+.player-controls:hover,
+.player-controls:focus-within {
+  opacity: 1;
+}
+
+.seek-bar-wrap {
+  position: relative;
+}
+
+.seek-preview {
+  position: absolute;
+  bottom: 24px;
+  left: 112px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.1s ease;
+  z-index: 6;
+}
+
+.seek-preview.visible {
+  opacity: 1;
+  visibility: visible;
+}
+
+.seek-preview-img {
+  border-radius: 8px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.65);
+  background-color: #111;
+  background-repeat: no-repeat;
+  overflow: hidden;
+}
+
+.seek-preview-label {
+  background: rgba(15, 17, 23, 0.9);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.5);
+}
+
+.seek-bar {
+  position: relative;
+  height: 18px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.seek-track {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  background: rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  overflow: hidden;
+  transition: height 0.12s ease;
+}
+
+.seek-bar:hover .seek-track,
+.seek-bar.scrubbing .seek-track {
+  height: 6px;
+}
+
+.seek-buffered {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 0%;
+  background: rgba(255, 255, 255, 0.45);
+}
+
+.seek-hover-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 0%;
+  background: rgba(255, 255, 255, 0.35);
+}
+
+.seek-played {
+  position: absolute;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: 0%;
+  background: var(--accent);
+}
+
+.seek-sb-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+}
+
+.seek-thumb {
+  position: absolute;
+  top: 50%;
+  left: 0%;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translate(-50%, -50%) scale(0);
+  transition: transform 0.12s ease;
+  pointer-events: none;
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.65);
+  z-index: 3;
+}
+
+.seek-bar:hover .seek-thumb,
+.seek-bar.scrubbing .seek-thumb {
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
+.controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.controls-left,
+.controls-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctrl-btn {
+  background: transparent;
+  border: none;
+  color: #fff;
+  font-size: 16px;
+  line-height: 1;
+  padding: 5px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.ctrl-volume {
+  width: 78px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.ctrl-time {
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  margin-left: 4px;
 }
 
 .fallback-placeholder {
@@ -503,15 +702,6 @@ html, body {
   justify-content: center;
   color: var(--text-muted);
   gap: 10px;
-}
-
-.sb-bar {
-  position: relative;
-  height: 6px;
-  background: var(--border);
-  border-radius: 3px;
-  margin-top: 8px;
-  overflow: hidden;
 }
 
 .sb-segment {

@@ -31,6 +31,23 @@ pub fn format_duration(secs: i64) -> String {
     }
 }
 
+/// Formats playback seconds as a clock label (`0:00`, `4:12`, `1:05:09`), always returning at least `0:00`.
+pub fn format_time_clock(secs: f64) -> String {
+    let total = if secs.is_finite() && secs > 0.0 {
+        secs.floor() as i64
+    } else {
+        0
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
 pub fn format_views(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3 + 6);
@@ -235,6 +252,49 @@ pub fn parse_timestamp_seconds(ts: &str) -> Option<f64> {
         [h, m, s] => Some(h * 3600.0 + m * 60.0 + s),
         _ => None,
     }
+}
+
+/// Extracts `(start_seconds, chapter_title)` pairs from YouTube video description lines
+/// such as `"0:14 Gymnastics Foot Movements"` or `"00:14 - Intro"`.
+pub fn parse_description_chapters(desc: &str) -> Vec<(f64, String)> {
+    let mut chapters = Vec::new();
+    for line in desc.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // Strip optional leading bullet/bracket characters around the timestamp.
+        let cleaned = trimmed.trim_start_matches(['-', '•', '*', '(', '[']).trim_start();
+        if let Some((len, ts)) = parse_timestamp_token(cleaned) {
+            if let Some(secs) = parse_timestamp_seconds(ts) {
+                let rest = cleaned[len..]
+                    .trim_start_matches([')', ']', '-', '–', '—', ':', '|', ' '])
+                    .trim();
+                if !rest.is_empty() {
+                    let short: String = rest.chars().take(60).collect();
+                    chapters.push((secs, short));
+                }
+            }
+        }
+    }
+    if chapters.len() < 2 {
+        return Vec::new();
+    }
+    chapters.sort_by(|a, b| a.0.total_cmp(&b.0));
+    chapters
+}
+
+/// Returns the active chapter title at `secs`, if chapters are available.
+pub fn chapter_for_time(chapters: &[(f64, String)], secs: f64) -> Option<&str> {
+    let mut current = None;
+    for (start, title) in chapters {
+        if *start <= secs + 0.5 {
+            current = Some(title.as_str());
+        } else {
+            break;
+        }
+    }
+    current
 }
 
 pub fn accent_color_hex(name: &str) -> (&'static str, &'static str) {

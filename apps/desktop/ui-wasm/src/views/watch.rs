@@ -3,20 +3,24 @@
 //! per-category SponsorBlock color/skip support, clickable description timestamps,
 //! Add-to-Playlist modal, and isolated YouTube Player Fallback.
 
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
 use wasm_bindgen::closure::Closure;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use ot_domain::{
     ChannelVideoSort, DefaultViewingMode, HistoryEntry, PlaylistVideo, ScreenshotMode,
-    SponsorAction, VideoFormatPreference, WatchedProgressSavingMode,
+    SponsorAction, StoryboardSpec, VideoFormatPreference, WatchedProgressSavingMode,
 };
 
 use crate::components::show_playlist_picker_modal;
 use crate::dom;
 use crate::fmt::{
-    escape_html, format_duration, format_screenshot_filename, format_views, now_millis,
-    parse_timestamp_seconds, render_description_with_timestamps, sponsor_category_setting,
-    sponsor_color_hex,
+    chapter_for_time, escape_html, format_duration, format_screenshot_filename, format_time_clock,
+    format_views, now_millis, parse_description_chapters, parse_timestamp_seconds,
+    render_description_with_timestamps, sponsor_category_setting, sponsor_color_hex,
 };
 use crate::state::{confirm_unsubscribe, mark_video_watched, AppStore, Route};
 use crate::tauri_ipc::{self, WatchSessionResponse};
@@ -97,7 +101,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         ));
     }
 
-    let sb_markers = if s.use_sponsor_block
+    let sb_segments_inner = if s.use_sponsor_block
         && watch.details.length_seconds > 0
         && !watch.sponsor_segments.is_empty()
     {
@@ -120,11 +124,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
                 en = escape_html(&format_duration(seg.end_seconds as i64)),
             ));
         }
-        if inner.is_empty() {
-            String::new()
-        } else {
-            format!("<div class=\"sb-bar\" title=\"SponsorBlock segments\">{inner}</div>")
-        }
+        inner
     } else {
         String::new()
     };
@@ -175,6 +175,23 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     let is_upcoming_premiere =
         watch.details.is_upcoming || watch.playability_status == "LIVE_STREAM_OFFLINE";
 
+    let vol_pct = (s.default_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let total_dur_str = format_time_clock(watch.details.length_seconds as f64);
+    let preview_img_style = watch
+        .details
+        .storyboard
+        .as_ref()
+        .map(|sb| {
+            let (dw, dh) = storyboard_display_dims(sb);
+            let sheet0 = sb.sheet_url_template.replace("$M", "0");
+            format!(
+                "width:{dw}px;height:{dh}px;background-image:url('{}');background-size:{}px auto;background-position:0px 0px;",
+                escape_html(&sheet0),
+                sb.cols as f64 * dw
+            )
+        })
+        .unwrap_or_else(|| "display:none".to_string());
+
     let player_stage_html = if is_upcoming_premiere {
         let thumb = watch
             .details
@@ -205,19 +222,48 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         )
     } else {
         format!(
-            r#"<video id="video-player" controls playsinline crossorigin="anonymous">
+            r#"<video id="video-player" playsinline crossorigin="anonymous">
       {caption_tracks}
-    </video>"#
+    </video>
+    <div id="player-controls" class="player-controls">
+      <div class="seek-bar-wrap">
+        <div id="seek-preview" class="seek-preview">
+          <div id="seek-preview-img" class="seek-preview-img" style="{preview_img_style}"></div>
+          <div id="seek-preview-label" class="seek-preview-label">0:00</div>
+        </div>
+        <div id="seek-bar" class="seek-bar" role="slider" aria-label="Video timeline" tabindex="0">
+          <div class="seek-track">
+            <div id="seek-buffered" class="seek-buffered"></div>
+            <div id="seek-sb-layer" class="seek-sb-layer">{sb_segments_inner}</div>
+            <div id="seek-hover-bar" class="seek-hover-bar"></div>
+            <div id="seek-played" class="seek-played"></div>
+          </div>
+          <div id="seek-thumb" class="seek-thumb"></div>
+        </div>
+      </div>
+      <div class="controls-row">
+        <div class="controls-left">
+          <button type="button" id="ctrl-play" class="ctrl-btn" title="Play / Pause (K)">▶</button>
+          <button type="button" id="ctrl-mute" class="ctrl-btn" title="Mute / Unmute (M)">🔊</button>
+          <input id="ctrl-volume" class="ctrl-volume" type="range" min="0" max="100" value="{vol_pct}" title="Volume" />
+          <span id="ctrl-time" class="ctrl-time">0:00 / {total_dur_str}</span>
+        </div>
+        <div class="controls-right">
+          <button type="button" id="ctrl-theater" class="ctrl-btn" title="Theater Mode (T)">▭</button>
+          <button type="button" id="ctrl-pip" class="ctrl-btn" title="Picture-in-Picture">⧉</button>
+          <button type="button" id="ctrl-fullscreen" class="ctrl-btn" title="Fullscreen (F)">⛶</button>
+        </div>
+      </div>
+    </div>"#
         )
     };
 
     let main = dom::main_el();
     main.set_inner_html(&format!(
         r#"<div id="watch-container" class="{container_cls}">
-  <div id="player-stage" class="player-stage">
+  <div id="player-stage" class="player-stage controls-visible">
     {player_stage_html}
   </div>
-  {sb_markers}
 
   <div class="player-toolbar">
     <div class="toolbar-group">
@@ -296,12 +342,18 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             }
         }
 
+        // Wire custom YouTube-style overlay controls & live storyboard seek preview
+        let chapters = parse_description_chapters(&watch.details.description_text);
+        wire_player_controls(store, watch, &video_el, chapters);
+
         // Mount media stream (Audio-only, Shaka DASH, or legacy muxed)
         mount_selected_stream(store, watch, start_time, audio_only).await;
 
         // Default fullscreen if configured
         if s.default_viewing_mode == DefaultViewingMode::Fullscreen {
-            let _ = tauri_ipc::toggle_fullscreen(&video_el).await;
+            let target: web_sys::Element =
+                dom::by_id("player-stage").unwrap_or_else(|| video_el.clone().into());
+            let _ = tauri_ipc::toggle_fullscreen(&target).await;
         }
 
         // Record watch history & mark video as watched in live UI state
@@ -877,6 +929,9 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
         if let Some(v) = dom::by_id_video("video-player") {
             let _ = v.pause();
         }
+        if let Some(ctrl) = dom::by_id("player-controls") {
+            let _ = ctrl.class_list().add_1("hidden");
+        }
         let r = stage.get_bounding_client_rect();
         match tauri_ipc::open_youtube_fallback(
             &vid,
@@ -908,6 +963,9 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
             }
             Err(e) => {
                 store.borrow_mut().using_fallback = false;
+                if let Some(ctrl) = dom::by_id("player-controls") {
+                    let _ = ctrl.class_list().remove_1("hidden");
+                }
                 dom::toast(&format!("Could not open YouTube player fallback: {e}"));
             }
         }
@@ -915,8 +973,457 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
         store.borrow_mut().using_fallback = false;
         tauri_ipc::bridge_stop_fallback_observer();
         tauri_ipc::close_youtube_fallback().await;
+        if let Some(ctrl) = dom::by_id("player-controls") {
+            let _ = ctrl.class_list().remove_1("hidden");
+        }
         if let Some(btn) = dom::by_id("btn-yt-fallback") {
             btn.set_text_content(Some("YouTube Player"));
         }
+    }
+}
+
+fn storyboard_display_dims(sb: &StoryboardSpec) -> (f64, f64) {
+    let max_w = 224.0;
+    let max_h = 156.0;
+    let fw = sb.frame_width.max(1) as f64;
+    let fh = sb.frame_height.max(1) as f64;
+    let scale = (max_w / fw).min(max_h / fh);
+    ((fw * scale).round().max(48.0), (fh * scale).round().max(27.0))
+}
+
+fn effective_duration(video: &web_sys::HtmlVideoElement, fallback_secs: i64) -> f64 {
+    let d = video.duration();
+    if d.is_finite() && d > 0.0 {
+        d
+    } else {
+        fallback_secs.max(0) as f64
+    }
+}
+
+fn wire_player_controls(
+    store: &AppStore,
+    watch: &WatchSessionResponse,
+    video_el: &web_sys::HtmlVideoElement,
+    chapters: Vec<(f64, String)>,
+) {
+    let fallback_len = watch.details.length_seconds;
+    let storyboard = watch.details.storyboard.clone();
+    let chapters_rc = Rc::new(chapters);
+    let is_dragging = Rc::new(Cell::new(false));
+    let is_hovering_controls = Rc::new(Cell::new(false));
+    let hide_timer: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let last_sheet_url: Rc<RefCell<String>> = Rc::new(RefCell::new(
+        storyboard
+            .as_ref()
+            .map(|sb| sb.sheet_url_template.replace("$M", "0"))
+            .unwrap_or_default(),
+    ));
+
+    // Helper: schedule auto-hide of controls while video is playing
+    let schedule_hide = {
+        let timer = hide_timer.clone();
+        let drag = is_dragging.clone();
+        let hov = is_hovering_controls.clone();
+        let vid = video_el.clone();
+        Rc::new(move || {
+            if let Some(id) = timer.take() {
+                dom::window().clear_timeout_with_handle(id);
+            }
+            if let Some(stage) = dom::by_id("player-stage") {
+                let _ = stage.class_list().add_1("controls-visible");
+            }
+            if vid.paused() || drag.get() || hov.get() {
+                return;
+            }
+            let drag_c = drag.clone();
+            let hov_c = hov.clone();
+            let vid_c = vid.clone();
+            let timer_c = timer.clone();
+            let cb = Closure::<dyn FnMut()>::once(move || {
+                timer_c.set(None);
+                if !vid_c.paused() && !drag_c.get() && !hov_c.get() {
+                    if let Some(stage) = dom::by_id("player-stage") {
+                        let _ = stage.class_list().remove_1("controls-visible");
+                    }
+                }
+            });
+            if let Ok(id) = dom::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                2600,
+            ) {
+                timer.set(Some(id));
+            }
+            cb.forget();
+        })
+    };
+
+    // Helper: sync play button, time label, played bar/thumb, buffered bar, and volume
+    let sync_ui = {
+        let vid = video_el.clone();
+        let drag = is_dragging.clone();
+        Rc::new(move || {
+            let dur = effective_duration(&vid, fallback_len);
+            let cur = vid.current_time().max(0.0);
+
+            if let Some(btn) = dom::by_id("ctrl-play") {
+                btn.set_text_content(Some(if vid.paused() { "▶" } else { "⏸" }));
+            }
+            if let Some(btn) = dom::by_id("ctrl-mute") {
+                let muted = vid.muted() || vid.volume() <= 0.001;
+                btn.set_text_content(Some(if muted { "🔇" } else { "🔊" }));
+            }
+            if let Some(vol) = dom::by_id_input("ctrl-volume") {
+                let vpct = if vid.muted() {
+                    0
+                } else {
+                    (vid.volume().clamp(0.0, 1.0) * 100.0).round() as u32
+                };
+                vol.set_value(&vpct.to_string());
+            }
+
+            if !drag.get() {
+                let pct = if dur > 0.0 {
+                    ((cur / dur) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                if let Some(played) = dom::by_id_html("seek-played") {
+                    let _ = played.style().set_property("width", &format!("{pct:.3}%"));
+                }
+                if let Some(thumb) = dom::by_id_html("seek-thumb") {
+                    let _ = thumb.style().set_property("left", &format!("{pct:.3}%"));
+                }
+                if let Some(lbl) = dom::by_id("ctrl-time") {
+                    lbl.set_text_content(Some(&format!(
+                        "{} / {}",
+                        format_time_clock(cur),
+                        format_time_clock(dur)
+                    )));
+                }
+            }
+
+            if dur > 0.0 {
+                if let Some(buf_el) = dom::by_id_html("seek-buffered") {
+                    let ranges = vid.buffered();
+                    let mut buf_end = 0.0f64;
+                    for i in 0..ranges.length() {
+                        if let (Ok(s), Ok(e)) = (ranges.start(i), ranges.end(i)) {
+                            if s <= cur + 1.0 && e > buf_end {
+                                buf_end = e;
+                            }
+                        }
+                    }
+                    let bpct = ((buf_end / dur) * 100.0).clamp(0.0, 100.0);
+                    let _ = buf_el.style().set_property("width", &format!("{bpct:.3}%"));
+                }
+            }
+        })
+    };
+
+    // Initial sync
+    sync_ui();
+
+    // Sync on media lifecycle events
+    for ev_name in [
+        "timeupdate",
+        "progress",
+        "loadedmetadata",
+        "durationchange",
+        "volumechange",
+        "seeking",
+        "seeked",
+    ] {
+        let su = sync_ui.clone();
+        dom::on_event(video_el, ev_name, move |_| su());
+    }
+    for ev_name in ["play", "pause", "ended"] {
+        let su = sync_ui.clone();
+        let sh = schedule_hide.clone();
+        dom::on_event(video_el, ev_name, move |_| {
+            su();
+            sh();
+        });
+    }
+
+    // Click video to play/pause, double-click to toggle fullscreen
+    let vid_click = video_el.clone();
+    let sh_click = schedule_hide.clone();
+    dom::on_click(video_el, move |_| {
+        if vid_click.paused() {
+            let _ = vid_click.play();
+        } else {
+            let _ = vid_click.pause();
+        }
+        sh_click();
+    });
+    dom::on_mouse(video_el, "dblclick", |_| {
+        spawn_local(async {
+            if let Some(stage) = dom::by_id("player-stage") {
+                let _ = tauri_ipc::toggle_fullscreen(&stage).await;
+            }
+        });
+    });
+
+    // Stage hover / mousemove shows controls and resets auto-hide timer
+    if let Some(stage) = dom::by_id("player-stage") {
+        let sh = schedule_hide.clone();
+        dom::on_mouse(&stage, "mousemove", move |_| sh());
+        let drag_l = is_dragging.clone();
+        let vid_l = video_el.clone();
+        dom::on_mouse(&stage, "mouseleave", move |_| {
+            if !vid_l.paused() && !drag_l.get() {
+                if let Some(st) = dom::by_id("player-stage") {
+                    let _ = st.class_list().remove_1("controls-visible");
+                }
+            }
+        });
+    }
+    if let Some(ctrl) = dom::by_id("player-controls") {
+        let hov_in = is_hovering_controls.clone();
+        let sh_in = schedule_hide.clone();
+        dom::on_mouse(&ctrl, "mouseenter", move |_| {
+            hov_in.set(true);
+            sh_in();
+        });
+        let hov_out = is_hovering_controls.clone();
+        let sh_out = schedule_hide.clone();
+        dom::on_mouse(&ctrl, "mouseleave", move |_| {
+            hov_out.set(false);
+            sh_out();
+        });
+    }
+
+    // Play/Pause button
+    let vid_pp = video_el.clone();
+    dom::on_click_id("ctrl-play", move |_| {
+        if vid_pp.paused() {
+            let _ = vid_pp.play();
+        } else {
+            let _ = vid_pp.pause();
+        }
+    });
+
+    // Mute button & volume slider
+    let vid_m = video_el.clone();
+    dom::on_click_id("ctrl-mute", move |_| {
+        if vid_m.muted() || vid_m.volume() <= 0.001 {
+            vid_m.set_muted(false);
+            if vid_m.volume() <= 0.001 {
+                vid_m.set_volume(0.75);
+            }
+        } else {
+            vid_m.set_muted(true);
+        }
+    });
+
+    let vid_v = video_el.clone();
+    dom::on_input_id("ctrl-volume", move |_| {
+        if let Some(inp) = dom::by_id_input("ctrl-volume") {
+            let v = inp.value().parse::<f64>().unwrap_or(100.0).clamp(0.0, 100.0) / 100.0;
+            vid_v.set_muted(v <= 0.001);
+            vid_v.set_volume(v);
+        }
+    });
+
+    // Theater / PiP / Fullscreen overlay buttons
+    let st_th = store.clone();
+    dom::on_click_id("ctrl-theater", move |_| toggle_theater_mode(&st_th));
+
+    let vid_pip = video_el.clone();
+    dom::on_click_id("ctrl-pip", move |_| {
+        let v = vid_pip.clone();
+        spawn_local(async move {
+            let _ = tauri_ipc::toggle_pip(&v).await;
+        });
+    });
+
+    dom::on_click_id("ctrl-fullscreen", |_| {
+        spawn_local(async {
+            if let Some(stage) = dom::by_id("player-stage") {
+                let _ = tauri_ipc::toggle_fullscreen(&stage).await;
+            }
+        });
+    });
+
+    // Interactive Seek Bar + Live Storyboard Preview Popup
+    let Some(seek_bar) = dom::by_id("seek-bar") else {
+        return;
+    };
+
+    let update_preview_at = {
+        let bar = seek_bar.clone();
+        let vid = video_el.clone();
+        let sb_opt = storyboard.clone();
+        let chaps = chapters_rc.clone();
+        let drag = is_dragging.clone();
+        let last_url = last_sheet_url.clone();
+        Rc::new(move |client_x: f64| -> f64 {
+            let rect = bar.get_bounding_client_rect();
+            let bar_w = rect.width().max(1.0);
+            let rel_x = (client_x - rect.left()).clamp(0.0, bar_w);
+            let frac = (rel_x / bar_w).clamp(0.0, 1.0);
+            let dur = effective_duration(&vid, fallback_len);
+            let hover_secs = frac * dur;
+
+            if let Some(hov) = dom::by_id_html("seek-hover-bar") {
+                let _ = hov
+                    .style()
+                    .set_property("width", &format!("{:.3}%", frac * 100.0));
+            }
+
+            if drag.get() {
+                if let Some(played) = dom::by_id_html("seek-played") {
+                    let _ = played
+                        .style()
+                        .set_property("width", &format!("{:.3}%", frac * 100.0));
+                }
+                if let Some(thumb) = dom::by_id_html("seek-thumb") {
+                    let _ = thumb
+                        .style()
+                        .set_property("left", &format!("{:.3}%", frac * 100.0));
+                }
+                if let Some(lbl) = dom::by_id("ctrl-time") {
+                    lbl.set_text_content(Some(&format!(
+                        "{} / {}",
+                        format_time_clock(hover_secs),
+                        format_time_clock(dur)
+                    )));
+                }
+            }
+
+            if let Some(preview) = dom::by_id_html("seek-preview") {
+                let mut disp_w = 120.0f64;
+                if let Some(ref sb) = sb_opt {
+                    let (dw, dh) = storyboard_display_dims(sb);
+                    disp_w = dw;
+                    let frame_idx = if sb.interval_ms > 0 {
+                        ((hover_secs * 1000.0) / sb.interval_ms as f64)
+                            .floor()
+                            .max(0.0) as u32
+                    } else {
+                        (frac * sb.frame_count as f64).floor().max(0.0) as u32
+                    }
+                    .min(sb.frame_count.saturating_sub(1));
+
+                    let per_sheet = (sb.cols * sb.rows).max(1);
+                    let sheet_idx = frame_idx / per_sheet;
+                    let local_idx = frame_idx % per_sheet;
+                    let col = local_idx % sb.cols;
+                    let row = local_idx / sb.cols;
+                    let sheet_url = sb.sheet_url_template.replace("$M", &sheet_idx.to_string());
+
+                    if let Some(img_el) = dom::by_id_html("seek-preview-img") {
+                        let st = img_el.style();
+                        if *last_url.borrow() != sheet_url {
+                            let _ = st.set_property("background-image", &format!("url('{sheet_url}')"));
+                            *last_url.borrow_mut() = sheet_url;
+                        }
+                        let _ = st.set_property("width", &format!("{dw}px"));
+                        let _ = st.set_property("height", &format!("{dh}px"));
+                        let _ = st.set_property(
+                            "background-size",
+                            &format!("{}px auto", sb.cols as f64 * dw),
+                        );
+                        let _ = st.set_property(
+                            "background-position",
+                            &format!("-{}px -{}px", col as f64 * dw, row as f64 * dh),
+                        );
+                    }
+                }
+
+                if let Some(lbl) = dom::by_id("seek-preview-label") {
+                    let clock = format_time_clock(hover_secs);
+                    if let Some(chap) = chapter_for_time(&chaps, hover_secs) {
+                        lbl.set_text_content(Some(&format!("{clock}  {chap}")));
+                    } else {
+                        lbl.set_text_content(Some(&clock));
+                    }
+                }
+
+                let _ = preview.class_list().add_1("visible");
+                let box_w = preview.get_bounding_client_rect().width().max(disp_w);
+                let half = box_w / 2.0;
+                let clamped_x = rel_x.clamp(half, (bar_w - half).max(half));
+                let _ = preview
+                    .style()
+                    .set_property("left", &format!("{clamped_x:.1}px"));
+            }
+
+            hover_secs
+        })
+    };
+
+    let hide_preview = Rc::new(|| {
+        if let Some(preview) = dom::by_id("seek-preview") {
+            let _ = preview.class_list().remove_1("visible");
+        }
+        if let Some(hov) = dom::by_id_html("seek-hover-bar") {
+            let _ = hov.style().set_property("width", "0%");
+        }
+    });
+
+    // Pointer down: start scrubbing & capture pointer
+    {
+        let bar = seek_bar.clone();
+        let drag = is_dragging.clone();
+        let upd = update_preview_at.clone();
+        let sh = schedule_hide.clone();
+        dom::on_pointer(&seek_bar, "pointerdown", move |ev| {
+            ev.prevent_default();
+            drag.set(true);
+            let _ = bar.set_pointer_capture(ev.pointer_id());
+            let _ = bar.class_list().add_1("scrubbing");
+            let _ = upd(ev.client_x() as f64);
+            sh();
+        });
+    }
+
+    // Pointer move: show live storyboard preview on hover OR while dragging
+    {
+        let upd = update_preview_at.clone();
+        let sh = schedule_hide.clone();
+        dom::on_pointer(&seek_bar, "pointermove", move |ev| {
+            let _ = upd(ev.client_x() as f64);
+            sh();
+        });
+    }
+
+    // Pointer up / cancel: commit seek to target time
+    for ev_name in ["pointerup", "pointercancel"] {
+        let bar = seek_bar.clone();
+        let drag = is_dragging.clone();
+        let upd = update_preview_at.clone();
+        let vid = video_el.clone();
+        let hide = hide_preview.clone();
+        let su = sync_ui.clone();
+        dom::on_pointer(&seek_bar, ev_name, move |ev| {
+            if !drag.get() {
+                return;
+            }
+            let target = upd(ev.client_x() as f64);
+            drag.set(false);
+            let _ = bar.release_pointer_capture(ev.pointer_id());
+            let _ = bar.class_list().remove_1("scrubbing");
+            vid.set_current_time(target);
+            su();
+
+            let r = bar.get_bounding_client_rect();
+            let cx = ev.client_x() as f64;
+            let cy = ev.client_y() as f64;
+            if cx < r.left() || cx > r.right() || cy < r.top() || cy > r.bottom() {
+                hide();
+            }
+        });
+    }
+
+    // Pointer leave: hide preview when not actively scrubbing
+    {
+        let drag = is_dragging.clone();
+        let hide = hide_preview.clone();
+        dom::on_pointer(&seek_bar, "pointerleave", move |_| {
+            if !drag.get() {
+                hide();
+            }
+        });
     }
 }

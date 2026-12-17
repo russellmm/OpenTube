@@ -8,8 +8,8 @@ use serde_json::Value;
 use ot_domain::{
     CaptionTrack, ChannelAbout, ChannelDetails, ChannelHome, ChannelHomeShelf, ChannelLink,
     ChannelSortTokens, ChannelSummary, ChannelVideoSort, PlaylistSummary, SearchDuration,
-    SearchFilters, SearchItem, SearchResultType, SearchSortBy, SearchUploadDate, StreamFormat,
-    VideoDetails, VideoSummary,
+    SearchFilters, SearchItem, SearchResultType, SearchSortBy, SearchUploadDate, StoryboardSpec,
+    StreamFormat, VideoDetails, VideoSummary,
 };
 
 use crate::client::{PlaylistPage, SabrMetadata, WatchPayload};
@@ -1376,6 +1376,17 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
         })
         .unwrap_or_default();
 
+    let storyboard = player
+        .pointer("/storyboards/playerStoryboardSpecRenderer/spec")
+        .and_then(Value::as_str)
+        .and_then(|spec| {
+            let rec = player
+                .pointer("/storyboards/playerStoryboardSpecRenderer/recommendedLevel")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize);
+            parse_storyboard_spec(spec, rec)
+        });
+
     let (author_thumbnail_url, subscriber_count_text) = next
         .map(extract_next_channel_meta)
         .unwrap_or((None, None));
@@ -1399,6 +1410,7 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
             thumbnail_url,
             captions,
             formats,
+            storyboard,
         },
         playability_status,
         playability_reason,
@@ -1407,6 +1419,101 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
         stream_user_agent: String::new(),
         send_browser_headers: true,
     })
+}
+
+/// Parses YouTube's pipe/hash-delimited `playerStoryboardSpecRenderer.spec` into a ready-to-use
+/// high-resolution `StoryboardSpec` (preferring 160–360px wide frames).
+pub fn parse_storyboard_spec(spec: &str, recommended_level: Option<usize>) -> Option<StoryboardSpec> {
+    let mut parts = spec.split('|');
+    let base_url = parts.next()?.trim();
+    if base_url.is_empty() {
+        return None;
+    }
+
+    struct LevelCandidate {
+        idx: usize,
+        spec: StoryboardSpec,
+    }
+
+    let mut candidates = Vec::new();
+    for (idx, raw_level) in parts.enumerate() {
+        let fields: Vec<&str> = raw_level.split('#').collect();
+        if fields.len() < 8 {
+            continue;
+        }
+        let Ok(frame_width) = fields[0].parse::<u32>() else {
+            continue;
+        };
+        let Ok(frame_height) = fields[1].parse::<u32>() else {
+            continue;
+        };
+        let Ok(frame_count) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        let Ok(cols) = fields[3].parse::<u32>() else {
+            continue;
+        };
+        let Ok(rows) = fields[4].parse::<u32>() else {
+            continue;
+        };
+        let interval_ms = fields[5].parse::<u64>().unwrap_or(0);
+        let name_tmpl = fields[6].trim();
+        let sigh = fields[7].trim();
+        if frame_width == 0
+            || frame_height == 0
+            || frame_count == 0
+            || cols == 0
+            || rows == 0
+            || name_tmpl.is_empty()
+        {
+            continue;
+        }
+
+        let mut url = base_url
+            .replace("$L", &idx.to_string())
+            .replace("$N", name_tmpl);
+        if !sigh.is_empty() {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            url.push(sep);
+            url.push_str("sigh=");
+            url.push_str(sigh);
+        }
+
+        candidates.push(LevelCandidate {
+            idx,
+            spec: StoryboardSpec {
+                sheet_url_template: url,
+                frame_width,
+                frame_height,
+                frame_count,
+                cols,
+                rows,
+                interval_ms,
+            },
+        });
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    // Prefer `recommended_level` when it provides crisp frames (>=160px wide), otherwise pick the
+    // sharpest level up to 400px wide, falling back to the highest available resolution.
+    if let Some(rec) = recommended_level {
+        if let Some(found) = candidates
+            .iter()
+            .find(|c| c.idx == rec && c.spec.frame_width >= 160 && c.spec.frame_width <= 400)
+        {
+            return Some(found.spec.clone());
+        }
+    }
+
+    candidates
+        .iter()
+        .filter(|c| c.spec.frame_width >= 160 && c.spec.frame_width <= 400)
+        .max_by_key(|c| c.spec.frame_width)
+        .or_else(|| candidates.iter().max_by_key(|c| c.spec.frame_width))
+        .map(|c| c.spec.clone())
 }
 
 fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
@@ -1947,6 +2054,22 @@ mod tests {
         assert_eq!(
             wp.playability_reason.as_deref(),
             Some("Premieres in 7 days — December 24 at 8:00 AM PST")
+        );
+    }
+
+    #[test]
+    fn parses_youtube_storyboard_spec_into_hd_sheet_template() {
+        let raw = "https://i.ytimg.com/sb/hvOp8MFwaik/storyboard3_L$L/$N.jpg?sqp=abc|48#27#100#10#10#0#default#rs$0|80#45#111#10#10#5000#M$M#rs$1|160#90#111#5#5#5000#M$M#rs$2|320#180#111#3#3#5000#M$M#rs$3";
+        let sb = parse_storyboard_spec(raw, Some(3)).expect("storyboard");
+        assert_eq!(sb.frame_width, 320);
+        assert_eq!(sb.frame_height, 180);
+        assert_eq!(sb.frame_count, 111);
+        assert_eq!(sb.cols, 3);
+        assert_eq!(sb.rows, 3);
+        assert_eq!(sb.interval_ms, 5000);
+        assert_eq!(
+            sb.sheet_url_template,
+            "https://i.ytimg.com/sb/hvOp8MFwaik/storyboard3_L3/M$M.jpg?sqp=abc&sigh=rs$3"
         );
     }
 }

@@ -468,6 +468,14 @@ async fn handle_watch(args: &[String]) -> Result<(), String> {
     println!("  Captions:    {}", payload.details.captions.len());
     println!("  SABR URL:    {}", payload.sabr.is_some());
     println!("  HLS URL:     {}", payload.hls_manifest_url.is_some());
+    if let Some(ref sb) = payload.details.storyboard {
+        println!(
+            "  Storyboard:  {}x{} ({} frames, {}x{} grid, {}ms interval)",
+            sb.frame_width, sb.frame_height, sb.frame_count, sb.cols, sb.rows, sb.interval_ms
+        );
+    } else {
+        println!("  Storyboard:  none");
+    }
 
     // Quick verification that the localhost media proxy can register and synthesize a DASH MPD.
     let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;

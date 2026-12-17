@@ -7,14 +7,14 @@ use serde_json::{json, Value};
 use ot_account::AccountManager;
 use ot_domain::{
     ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, PlaylistSummary, SearchFilters,
-    SearchResults, VideoDetails, VideoSummary,
+    SearchResults, StoryboardSpec, VideoDetails, VideoSummary,
 };
 
 use crate::error::{InnerTubeError, Result};
 use crate::parsers::{
     encode_search_filters, extract_about_token, parse_channel_about_response,
     parse_channel_home_response, parse_channel_response, parse_playlist_response,
-    parse_search_response, parse_watch_payload,
+    parse_search_response, parse_storyboard_spec, parse_watch_payload,
 };
 use crate::rss::parse_channel_rss_xml;
 
@@ -64,6 +64,8 @@ pub struct WatchPageBootstrap {
     pub ytcfg: Value,
     pub innertube_context: Value,
     pub initial_attestation_raw: String,
+    #[serde(default)]
+    pub storyboard: Option<StoryboardSpec>,
 }
 
 /// Complete resolved watch payload returned by `InnerTubeClient::watch`.
@@ -506,6 +508,8 @@ impl InnerTubeClient {
             obj.remove("clickTracking");
         }
 
+        let storyboard = extract_storyboard_from_html(&html);
+
         Ok(WatchPageBootstrap {
             visitor_data,
             client_version,
@@ -513,6 +517,7 @@ impl InnerTubeClient {
             ytcfg,
             innertube_context,
             initial_attestation_raw,
+            storyboard,
         })
     }
 
@@ -589,6 +594,9 @@ impl InnerTubeClient {
         }
         let player_json: Value = serde_json::from_str(&text)?;
         let mut payload = parse_watch_payload(&player_json, None)?;
+        if payload.details.storyboard.is_none() {
+            payload.details.storyboard = bootstrap.storyboard.clone();
+        }
         payload.stream_user_agent = self.user_agent.clone();
         payload.send_browser_headers = true;
 
@@ -892,6 +900,21 @@ fn extract_player_id_from_str(s: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn extract_storyboard_from_html(html: &str) -> Option<StoryboardSpec> {
+    let marker = "\"playerStoryboardSpecRenderer\":";
+    let pos = html.find(marker)? + marker.len();
+    let trimmed = html[pos..].trim_start();
+    let ws = html[pos..].len() - trimmed.len();
+    let obj_str = extract_balanced_braces(html, pos + ws)?;
+    let v: Value = serde_json::from_str(obj_str).ok()?;
+    let spec = v.get("spec").and_then(Value::as_str)?;
+    let rec = v
+        .get("recommendedLevel")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    parse_storyboard_spec(spec, rec)
 }
 
 /// Extracts `signatureTimestamp` and injects `window.__ot_nsig = <fn>;` into `player_es6` `base.js`.

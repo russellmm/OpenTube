@@ -4,7 +4,7 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 use web_sys::{
     Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement,
-    HtmlVideoElement, KeyboardEvent, MouseEvent, Window,
+    HtmlVideoElement, KeyboardEvent, MouseEvent, PointerEvent, Window,
 };
 
 pub fn window() -> Window {
@@ -103,6 +103,24 @@ where
 {
     let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |ev: MouseEvent| f(ev));
     let _ = el.add_event_listener_with_callback("contextmenu", cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+pub fn on_mouse<F>(el: &Element, event: &str, mut f: F)
+where
+    F: FnMut(MouseEvent) + 'static,
+{
+    let cb = Closure::<dyn FnMut(MouseEvent)>::new(move |ev: MouseEvent| f(ev));
+    let _ = el.add_event_listener_with_callback(event, cb.as_ref().unchecked_ref());
+    cb.forget();
+}
+
+pub fn on_pointer<F>(el: &Element, event: &str, mut f: F)
+where
+    F: FnMut(PointerEvent) + 'static,
+{
+    let cb = Closure::<dyn FnMut(PointerEvent)>::new(move |ev: PointerEvent| f(ev));
+    let _ = el.add_event_listener_with_callback(event, cb.as_ref().unchecked_ref());
     cb.forget();
 }
 

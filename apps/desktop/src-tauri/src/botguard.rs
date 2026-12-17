@@ -603,6 +603,7 @@ mod tests {
             ytcfg: json!({"EVENT_ID": "abc"}),
             innertube_context: json!({"client": {"visitorData": "Cgt123"}}),
             initial_attestation_raw: "{T:\"tok\",R:{}}".into(),
+            storyboard: None,
         };
         let mint_js = build_ytatn_mint_script(&boot, "hvOp8MFwaik");
         assert!(mint_js.contains("hvOp8MFwaik"));

@@ -38,6 +38,12 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
   - Show a top-left **`Watched`** badge over the thumbnail.
   - Render the red watch-progress bar along the bottom edge of the thumbnail.
 
+### Live Storyboard Timeline Previews & Custom Player Overlay *(Implemented)*
+- Extract YouTube's `playerStoryboardSpecRenderer` sprite-sheet metadata (`StoryboardSpec`) in `ot-domain` / `ot-innertube` (preferring HD `320×180` / `160×90` frames while preserving exact aspect ratios for horizontal and vertical videos).
+- Render a custom YouTube-style auto-hiding overlay control bar on `#player-stage` that works identically in **Normal, Theater, and Fullscreen** modes:
+  - Hovering or drag-scrubbing along the interactive timeline displays a live storyboard frame preview clamped inside the player bounds, paired with the hovered timestamp and any parsed description chapter title.
+  - Integrates buffered progress and colored SponsorBlock segments directly into the seek bar.
+
 ---
 
 ## Saved for Later (Deferred)

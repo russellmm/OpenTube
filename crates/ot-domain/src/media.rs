@@ -55,6 +55,23 @@ pub struct VideoDetails {
     pub captions: Vec<CaptionTrack>,
     #[serde(default)]
     pub formats: Vec<StreamFormat>,
+    #[serde(default)]
+    pub storyboard: Option<StoryboardSpec>,
+}
+
+/// Parsed YouTube storyboard sprite-sheet specification for timeline hover previews.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoryboardSpec {
+    /// URL template containing `$M` for the 0-based sprite sheet index.
+    pub sheet_url_template: String,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub frame_count: u32,
+    pub cols: u32,
+    pub rows: u32,
+    /// Milliseconds between consecutive frames (0 means derive from `duration / frame_count`).
+    pub interval_ms: u64,
 }
 
 /// A single playable audio/video stream format.

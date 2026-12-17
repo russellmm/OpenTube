@@ -363,9 +363,10 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                 video.set_muted(!video.muted());
             }
             "f" => {
-                let v = video.clone();
+                let target: web_sys::Element = dom::by_id("player-stage")
+                    .unwrap_or_else(|| video.clone().into());
                 spawn_local(async move {
-                    let _ = tauri_ipc::toggle_fullscreen(&v).await;
+                    let _ = tauri_ipc::toggle_fullscreen(&target).await;
                 });
             }
             "t" => {
