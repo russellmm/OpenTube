@@ -88,6 +88,16 @@ fn wire_global_shell(store: &AppStore) {
         navigate(&st, Route::Settings);
     });
 
+    let st_unload = store.clone();
+    let unload_cb = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+        views::watch::flush_current_watch_progress(&st_unload);
+    });
+    let _ = dom::window().add_event_listener_with_callback(
+        "beforeunload",
+        unload_cb.as_ref().unchecked_ref(),
+    );
+    unload_cb.forget();
+
     if let Some(sidebar) = dom::by_id("sidebar") {
         for btn in dom::query_all(&sidebar, ".nav-item") {
             let st = store.clone();
@@ -294,7 +304,14 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
 
         let in_input = dom::document()
             .active_element()
-            .map(|el| matches!(el.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT"))
+            .map(|el| {
+                let tag = el.tag_name();
+                if tag == "INPUT" && el.get_attribute("type").as_deref() == Some("range") {
+                    false
+                } else {
+                    matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                }
+            })
             .unwrap_or(false);
         if in_input {
             return;
@@ -352,15 +369,50 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                 video.set_current_time(if dur.is_finite() { target.min(dur) } else { target });
             }
             "arrowleft" => {
+                ev.prevent_default();
                 video.set_current_time((video.current_time() - skip_secs).max(0.0));
             }
             "arrowright" => {
+                ev.prevent_default();
                 let dur = video.duration();
                 let target = video.current_time() + skip_secs;
                 video.set_current_time(if dur.is_finite() { target.min(dur) } else { target });
             }
+            "arrowup" if dom::document().fullscreen_element().is_some() => {
+                ev.prevent_default();
+                let cur_pct = if video.muted() {
+                    0i32
+                } else {
+                    (video.volume() * 100.0).round() as i32
+                };
+                let next_pct = (cur_pct + 2).clamp(0, 100);
+                video.set_volume(next_pct as f64 / 100.0);
+                video.set_muted(next_pct == 0);
+                views::watch::show_player_hud(&format!("🔊 {next_pct}%"));
+            }
+            "arrowdown" if dom::document().fullscreen_element().is_some() => {
+                ev.prevent_default();
+                let cur_pct = if video.muted() {
+                    0i32
+                } else {
+                    (video.volume() * 100.0).round() as i32
+                };
+                let next_pct = (cur_pct - 2).clamp(0, 100);
+                video.set_volume(next_pct as f64 / 100.0);
+                video.set_muted(next_pct == 0);
+                let icon = if next_pct == 0 { "🔇" } else { "🔊" };
+                views::watch::show_player_hud(&format!("{icon} {next_pct}%"));
+            }
             "m" => {
-                video.set_muted(!video.muted());
+                let next_muted = !video.muted();
+                video.set_muted(next_muted);
+                let pct = if next_muted {
+                    0
+                } else {
+                    (video.volume() * 100.0).round() as i32
+                };
+                let icon = if next_muted || pct == 0 { "🔇" } else { "🔊" };
+                views::watch::show_player_hud(&format!("{icon} {pct}%"));
             }
             "f" => {
                 let target: web_sys::Element = dom::by_id("player-stage")

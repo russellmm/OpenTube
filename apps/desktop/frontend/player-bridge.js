@@ -17,7 +17,7 @@
     }
   }
 
-  async function mountDash(videoEl, manifestUrl, defaultQuality, onErrorCb) {
+  async function mountDash(videoEl, manifestUrl, defaultQuality, startTime, onErrorCb) {
     await destroyPlayer();
     if (!window.shaka || !shaka.Player.isBrowserSupported()) {
       return { ok: false, heights: [], selectedHeight: null };
@@ -35,7 +35,8 @@
         }
       });
 
-      await player.load(manifestUrl);
+      const resumeAt = typeof startTime === "number" && Number.isFinite(startTime) && startTime > 0 ? startTime : null;
+      await player.load(manifestUrl, resumeAt);
 
       const tracks = player.getVariantTracks();
       variantByHeight = new Map();

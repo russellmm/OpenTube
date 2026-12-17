@@ -57,7 +57,67 @@ pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
     }
     store.borrow_mut().watch = Some(watch.clone());
 
-    paint_watch(store, &watch, start_time).await;
+    // Automatically resume from saved watch progress if no explicit start_time was supplied.
+    let effective_start_time = if start_time > 0.0 {
+        start_time
+    } else {
+        let (save_mode, saved_pos) = {
+            let st = store.borrow();
+            (
+                st.settings.watched_progress_saving_mode,
+                st.watched_videos.get(&watch.details.video_id).copied(),
+            )
+        };
+        if save_mode != WatchedProgressSavingMode::Never {
+            match saved_pos {
+                Some(p)
+                    if p > 3.0
+                        && (watch.details.length_seconds <= 15
+                            || p < (watch.details.length_seconds as f64 - 5.0)) =>
+                {
+                    p
+                }
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        }
+    };
+
+    paint_watch(store, &watch, effective_start_time).await;
+}
+
+/// Immediately persists the active Watch player's current playback timestamp to SQLite
+/// (called on pause, seek, window unload, and before navigating away from the Watch view).
+pub fn flush_current_watch_progress(store: &AppStore) {
+    let (is_watch, using_fb, remember, save_mode, video_id) = {
+        let st = store.borrow();
+        let vid = st.watch.as_ref().map(|w| w.details.video_id.clone());
+        (
+            matches!(st.route, Route::Watch { .. }),
+            st.using_fallback,
+            st.settings.remember_history,
+            st.settings.watched_progress_saving_mode,
+            vid,
+        )
+    };
+    if !is_watch || using_fb || !remember || save_mode == WatchedProgressSavingMode::Never {
+        return;
+    }
+    let Some(vid) = video_id else {
+        return;
+    };
+    let Some(video_el) = dom::by_id_video("video-player") else {
+        return;
+    };
+    let t = video_el.current_time();
+    if !t.is_finite() || t <= 1.0 {
+        return;
+    }
+    mark_video_watched(store, &vid, t);
+    spawn_local(async move {
+        let _ = tauri_ipc::update_watch_progress(&vid, t).await;
+    });
 }
 
 async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time: f64) {
@@ -225,6 +285,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             r#"<video id="video-player" playsinline crossorigin="anonymous">
       {caption_tracks}
     </video>
+    <div id="player-hud" class="player-hud"></div>
     <div id="player-controls" class="player-controls">
       <div class="seek-bar-wrap">
         <div id="seek-preview" class="seek-preview">
@@ -348,6 +409,9 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
 
         // Mount media stream (Audio-only, Shaka DASH, or legacy muxed)
         mount_selected_stream(store, watch, start_time, audio_only).await;
+        if start_time > 3.0 {
+            show_player_hud(&format!("Resumed at {}", format_time_clock(start_time)));
+        }
 
         // Default fullscreen if configured
         if s.default_viewing_mode == DefaultViewingMode::Fullscreen {
@@ -377,14 +441,22 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             let _ = tauri_ipc::record_watch_history(&entry).await;
         });
 
-        // Wake lock events
+        // Wake lock + immediate progress save on pause, seeked, ended, and window unload
         dom::on_event(&video_el, "play", |_| {
             spawn_local(async { tauri_ipc::set_prevent_sleep(true).await });
         });
-        dom::on_event(&video_el, "pause", |_| {
+        let st_pause = store.clone();
+        dom::on_event(&video_el, "pause", move |_| {
+            flush_current_watch_progress(&st_pause);
             spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
         });
-        dom::on_event(&video_el, "ended", |_| {
+        let st_seeked = store.clone();
+        dom::on_event(&video_el, "seeked", move |_| {
+            flush_current_watch_progress(&st_seeked);
+        });
+        let st_ended = store.clone();
+        dom::on_event(&video_el, "ended", move |_| {
+            flush_current_watch_progress(&st_ended);
             spawn_local(async { tauri_ipc::set_prevent_sleep(false).await });
         });
 
@@ -428,9 +500,9 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
                 let now = js_sys::Date::now();
                 let last = st_tu.borrow().last_progress_save;
                 let interval = if save_mode == WatchedProgressSavingMode::SemiAuto {
-                    20_000.0
+                    15_000.0
                 } else {
-                    5_000.0
+                    3_000.0
                 };
                 if now - last > interval {
                     st_tu.borrow_mut().last_progress_save = now;
@@ -813,6 +885,7 @@ async fn mount_selected_stream(
             &video_el,
             &watch.manifest_url,
             &settings.default_quality,
+            start_time,
             &on_err,
         )
         .await;
@@ -833,7 +906,7 @@ async fn mount_selected_stream(
                 }
             });
 
-            if start_time > 0.0 {
+            if start_time > 0.0 && (video_el.current_time() - start_time).abs() > 2.0 {
                 video_el.set_current_time(start_time);
             }
             if settings.autoplay_videos {
@@ -980,6 +1053,35 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
             btn.set_text_content(Some("YouTube Player"));
         }
     }
+}
+
+pub fn show_player_hud(text: &str) {
+    thread_local! {
+        static HUD_TIMER: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+    let Some(hud) = dom::by_id("player-hud") else {
+        return;
+    };
+    hud.set_text_content(Some(text));
+    let _ = hud.class_list().add_1("visible");
+
+    HUD_TIMER.with(|cell| {
+        if let Some(id) = cell.take() {
+            dom::window().clear_timeout_with_handle(id);
+        }
+        let hud_c = hud.clone();
+        let cb = Closure::<dyn FnMut()>::once(move || {
+            let _ = hud_c.class_list().remove_1("visible");
+            HUD_TIMER.with(|c| c.set(None));
+        });
+        if let Ok(id) = dom::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+            cb.as_ref().unchecked_ref(),
+            900,
+        ) {
+            cell.set(Some(id));
+        }
+        cb.forget();
+    });
 }
 
 fn storyboard_display_dims(sb: &StoryboardSpec) -> (f64, f64) {
@@ -1222,6 +1324,11 @@ fn wire_player_controls(
             let v = inp.value().parse::<f64>().unwrap_or(100.0).clamp(0.0, 100.0) / 100.0;
             vid_v.set_muted(v <= 0.001);
             vid_v.set_volume(v);
+        }
+    });
+    dom::on_change_id("ctrl-volume", |_| {
+        if let Some(inp) = dom::by_id_input("ctrl-volume") {
+            let _ = inp.blur();
         }
     });
 

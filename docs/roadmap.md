@@ -43,6 +43,8 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 - Render a custom YouTube-style auto-hiding overlay control bar on `#player-stage` that works identically in **Normal, Theater, and Fullscreen** modes:
   - Hovering or drag-scrubbing along the interactive timeline displays a live storyboard frame preview clamped inside the player bounds, paired with the hovered timestamp and any parsed description chapter title.
   - Integrates buffered progress and colored SponsorBlock segments directly into the seek bar.
+  - Supports fullscreen `↑`/`↓` volume control in **2%** increments with an in-stage HUD pill (`🔊 74%`, `🔇 0%`, `Resumed at 2:22`) visible inside fullscreen.
+  - Saves exact watch progress immediately on pause, seek, end, navigation away, and window close (`beforeunload`), and automatically resumes playback directly at the saved timestamp via Shaka Player's `load(manifestUrl, startTime)` across History, Subscriptions, Channels, Search, Playlists, and pasted URLs.
 
 ---
 

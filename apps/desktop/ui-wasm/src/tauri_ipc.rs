@@ -25,6 +25,7 @@ extern "C" {
         video_el: &HtmlVideoElement,
         manifest_url: &str,
         default_quality: &str,
+        start_time: f64,
         on_error: &Closure<dyn FnMut(String)>,
     ) -> js_sys::Promise;
 
@@ -182,9 +183,18 @@ pub async fn mount_dash(
     video_el: &HtmlVideoElement,
     manifest_url: &str,
     default_quality: &str,
+    start_time: f64,
     on_error: &Closure<dyn FnMut(String)>,
 ) -> DashMountResult {
-    match JsFuture::from(js_mount_dash(video_el, manifest_url, default_quality, on_error)).await {
+    match JsFuture::from(js_mount_dash(
+        video_el,
+        manifest_url,
+        default_quality,
+        start_time,
+        on_error,
+    ))
+    .await
+    {
         Ok(val) => serde_wasm_bindgen::from_value(val).unwrap_or(DashMountResult {
             ok: false,
             heights: Vec::new(),

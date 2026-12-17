@@ -506,6 +506,29 @@ html, body {
 }
 
 /* Custom YouTube-style overlay controls & storyboard seekbar */
+.player-hud {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(15, 17, 23, 0.86);
+  color: #fff;
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 7px 16px;
+  border-radius: 999px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+  z-index: 8;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+}
+
+.player-hud.visible {
+  opacity: 1;
+}
+
 .player-controls {
   position: absolute;
   left: 0;

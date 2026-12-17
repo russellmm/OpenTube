@@ -49,6 +49,7 @@ pub fn navigate_forward(store: &AppStore) {
 }
 
 fn navigate_internal(store: &AppStore, target: Route, push_history: bool) {
+    watch::flush_current_watch_progress(store);
     hide_context_menu();
     close_modal();
 

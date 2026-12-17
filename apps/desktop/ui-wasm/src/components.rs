@@ -75,8 +75,13 @@ pub fn render_video_collection(
             Some(_) if is_watched => 8,
             _ => 0,
         };
-        let resume_attr = match opts.progress_map.and_then(|m| m.get(&v.video_id).copied()) {
-            Some(p) if p > 5.0 => format!(" data-start-time=\"{}\"", p.floor() as u64),
+        let resume_attr = match progress {
+            Some(p)
+                if p > 3.0
+                    && (v.length_seconds <= 15 || p < (v.length_seconds as f64 - 5.0)) =>
+            {
+                format!(" data-start-time=\"{}\"", p.floor() as u64)
+            }
             _ => String::new(),
         };
 
@@ -429,6 +434,7 @@ pub fn show_shortcuts_modal() {
       <tr><td><kbd>Space</kbd> / <kbd>K</kbd></td><td>Play / Pause video</td></tr>
       <tr><td><kbd>J</kbd> / <kbd>L</kbd></td><td>Seek backward / forward 10 seconds</td></tr>
       <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Seek backward / forward by configured skip interval</td></tr>
+      <tr><td><kbd>↑</kbd> / <kbd>↓</kbd></td><td>Volume up / down by 2% (Fullscreen)</td></tr>
       <tr><td><kbd>M</kbd></td><td>Mute / Unmute audio</td></tr>
       <tr><td><kbd>F</kbd></td><td>Toggle Fullscreen</td></tr>
       <tr><td><kbd>T</kbd></td><td>Toggle Full-Window Theater Mode</td></tr>
