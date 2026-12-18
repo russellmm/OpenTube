@@ -328,7 +328,7 @@ impl ClipTrackSpooler {
             .truncate(true)
             .open(&spool_path)?;
 
-        let win_start_ms = clip_start_ms.saturating_sub(8_000).max(0);
+        let win_start_ms = clip_start_ms.saturating_sub(10_000).max(0);
         let win_end_ms = clip_end_ms.saturating_add(3_000).min(duration_ms.max(1));
 
         Ok(Self {
@@ -403,9 +403,15 @@ impl ClipTrackSpooler {
     /// run of segments starting at or immediately before `clip_start_ms`.
     fn contiguous_clip_span(&self) -> Option<(i64, i64, i32, i32)> {
         // Find the latest segment whose `start_ms <= clip_start_ms` (covers Mark In keyframe).
+        // Only allow a small positive slack when Mark In is right at the start of the video.
+        let anchor_limit = if self.clip_start_ms <= 500 {
+            self.clip_start_ms.saturating_add(500)
+        } else {
+            self.clip_start_ms
+        };
         let anchor_key = self
             .segments
-            .range(..=self.clip_start_ms.saturating_add(500))
+            .range(..=anchor_limit)
             .next_back()
             .map(|(&k, _)| k)?;
 
@@ -492,8 +498,47 @@ impl ClipTrackSpooler {
         let mut out = File::create(&self.dest_path)?;
         out.write_all(&cleaned_init)?;
 
+        // Write only the contiguous chain containing the clip anchor (preventing orphan pre/post-gap
+        // segments from creating timeline discontinuities inside the temp muxed window).
+        let mut selected: Vec<SpoolSegRef> = Vec::new();
+        if let Some((anchor_ms, _, _, _)) = self.contiguous_clip_span() {
+            // Walk backward from anchor while segments connect contiguously (keeps extra pre-roll).
+            let mut chain_start = anchor_ms;
+            let mut prev_entries: Vec<(i64, SpoolSegRef)> =
+                self.segments.range(..anchor_ms).map(|(&k, &v)| (k, v)).collect();
+            prev_entries.reverse();
+            for (seg_ms, seg_ref) in prev_entries {
+                let seg_end = seg_ms.saturating_add(seg_ref.duration_ms);
+                if chain_start <= seg_end.saturating_add(1_500) {
+                    chain_start = seg_ms;
+                } else {
+                    break;
+                }
+            }
+            // Walk forward from chain_start while contiguous.
+            let mut iter = self.segments.range(chain_start..);
+            if let Some((&first_ms, &first_ref)) = iter.next() {
+                let mut covered_end = first_ms.saturating_add(first_ref.duration_ms);
+                selected.push(first_ref);
+                for (&seg_ms, &seg_ref) in iter {
+                    if seg_ms <= covered_end.saturating_add(1_500) {
+                        let candidate_end = seg_ms.saturating_add(seg_ref.duration_ms);
+                        if candidate_end > covered_end {
+                            covered_end = candidate_end;
+                        }
+                        selected.push(seg_ref);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if selected.is_empty() {
+            selected.extend(self.segments.values().copied());
+        }
+
         let mut buf = Vec::new();
-        for seg_ref in self.segments.values() {
+        for seg_ref in selected {
             buf.resize(seg_ref.len, 0);
             self.spool_file.seek(SeekFrom::Start(seg_ref.spool_offset))?;
             self.spool_file.read_exact(&mut buf)?;
@@ -1435,5 +1480,86 @@ mod tests {
         spool.finalize().expect("finalize");
         let assembled = std::fs::read(&dest).expect("read");
         assert_eq!(&assembled, b"INIT[SEG1][SEG2][SEG3]");
+    }
+
+    #[test]
+    fn clip_spooler_excludes_orphan_segments_and_requires_anchor_at_or_before_mark_in() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("clip_strict.part");
+        let fmt = StreamFormat {
+            itag: 137,
+            url: String::new(),
+            mime_type: "video/mp4; codecs=\"avc1.640028\"".into(),
+            quality_label: Some("1080p".into()),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(30),
+            bitrate: Some(2_000_000),
+            has_video: true,
+            has_audio: false,
+            init_range: None,
+            index_range: None,
+            last_modified: Some(1),
+            xtags: None,
+            content_length: Some(500_000),
+        };
+        let mut spool =
+            ClipTrackSpooler::create(fmt, &dest, 138_000, 155_000, 300_000).expect("spool");
+
+        let init = SabrMediaSegment {
+            header: MediaHeader {
+                itag: Some(137),
+                is_init_seg: Some(true),
+                ..Default::default()
+            },
+            data: Bytes::from_static(b"INIT"),
+        };
+        spool.write_segment(&init, 0).expect("init");
+
+        // Segment starting slightly AFTER clip_start_ms (138_200) must NOT satisfy anchor.
+        let s_after = SabrMediaSegment {
+            header: MediaHeader {
+                itag: Some(137),
+                start_ms: Some(138_200),
+                duration_ms: Some(20_000),
+                sequence_number: Some(29),
+                ..Default::default()
+            },
+            data: Bytes::from_static(b"[AFTER]"),
+        };
+        spool.write_segment(&s_after, 138_200).expect("s_after");
+        assert!(spool.contiguous_clip_span().is_none());
+        assert!(!spool.is_complete());
+
+        // Add an orphan segment separated by a gap before the contiguous clip chain.
+        let s_orphan = SabrMediaSegment {
+            header: MediaHeader {
+                itag: Some(137),
+                start_ms: Some(120_000),
+                duration_ms: Some(5_000),
+                sequence_number: Some(25),
+                ..Default::default()
+            },
+            data: Bytes::from_static(b"[ORPHAN]"),
+        };
+        spool.write_segment(&s_orphan, 120_000).expect("s_orphan");
+
+        // Now add the anchor covering Mark In (133_000..138_200).
+        let s_anchor = SabrMediaSegment {
+            header: MediaHeader {
+                itag: Some(137),
+                start_ms: Some(133_000),
+                duration_ms: Some(5_200),
+                sequence_number: Some(28),
+                ..Default::default()
+            },
+            data: Bytes::from_static(b"[ANCHOR]"),
+        };
+        spool.write_segment(&s_anchor, 133_000).expect("s_anchor");
+        assert!(spool.is_complete());
+
+        spool.finalize().expect("finalize");
+        let assembled = std::fs::read(&dest).expect("read");
+        assert_eq!(&assembled, b"INIT[ANCHOR][AFTER]");
     }
 }

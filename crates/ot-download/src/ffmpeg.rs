@@ -401,8 +401,11 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
 /// 1. Muxes the downloaded SABR clip window into a temp `.mp4`/`.mkv` preserving original
 ///    timestamps (`-copyts -c copy`), which builds a clean keyframe seek index and preserves
 ///    exact sub-millisecond timebases.
-/// 2. Cuts using input-side `-ss <start> -i <window> -t <dur> -c copy -avoid_negative_ts make_zero`,
-///    so frame 0 is guaranteed to be a clean IDR keyframe aligned with audio at `0:00` (zero stutter).
+/// 2. Cuts using `-seek_timestamp 1 -ss <start> -to <end> -i <window> -c copy -avoid_negative_ts make_zero`.
+///    Passing `-seek_timestamp 1` is critical: SABR clip windows begin at non-zero timestamps
+///    (e.g. `120s`), and without it FFmpeg adds `start_time + ss`, seeking past the clip window.
+///    With it, frame 0 is guaranteed to be the exact IDR keyframe at/before Mark In, aligned
+///    with audio at `0:00`, and both streams end cleanly together at Mark Out.
 #[allow(clippy::too_many_arguments)]
 pub async fn mux_video_and_audio(
     ffmpeg_bin: &Path,
@@ -464,17 +467,25 @@ pub async fn mux_video_and_audio(
             }
         }
 
-        // Step B: StreamCut-style input-side keyframe seek (-ss BEFORE -i) + -t duration + -c copy.
-        let clip_dur = c.duration_seconds().max(1);
+        // Step B: StreamCut-style input-side absolute keyframe seek (-seek_timestamp 1 -ss -to BEFORE -i).
+        // `-seek_timestamp 1` ensures FFmpeg interprets `-ss`/`-to` against the preserved original
+        // video timeline (not relative to `tmp_window`'s non-zero `start_time`).
         let mut cut_cmd = Command::new(ffmpeg_bin);
         cut_cmd
-            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-seek_timestamp",
+                "1",
+            ])
             .arg("-ss")
             .arg(c.start_seconds.to_string())
+            .arg("-to")
+            .arg(c.end_seconds.to_string())
             .arg("-i")
             .arg(&tmp_window)
-            .arg("-t")
-            .arg(clip_dur.to_string())
             .args([
                 "-map",
                 "0:v:0",
@@ -598,16 +609,22 @@ pub async fn clip_single_stream(
     std::fs::create_dir_all(parent)?;
     let tmp_output = parent.join(format!(".opentube_clip_{}.{ext}", uuid::Uuid::new_v4()));
 
-    let clip_dur = clip.duration_seconds().max(1);
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
-        .arg("-ss")
-        .arg(clip.start_seconds.to_string())
-        .arg("-i")
-        .arg(input_path)
-        .arg("-t")
-        .arg(clip_dur.to_string())
-        .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    cmd.args([
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-seek_timestamp",
+        "1",
+    ])
+    .arg("-ss")
+    .arg(clip.start_seconds.to_string())
+    .arg("-to")
+    .arg(clip.end_seconds.to_string())
+    .arg("-i")
+    .arg(input_path)
+    .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
 
     if !title.trim().is_empty() {
         cmd.arg("-metadata").arg(format!("title={}", title.trim()));
