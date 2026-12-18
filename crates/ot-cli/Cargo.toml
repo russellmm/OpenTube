@@ -7,10 +7,13 @@ license.workspace = true
 [dependencies]
 ot-account.workspace = true
 ot-domain.workspace = true
+ot-download.workspace = true
 ot-innertube.workspace = true
 ot-sabr.workspace = true
 ot-sponsorblock.workspace = true
 ot-storage.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

@@ -127,12 +127,257 @@ pub fn read_profile_cookies(browser: &Path, profile_dir: &Path) -> Result<Vec<Ac
     result
 }
 
+/// Interactive headless Chromium page session over a private `--remote-debugging-pipe`.
+///
+/// Used by `ot-cli` to execute origin-scoped JavaScript (such as YouTube's BotGuard `ytAtN`
+/// PO-token attestation and `player_es6` `n`-sig deciphering) without opening any TCP port.
+pub struct CdpPageSession {
+    process: platform::CdpProcess,
+    rx: mpsc::Receiver<Result<Value>>,
+    session_id: String,
+    next_id: u64,
+}
+
+impl CdpPageSession {
+    /// Launches `browser` headless with `profile_dir`, applies `user_agent` (if provided) before
+    /// navigating to `url`, and waits for the page to finish loading.
+    pub fn open(
+        browser: &Path,
+        profile_dir: &Path,
+        url: &str,
+        user_agent: Option<&str>,
+    ) -> Result<Self> {
+        let mut extra_args: Vec<String> = vec![
+            "--disable-blink-features=AutomationControlled".into(),
+            "--window-position=-32000,-32000".into(),
+            "--window-size=800,600".into(),
+        ];
+        if let Some(ua) = user_agent {
+            extra_args.push(format!("--user-agent={ua}"));
+        }
+        #[cfg(windows)]
+        let headless_flag: Option<&str> = None;
+        #[cfg(not(windows))]
+        let headless_flag: Option<&str> =
+            if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none()
+            {
+                Some("--headless=new")
+            } else {
+                None
+            };
+        let mut process = platform::spawn_cdp_pipe_browser_with_args(
+            browser,
+            profile_dir,
+            headless_flag,
+            &extra_args,
+        )?;
+        let (tx, rx) = mpsc::channel::<Result<Value>>();
+        let mut reader_file = process
+            .from_browser
+            .take()
+            .ok_or_else(|| AccountError::CdpPipe("Missing CDP reader pipe".into()))?;
+
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut acc = Vec::new();
+            loop {
+                match reader_file.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        acc.extend_from_slice(&buf[..n]);
+                        while let Some(pos) = acc.iter().position(|&b| b == 0) {
+                            let raw: Vec<u8> = acc.drain(..pos).collect();
+                            acc.drain(..1);
+                            if raw.is_empty() {
+                                continue;
+                            }
+                            if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
+                                if tx.send(Ok(val)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(AccountError::CdpPipe(format!("Pipe read failed: {e}"))));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut next_id = 1u64;
+        let session_id = {
+            let writer = process
+                .to_browser
+                .as_mut()
+                .ok_or_else(|| AccountError::CdpPipe("Missing CDP writer pipe".into()))?;
+
+            let id_create = next_id;
+            next_id += 1;
+            send_cdp_command_with_session(
+                writer,
+                id_create,
+                None,
+                "Target.createTarget",
+                json!({ "url": "about:blank" }),
+            )?;
+            let created = wait_for_reply(&rx, id_create, CDP_TIMEOUT)?;
+            let target_id = created
+                .get("targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AccountError::CdpPipe("Target.createTarget missing targetId".into()))?
+                .to_string();
+
+            let id_attach = next_id;
+            next_id += 1;
+            send_cdp_command_with_session(
+                writer,
+                id_attach,
+                None,
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+            )?;
+            let attached = wait_for_reply(&rx, id_attach, CDP_TIMEOUT)?;
+            let sid = attached
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| AccountError::CdpPipe("Target.attachToTarget missing sessionId".into()))?
+                .to_string();
+
+            if let Some(ua) = user_agent {
+                let id_ua = next_id;
+                next_id += 1;
+                send_cdp_command_with_session(
+                    writer,
+                    id_ua,
+                    Some(&sid),
+                    "Emulation.setUserAgentOverride",
+                    json!({ "userAgent": ua }),
+                )?;
+                let _ = wait_for_reply(&rx, id_ua, CDP_TIMEOUT);
+            }
+
+            if url != "about:blank" {
+                let id_nav = next_id;
+                next_id += 1;
+                send_cdp_command_with_session(
+                    writer,
+                    id_nav,
+                    Some(&sid),
+                    "Page.navigate",
+                    json!({ "url": url }),
+                )?;
+                let _ = wait_for_reply(&rx, id_nav, CDP_TIMEOUT)?;
+            }
+
+            sid
+        };
+
+        let mut page = Self {
+            process,
+            rx,
+            session_id,
+            next_id,
+        };
+
+        // Wait until the target URL has finished loading (document.readyState === 'complete').
+        let want_non_blank = url != "about:blank";
+        let deadline = Instant::now() + CDP_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Ok(state_json) = page.eval_string(
+                "JSON.stringify({ ready: document.readyState, href: location.href })",
+                Duration::from_secs(3),
+            ) {
+                if let Ok(val) = serde_json::from_str::<Value>(&state_json) {
+                    let ready = val.get("ready").and_then(Value::as_str).unwrap_or("");
+                    let href = val.get("href").and_then(Value::as_str).unwrap_or("");
+                    if (ready == "complete" || ready == "interactive")
+                        && (!want_non_blank || href != "about:blank")
+                    {
+                        return Ok(page);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        Err(AccountError::CdpPipe(format!(
+            "Timed out waiting for headless browser to load {url}"
+        )))
+    }
+
+    /// Evaluates a JavaScript expression (awaiting any returned Promise) and returns its string value.
+    pub fn eval_string(&mut self, expression: &str, timeout: Duration) -> Result<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let writer = self
+            .process
+            .to_browser
+            .as_mut()
+            .ok_or_else(|| AccountError::CdpPipe("CDP writer pipe already closed".into()))?;
+        send_cdp_command_with_session(
+            writer,
+            id,
+            Some(&self.session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        )?;
+        let reply = wait_for_reply(&self.rx, id, timeout)?;
+        if let Some(exc) = reply.get("exceptionDetails") {
+            let desc = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.pointer("/exception/value"))
+                .or_else(|| exc.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JavaScript evaluation threw an exception");
+            return Err(AccountError::CdpPipe(desc.to_string()));
+        }
+        let val = reply
+            .pointer("/result/value")
+            .ok_or_else(|| AccountError::CdpPipe("Runtime.evaluate returned no value".into()))?;
+        match val {
+            Value::String(s) => Ok(s.clone()),
+            other => Ok(other.to_string()),
+        }
+    }
+}
+
+impl Drop for CdpPageSession {
+    fn drop(&mut self) {
+        if let Some(writer) = self.process.to_browser.as_mut() {
+            let id = self.next_id;
+            self.next_id += 1;
+            let _ = send_cdp_command_with_session(writer, id, None, "Browser.close", json!({}));
+        }
+        self.process.to_browser.take();
+        self.process.wait_or_kill(EXIT_TIMEOUT);
+    }
+}
+
 fn send_cdp_command(writer: &mut File, id: u64, method: &str, params: Value) -> Result<()> {
-    let mut payload = serde_json::to_vec(&json!({
-        "id": id,
-        "method": method,
-        "params": params,
-    }))?;
+    send_cdp_command_with_session(writer, id, None, method, params)
+}
+
+fn send_cdp_command_with_session(
+    writer: &mut File,
+    id: u64,
+    session_id: Option<&str>,
+    method: &str,
+    params: Value,
+) -> Result<()> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".into(), json!(id));
+    obj.insert("method".into(), json!(method));
+    obj.insert("params".into(), params);
+    if let Some(sid) = session_id {
+        obj.insert("sessionId".into(), json!(sid));
+    }
+    let mut payload = serde_json::to_vec(&Value::Object(obj))?;
     payload.push(0);
     writer
         .write_all(&payload)
@@ -212,6 +457,9 @@ mod platform {
         pub from_browser: Option<File>,
     }
 
+    // SAFETY: `process_handle` is an exclusively owned Win32 process HANDLE and is safe to move across threads.
+    unsafe impl Send for CdpProcess {}
+
     impl CdpProcess {
         pub fn wait_or_kill(&mut self, timeout: Duration) {
             if self.process_handle.is_null() {
@@ -240,6 +488,15 @@ mod platform {
     }
 
     pub fn spawn_cdp_pipe_browser(browser: &Path, profile_dir: &Path) -> Result<CdpProcess> {
+        spawn_cdp_pipe_browser_with_args(browser, profile_dir, Some("--headless"), &[])
+    }
+
+    pub fn spawn_cdp_pipe_browser_with_args(
+        browser: &Path,
+        profile_dir: &Path,
+        headless_flag: Option<&str>,
+        extra_args: &[String],
+    ) -> Result<CdpProcess> {
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: ptr::null_mut(),
@@ -301,15 +558,15 @@ mod platform {
         let mut user_data_arg = String::from("--user-data-dir=");
         user_data_arg.push_str(&profile_dir.to_string_lossy());
 
-        let args = [
-            browser.to_string_lossy().into_owned(),
-            user_data_arg,
-            "--headless".to_string(),
-            "--remote-debugging-pipe".to_string(),
-            "--no-first-run".to_string(),
-            "--no-default-browser-check".to_string(),
-            "about:blank".to_string(),
-        ];
+        let mut args = vec![browser.to_string_lossy().into_owned(), user_data_arg];
+        if let Some(hf) = headless_flag {
+            args.push(hf.to_string());
+        }
+        args.push("--remote-debugging-pipe".to_string());
+        args.push("--no-first-run".to_string());
+        args.push("--no-default-browser-check".to_string());
+        args.extend(extra_args.iter().cloned());
+        args.push("about:blank".to_string());
 
         let cmdline = format_windows_cmdline(&args);
         let mut cmdline_w: Vec<u16> = OsStr::new(&cmdline).encode_wide().chain(Some(0)).collect();
@@ -469,6 +726,15 @@ mod platform {
     }
 
     pub fn spawn_cdp_pipe_browser(browser: &Path, profile_dir: &Path) -> Result<CdpProcess> {
+        spawn_cdp_pipe_browser_with_args(browser, profile_dir, Some("--headless"), &[])
+    }
+
+    pub fn spawn_cdp_pipe_browser_with_args(
+        browser: &Path,
+        profile_dir: &Path,
+        headless_flag: Option<&str>,
+        extra_args: &[String],
+    ) -> Result<CdpProcess> {
         let mut to_child = [-1 as RawFd; 2];
         let mut from_child = [-1 as RawFd; 2];
 
@@ -499,12 +765,17 @@ mod platform {
         user_data_arg.push(profile_dir.as_os_str());
 
         let mut cmd = Command::new(browser);
-        cmd.arg(user_data_arg)
-            .arg("--headless")
-            .arg("--remote-debugging-pipe")
+        cmd.arg(user_data_arg);
+        if let Some(hf) = headless_flag {
+            cmd.arg(hf);
+        }
+        cmd.arg("--remote-debugging-pipe")
             .arg("--no-first-run")
-            .arg("--no-default-browser-check")
-            .arg("about:blank")
+            .arg("--no-default-browser-check");
+        for extra in extra_args {
+            cmd.arg(extra);
+        }
+        cmd.arg("about:blank")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

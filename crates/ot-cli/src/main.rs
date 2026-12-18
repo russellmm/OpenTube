@@ -1,5 +1,7 @@
 //! Headless diagnostic & verification CLI for OpenTube core crates.
 
+mod download;
+
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,6 +32,8 @@ async fn main() -> ExitCode {
         "rss" => handle_rss(&args[1..]).await,
         "channel" => handle_channel(&args[1..]).await,
         "watch" => handle_watch(&args[1..]).await,
+        "download" => download::handle_download_or_clip(&args[1..], false).await,
+        "clip" => download::handle_download_or_clip(&args[1..], true).await,
         "sponsorblock" => handle_sponsorblock(&args[1..]).await,
         other => Err(format!("Unknown command: {other}")),
     };
@@ -65,11 +69,13 @@ Usage:
   ot-cli rss <channel-id>
   ot-cli channel <channel-id-or-handle> [--sort newest|popular|oldest] [--data-dir <dir>]
   ot-cli watch <video-id> [--data-dir <dir>]
+  ot-cli download <video-id-or-url> [--quality 1080p|2160p|720p|best|mp3] [--bitrate 192] [--out <file>] [--dir <dir>] [--ffmpeg <path>] [--list-formats] [--data-dir <dir>]
+  ot-cli clip <video-id-or-url> --in <time> --out-time <time> [--quality 1080p|2160p|720p|best|mp3] [--bitrate 192] [--out <file>] [--dir <dir>] [--ffmpeg <path>] [--data-dir <dir>]
   ot-cli sponsorblock <video-id>"
     );
 }
 
-fn default_data_dir() -> PathBuf {
+pub(crate) fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -88,7 +94,7 @@ fn default_data_dir() -> PathBuf {
     PathBuf::from(".opentube-data")
 }
 
-fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+pub(crate) fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find_map(|w| {
         if w[0] == flag {
             Some(w[1].clone())
@@ -98,7 +104,7 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
     })
 }
 
-fn load_creds(args: &[String]) -> AccountCredentials {
+pub(crate) fn load_creds(args: &[String]) -> AccountCredentials {
     let data_dir = parse_flag_value(args, "--data-dir")
         .map(PathBuf::from)
         .unwrap_or_else(default_data_dir);
