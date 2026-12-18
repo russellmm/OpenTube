@@ -10,6 +10,7 @@ use ot_domain::AccountCookie;
 
 use crate::error::Result;
 
+#[cfg(windows)]
 const COOKIES_FILENAME: &str = "account-cookies.bin";
 
 /// Saves `cookies` using OS-native encryption. Refuses plaintext writes.

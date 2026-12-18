@@ -2,6 +2,7 @@
 //! authenticated localhost media proxy for OpenTube's video player.
 
 pub mod dash;
+pub mod downloader;
 pub mod error;
 pub mod protos;
 pub mod proxy;
@@ -9,6 +10,9 @@ pub mod sabr_stream;
 pub mod ump;
 
 pub use dash::{build_dash_mpd, build_dash_mpd_with_options};
+pub use downloader::{
+    download_direct_url_to_file, download_sabr_tracks, DownloadProgressTick, SabrDownloadSpec,
+};
 pub use error::{Result, SabrError};
 pub use proxy::{MediaProxyServer, RegisteredSession};
 pub use sabr_stream::{decode_base64_flex, SabrSessionConfig};

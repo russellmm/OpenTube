@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::download::DownloadMode;
 use crate::library::FAVORITES_PLAYLIST_ID;
 
 pub const PLAYBACK_RATE_MIN: f64 = 0.25;
@@ -198,6 +199,14 @@ pub struct AppSettings {
     pub sponsor_block_music_off_topic: SponsorCategorySetting,
     pub sponsor_block_filler: SponsorCategorySetting,
 
+    // --- Downloads ---
+    pub download_mode: DownloadMode,
+    pub download_folder_path: String,
+    /// `0` = VBR Best (`-q:a 0`), otherwise CBR kbps (`128`, `192`, `256`, `320`).
+    pub download_mp3_bitrate: u16,
+    pub download_embed_metadata: bool,
+    pub ffmpeg_path: String,
+
     // --- YouTube Account / Fallback ---
     pub use_youtube_player_fallback: bool,
 
@@ -314,6 +323,13 @@ impl Default for AppSettings {
                 skip: SponsorAction::DoNothing,
             },
 
+            // Downloads
+            download_mode: DownloadMode::DefaultFolder,
+            download_folder_path: String::new(),
+            download_mp3_bitrate: 192,
+            download_embed_metadata: true,
+            ffmpeg_path: String::new(),
+
             // YouTube Account
             use_youtube_player_fallback: false,
 
@@ -343,6 +359,8 @@ impl AppSettings {
     pub fn for_export(&self) -> Self {
         let mut exported = self.clone();
         exported.screenshot_folder_path.clear();
+        exported.download_folder_path.clear();
+        exported.ffmpeg_path.clear();
         exported.window_bounds = None;
         exported
     }

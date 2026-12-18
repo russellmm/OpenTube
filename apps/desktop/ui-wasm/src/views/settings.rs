@@ -5,8 +5,8 @@
 use wasm_bindgen_futures::spawn_local;
 
 use ot_domain::{
-    AppSettings, DefaultViewingMode, LandingPage, ScreenshotMode, SponsorCategorySetting,
-    VideoFormatPreference, VideoViewType, WatchedProgressSavingMode,
+    AppSettings, DefaultViewingMode, DownloadMode, FfmpegStatus, LandingPage, ScreenshotMode,
+    SponsorCategorySetting, VideoFormatPreference, VideoViewType, WatchedProgressSavingMode,
 };
 
 use crate::components::show_shortcuts_modal;
@@ -33,8 +33,23 @@ pub async fn render(store: &AppStore) {
         update_account_pill(&acc);
         store.borrow_mut().account = acc;
     }
+    if let Ok(ff) = tauri_ipc::check_ffmpeg().await {
+        store.borrow_mut().ffmpeg = ff;
+    }
 
     paint_settings(store);
+}
+
+pub fn refresh_ffmpeg_status_if_visible(store: &AppStore, status: &FfmpegStatus) {
+    let is_dl_settings = {
+        let st = store.borrow();
+        st.route == crate::state::Route::Settings && st.settings_tab == "downloads"
+    };
+    if is_dl_settings {
+        if let Some(el) = dom::by_id("settings-ffmpeg-status") {
+            el.set_inner_html(&render_settings_ffmpeg_status(status));
+        }
+    }
 }
 
 fn save_settings_mut<F>(store: &AppStore, mutate: F)
@@ -57,15 +72,21 @@ where
 }
 
 fn paint_settings(store: &AppStore) {
-    let (s, acc, active_tab) = {
+    let (s, acc, ff, active_tab) = {
         let st = store.borrow();
-        (st.settings.clone(), st.account.clone(), st.settings_tab.clone())
+        (
+            st.settings.clone(),
+            st.account.clone(),
+            st.ffmpeg.clone(),
+            st.settings_tab.clone(),
+        )
     };
 
     let tabs = [
         ("general", "General"),
         ("theme", "Theme"),
         ("player", "Player"),
+        ("downloads", "Downloads"),
         ("subscription", "Subscription"),
         ("distraction", "Distraction Free"),
         ("privacy", "Privacy"),
@@ -88,6 +109,7 @@ fn paint_settings(store: &AppStore) {
     let panel_html = match active_tab.as_str() {
         "theme" => render_theme_panel(&s),
         "player" => render_player_panel(&s),
+        "downloads" => render_downloads_panel(&s, &ff),
         "subscription" => render_subscription_panel(&s),
         "distraction" => render_distraction_panel(&s),
         "privacy" => render_privacy_panel(&s),
@@ -123,6 +145,7 @@ fn paint_settings(store: &AppStore) {
     match active_tab.as_str() {
         "theme" => bind_theme_panel(store),
         "player" => bind_player_panel(store),
+        "downloads" => bind_downloads_panel(store),
         "subscription" => bind_subscription_panel(store),
         "distraction" => bind_distraction_panel(store),
         "privacy" => bind_privacy_panel(store),
@@ -1264,19 +1287,246 @@ fn bind_data_panel(store: &AppStore) {
 }
 
 // =============================================================================
+// Downloads & FFmpeg Settings
+// =============================================================================
+
+fn render_settings_ffmpeg_status(ff: &FfmpegStatus) -> String {
+    if ff.available {
+        let src = match ff.source.as_str() {
+            "system" => "System PATH",
+            "app" => "Included with OpenTube",
+            "custom" => "Custom path",
+            _ => "Detected",
+        };
+        let path_txt = ff.path.as_deref().unwrap_or("");
+        let ver_txt = ff.version.as_deref().unwrap_or("");
+        format!(
+            r#"<div class="ffmpeg-pill ffmpeg-ok">✓ FFmpeg detected ({src})</div>
+<div class="video-meta" style="margin-top:6px">Path: <code>{path}</code></div>
+<div class="video-meta">{ver}</div>"#,
+            path = escape_html(path_txt),
+            ver = escape_html(ver_txt),
+        )
+    } else if ff.installing {
+        let msg = ff
+            .install_progress
+            .as_deref()
+            .unwrap_or("Downloading FFmpeg...");
+        format!(
+            r#"<div class="ffmpeg-banner ffmpeg-installing">⏳ {}</div>"#,
+            escape_html(msg)
+        )
+    } else {
+        r#"<div class="ffmpeg-banner ffmpeg-missing">FFmpeg not found on your system. Click <strong>Download &amp; Include FFmpeg</strong> below to install it for OpenTube.</div>"#.to_string()
+    }
+}
+
+fn render_downloads_panel(s: &AppSettings, ff: &FfmpegStatus) -> String {
+    let bitrate_opts: String = [
+        (0u16, "Best VBR (~245 kbps)"),
+        (320, "320 kbps (CBR)"),
+        (256, "256 kbps (CBR)"),
+        (192, "192 kbps (Recommended)"),
+        (128, "128 kbps (Compact)"),
+    ]
+    .iter()
+    .map(|(kbps, lbl)| {
+        format!(
+            "<option value=\"{kbps}\" {}>{lbl}</option>",
+            sel_eq(s.download_mp3_bitrate == *kbps)
+        )
+    })
+    .collect();
+
+    let ff_status_html = render_settings_ffmpeg_status(ff);
+
+    format!(
+        r#"<section class="card">
+  <h2>Video &amp; MP3 Downloads</h2>
+  <p class="video-meta" style="margin-top:0">Videos are muxed losslessly into <strong>MP4</strong> or <strong>MKV</strong> (stream copy, never re-encoded). Audio-only downloads convert to <strong>MP3</strong> with ID3 tags and album art.</p>
+  <div class="setting-row">
+    <label for="sel-dl-mode">Save Location Behavior</label>
+    <select id="sel-dl-mode">
+      <option value="default_folder" {m_def}>Save automatically to Default Folder</option>
+      <option value="prompt_folder" {m_ask}>Always prompt where to save</option>
+    </select>
+  </div>
+  <div class="setting-row">
+    <label for="inp-dl-folder">Default Download Folder (blank = system Downloads)</label>
+    <div class="btn-row">
+      <input id="inp-dl-folder" type="text" value="{dl_folder}" placeholder="System Downloads folder" style="min-width:240px" />
+      <button type="button" id="btn-pick-dl-folder" class="btn">Browse...</button>
+    </div>
+  </div>
+  <div class="setting-row">
+    <label for="sel-set-mp3-bitrate">Default MP3 Quality</label>
+    <select id="sel-set-mp3-bitrate">{bitrate_opts}</select>
+  </div>
+  <div class="setting-row">
+    <label for="chk-set-dl-meta">Embed Title, Artist &amp; Album Art in MP3 files</label>
+    <input id="chk-set-dl-meta" type="checkbox" {embed_chk} />
+  </div>
+</section>
+
+<section class="card">
+  <h2>FFmpeg (Muxing &amp; MP3 Encoder)</h2>
+  <div id="settings-ffmpeg-status" style="margin-bottom:12px">{ff_status_html}</div>
+  <div class="btn-row" style="margin-bottom:14px">
+    <button type="button" id="btn-set-install-ffmpeg" class="btn-primary">⬇ Download &amp; Include FFmpeg</button>
+    <button type="button" id="btn-set-recheck-ffmpeg" class="btn">Re-check FFmpeg</button>
+  </div>
+  <div class="setting-row">
+    <label for="inp-ffmpeg-path">Custom FFmpeg Path (optional, overrides auto-detect)</label>
+    <div class="btn-row">
+      <input id="inp-ffmpeg-path" type="text" value="{ff_path}" placeholder="Auto-detect" style="min-width:240px" />
+      <button type="button" id="btn-pick-ffmpeg" class="btn">Browse...</button>
+    </div>
+  </div>
+</section>"#,
+        m_def = sel_eq(s.download_mode == DownloadMode::DefaultFolder),
+        m_ask = sel_eq(s.download_mode == DownloadMode::PromptFolder),
+        dl_folder = escape_html(&s.download_folder_path),
+        embed_chk = chk(s.download_embed_metadata),
+        ff_path = escape_html(&s.ffmpeg_path),
+    )
+}
+
+fn bind_downloads_panel(store: &AppStore) {
+    let st = store.clone();
+    dom::on_change_id("sel-dl-mode", move |_| {
+        if let Some(sel) = dom::by_id_select("sel-dl-mode") {
+            let mode = match sel.value().as_str() {
+                "prompt_folder" => DownloadMode::PromptFolder,
+                _ => DownloadMode::DefaultFolder,
+            };
+            save_settings_mut(&st, move |s| s.download_mode = mode);
+        }
+    });
+
+    let st = store.clone();
+    dom::on_change_id("inp-dl-folder", move |_| {
+        if let Some(inp) = dom::by_id_input("inp-dl-folder") {
+            let val = inp.value().trim().to_string();
+            save_settings_mut(&st, move |s| s.download_folder_path = val);
+        }
+    });
+
+    let st = store.clone();
+    dom::on_click_id("btn-pick-dl-folder", move |_| {
+        let st_in = st.clone();
+        spawn_local(async move {
+            if let Ok(Some(folder)) = tauri_ipc::pick_download_folder_dialog().await {
+                if let Some(inp) = dom::by_id_input("inp-dl-folder") {
+                    inp.set_value(&folder);
+                }
+                save_settings_mut(&st_in, move |s| s.download_folder_path = folder);
+            }
+        });
+    });
+
+    let st = store.clone();
+    dom::on_change_id("sel-set-mp3-bitrate", move |_| {
+        if let Some(sel) = dom::by_id_select("sel-set-mp3-bitrate") {
+            if let Ok(kbps) = sel.value().parse::<u16>() {
+                save_settings_mut(&st, move |s| s.download_mp3_bitrate = kbps);
+            }
+        }
+    });
+
+    bind_checkbox(store, "chk-set-dl-meta", |s, v| {
+        s.download_embed_metadata = v;
+    });
+
+    let st = store.clone();
+    dom::on_change_id("inp-ffmpeg-path", move |_| {
+        if let Some(inp) = dom::by_id_input("inp-ffmpeg-path") {
+            let val = inp.value().trim().to_string();
+            let st_in = st.clone();
+            spawn_local(async move {
+                let mut next = st_in.borrow().settings.clone();
+                next.ffmpeg_path = val;
+                if let Ok(saved) = tauri_ipc::save_settings(&next).await {
+                    st_in.borrow_mut().settings = saved;
+                    if let Ok(ff) = tauri_ipc::check_ffmpeg().await {
+                        st_in.borrow_mut().ffmpeg = ff.clone();
+                        refresh_ffmpeg_status_if_visible(&st_in, &ff);
+                    }
+                    dom::toast("FFmpeg path updated.");
+                }
+            });
+        }
+    });
+
+    let st = store.clone();
+    dom::on_click_id("btn-pick-ffmpeg", move |_| {
+        let st_in = st.clone();
+        spawn_local(async move {
+            if let Ok(Some(path)) = tauri_ipc::pick_ffmpeg_binary_dialog().await {
+                if let Some(inp) = dom::by_id_input("inp-ffmpeg-path") {
+                    inp.set_value(&path);
+                }
+                let mut next = st_in.borrow().settings.clone();
+                next.ffmpeg_path = path;
+                if let Ok(saved) = tauri_ipc::save_settings(&next).await {
+                    st_in.borrow_mut().settings = saved;
+                    if let Ok(ff) = tauri_ipc::check_ffmpeg().await {
+                        st_in.borrow_mut().ffmpeg = ff.clone();
+                        refresh_ffmpeg_status_if_visible(&st_in, &ff);
+                    }
+                }
+            }
+        });
+    });
+
+    let st = store.clone();
+    dom::on_click_id("btn-set-recheck-ffmpeg", move |_| {
+        let st_in = st.clone();
+        spawn_local(async move {
+            if let Ok(ff) = tauri_ipc::check_ffmpeg().await {
+                st_in.borrow_mut().ffmpeg = ff.clone();
+                refresh_ffmpeg_status_if_visible(&st_in, &ff);
+                dom::toast(if ff.available {
+                    "FFmpeg detected and ready."
+                } else {
+                    "FFmpeg not found."
+                });
+            }
+        });
+    });
+
+    let st = store.clone();
+    dom::on_click_id("btn-set-install-ffmpeg", move |_| {
+        let st_in = st.clone();
+        spawn_local(async move {
+            dom::toast("Downloading FFmpeg for OpenTube...");
+            match tauri_ipc::install_ffmpeg().await {
+                Ok(ff) => {
+                    st_in.borrow_mut().ffmpeg = ff.clone();
+                    refresh_ffmpeg_status_if_visible(&st_in, &ff);
+                    dom::toast("FFmpeg installed and ready!");
+                }
+                Err(e) => dom::toast(&format!("FFmpeg install failed: {e}")),
+            }
+        });
+    });
+}
+
+// =============================================================================
 // 10. About
 // =============================================================================
 
 fn render_about_panel() -> String {
-    r#"<section class="card">
+    format!(
+        r#"<section class="card">
   <h2>About OpenTube</h2>
-  <p><strong>OpenTube v0.1.0</strong> — Clean-room Rust desktop YouTube client built with Tauri v2, pure-Rust workspace crates, SQLite WAL storage, and a Rust WebAssembly (<code>ot-ui-wasm</code>) frontend.</p>
+  <p><strong>OpenTube v{ver}</strong> — Clean-room Rust desktop YouTube client built with Tauri v2, pure-Rust workspace crates, SQLite WAL storage, and a Rust WebAssembly (<code>ot-ui-wasm</code>) frontend.</p>
   <p class="video-meta">Dual-licensed under MIT OR Apache-2.0. Vendored Shaka Player is licensed under Apache-2.0.</p>
   <div class="btn-row">
     <button type="button" id="btn-about-shortcuts" class="btn">Keyboard Shortcuts (?)</button>
   </div>
-</section>"#
-        .to_string()
+</section>"#,
+        ver = env!("CARGO_PKG_VERSION")
+    )
 }
 
 fn bind_about_panel() {

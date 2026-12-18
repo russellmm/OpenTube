@@ -29,6 +29,11 @@ use crate::sabr_stream::{parse_http_range, SabrSessionConfig, SabrSessionState};
 #[derive(Debug, Clone)]
 pub struct RegisteredSession {
     pub video_id: String,
+    pub title: String,
+    pub author: String,
+    pub thumbnail_url: Option<String>,
+    pub is_live: bool,
+    pub is_upcoming: bool,
     pub duration_seconds: i64,
     pub formats: Vec<StreamFormat>,
     pub captions: Vec<CaptionTrack>,
@@ -148,6 +153,15 @@ impl MediaProxyServer {
 
     pub async fn remove_session(&self, session_id: &str) {
         self.state.sessions.write().await.remove(session_id);
+    }
+
+    pub async fn get_session(&self, session_id: &str) -> Option<RegisteredSession> {
+        self.state
+            .sessions
+            .read()
+            .await
+            .get(session_id)
+            .map(|s| s.meta.clone())
     }
 
     pub fn stream_url(&self, session_id: &str, itag: u32) -> String {
@@ -464,6 +478,11 @@ mod tests {
         let (_sid, manifest_url) = server
             .register_session(RegisteredSession {
                 video_id: "dQw4w9WgXcQ".into(),
+                title: "Test Video".into(),
+                author: "Test Channel".into(),
+                thumbnail_url: None,
+                is_live: false,
+                is_upcoming: false,
                 duration_seconds: 212,
                 formats: vec![StreamFormat {
                     itag: 248,

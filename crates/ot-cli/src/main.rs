@@ -482,6 +482,11 @@ async fn handle_watch(args: &[String]) -> Result<(), String> {
     let (_sid, manifest_url) = proxy
         .register_session(RegisteredSession {
             video_id: payload.details.video_id.clone(),
+            title: payload.details.title.clone(),
+            author: payload.details.author.clone(),
+            thumbnail_url: payload.details.thumbnail_url.clone(),
+            is_live: payload.details.is_live,
+            is_upcoming: payload.details.is_upcoming,
             duration_seconds: payload.details.length_seconds,
             formats: payload.details.formats.clone(),
             captions: payload.details.captions.clone(),

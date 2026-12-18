@@ -9,9 +9,9 @@ use web_sys::{Element, HtmlVideoElement};
 
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, ChannelAbout, ChannelDetails, ChannelHome,
-    ChannelVideoSort, HistoryEntry, PlaylistSummary, PlaylistVideo, SearchFilters,
-    SearchHistoryEntry, SearchResults, SponsorSegment, Subscription, UserPlaylist, VideoDetails,
-    VideoSummary,
+    ChannelVideoSort, DownloadJob, DownloadOptionsResponse, FfmpegStatus, HistoryEntry,
+    PlaylistSummary, PlaylistVideo, SearchFilters, SearchHistoryEntry, SearchResults,
+    SponsorSegment, StartDownloadRequest, Subscription, UserPlaylist, VideoDetails, VideoSummary,
 };
 use ot_ipc::ImportReport;
 
@@ -19,6 +19,9 @@ use ot_ipc::ImportReport;
 extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = invokeTauri)]
     fn js_invoke_tauri(cmd: &str, args: JsValue) -> js_sys::Promise;
+
+    #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = listenTauriEvent)]
+    pub fn bridge_listen_tauri_event(event_name: &str, cb: &Closure<dyn FnMut(JsValue)>);
 
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = mountDash)]
     fn js_mount_dash(
@@ -731,4 +734,86 @@ pub async fn resize_youtube_fallback(x: f64, y: f64, width: f64, height: f64) {
 
 pub async fn close_youtube_fallback() {
     let _ = invoke_unit_no_args("close_youtube_fallback").await;
+}
+
+// --- Downloads & FFmpeg ---
+
+pub async fn check_ffmpeg() -> Result<FfmpegStatus, String> {
+    invoke_no_args("check_ffmpeg").await
+}
+
+pub async fn install_ffmpeg() -> Result<FfmpegStatus, String> {
+    invoke_no_args("install_ffmpeg").await
+}
+
+pub async fn pick_download_folder_dialog() -> Result<Option<String>, String> {
+    invoke_no_args("pick_download_folder_dialog").await
+}
+
+pub async fn pick_ffmpeg_binary_dialog() -> Result<Option<String>, String> {
+    invoke_no_args("pick_ffmpeg_binary_dialog").await
+}
+
+pub async fn get_download_options(
+    video_id: &str,
+    session_id: Option<&str>,
+) -> Result<DownloadOptionsResponse, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        video_id: &'a str,
+        session_id: Option<&'a str>,
+    }
+    invoke(
+        "get_download_options",
+        &Args {
+            video_id,
+            session_id,
+        },
+    )
+    .await
+}
+
+pub async fn start_download(
+    request: &StartDownloadRequest,
+) -> Result<Option<DownloadJob>, String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        request: &'a StartDownloadRequest,
+    }
+    invoke("start_download", &Args { request }).await
+}
+
+pub async fn list_downloads() -> Result<Vec<DownloadJob>, String> {
+    invoke_no_args("list_downloads").await
+}
+
+pub async fn cancel_download(job_id: &str) -> Result<Vec<DownloadJob>, String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        job_id: &'a str,
+    }
+    invoke("cancel_download", &Args { job_id }).await
+}
+
+pub async fn clear_finished_downloads() -> Result<Vec<DownloadJob>, String> {
+    invoke_no_args("clear_finished_downloads").await
+}
+
+pub async fn open_downloaded_path(path: &str, reveal_folder: bool) -> Result<(), String> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Args<'a> {
+        path: &'a str,
+        reveal_folder: bool,
+    }
+    invoke_unit(
+        "open_downloaded_path",
+        &Args {
+            path,
+            reveal_folder,
+        },
+    )
+    .await
 }

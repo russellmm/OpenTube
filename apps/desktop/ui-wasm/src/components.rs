@@ -296,7 +296,8 @@ fn show_video_context_menu(
     };
     let yt_url = format!("https://www.youtube.com/watch?v={video_id}");
     menu.set_inner_html(&format!(
-        r#"<button type="button" class="ctx-item" id="ctx-copy-link">📋 Copy YouTube Link</button>
+        r#"<button type="button" class="ctx-item" id="ctx-download">⬇ Download Video / MP3...</button>
+<button type="button" class="ctx-item" id="ctx-copy-link">📋 Copy YouTube Link</button>
 <button type="button" class="ctx-item" id="ctx-open-browser">🌐 Open in Browser</button>
 <button type="button" class="ctx-item" id="ctx-add-playlist">📑 Add to Playlist...</button>
 {watched_item_html}
@@ -307,6 +308,14 @@ fn show_video_context_menu(
     let _ = style.set_property("left", &format!("{x}px"));
     let _ = style.set_property("top", &format!("{y}px"));
     let _ = menu.class_list().remove_1("hidden");
+
+    let st_dl = store.clone();
+    let vid_dl = video_id.clone();
+    let title_dl = title.clone();
+    dom::on_click_id("ctx-download", move |_| {
+        hide_context_menu();
+        crate::views::downloads::show_download_modal(&st_dl, vid_dl.clone(), None, title_dl.clone());
+    });
 
     let url_copy = yt_url.clone();
     dom::on_click_id("ctx-copy-link", move |_| {

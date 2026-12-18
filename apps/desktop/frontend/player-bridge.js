@@ -196,8 +196,19 @@
     return window.__TAURI__.core.invoke(cmd, args || {});
   }
 
+  function listenTauriEvent(eventName, cb) {
+    if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+      window.__TAURI__.event
+        .listen(eventName, (ev) => {
+          if (typeof cb === "function") cb(ev.payload);
+        })
+        .catch((err) => console.warn("Event listen failed:", eventName, err));
+    }
+  }
+
   window.otBridge = {
     invokeTauri,
+    listenTauriEvent,
     mountDash,
     destroyPlayer,
     selectDashQuality,

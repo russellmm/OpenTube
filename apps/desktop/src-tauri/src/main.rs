@@ -2,6 +2,7 @@
 
 mod botguard;
 mod commands;
+mod downloads;
 mod power;
 mod state;
 mod tray;
@@ -257,6 +258,16 @@ fn main() {
             commands::open_youtube_fallback,
             commands::resize_youtube_fallback,
             commands::close_youtube_fallback,
+            commands::check_ffmpeg,
+            commands::install_ffmpeg,
+            commands::pick_download_folder_dialog,
+            commands::pick_ffmpeg_binary_dialog,
+            commands::get_download_options,
+            commands::start_download,
+            commands::list_downloads,
+            commands::cancel_download,
+            commands::clear_finished_downloads,
+            commands::open_downloaded_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running OpenTube");

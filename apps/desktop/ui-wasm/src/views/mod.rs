@@ -1,6 +1,7 @@
 //! Router and view dispatch for OpenTube's Rust WASM frontend.
 
 pub mod channels;
+pub mod downloads;
 pub mod history;
 pub mod playlists;
 pub mod search;
@@ -90,6 +91,7 @@ fn navigate_internal(store: &AppStore, target: Route, push_history: bool) {
             Route::Playlists => playlists::render_local_playlists(&st_clone).await,
             Route::RemotePlaylist(id) => playlists::render_remote_playlist(&st_clone, id).await,
             Route::History => history::render(&st_clone).await,
+            Route::Downloads => downloads::render(&st_clone).await,
             Route::Settings => settings::render(&st_clone).await,
             Route::Search(q) => search::render(&st_clone, q).await,
             Route::Channel { id_or_handle, sort } => {

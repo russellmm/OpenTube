@@ -8,8 +8,8 @@ use wasm_bindgen::JsCast;
 
 use ot_domain::{
     AccountStatus, AppSettings, ChannelAbout, ChannelDetails, ChannelHome, ChannelTab,
-    ChannelVideoSort, HistoryEntry, LandingPage, SearchFilters, SearchResults, Subscription,
-    UserPlaylist, VideoSummary,
+    ChannelVideoSort, DownloadJob, FfmpegStatus, HistoryEntry, LandingPage, SearchFilters,
+    SearchResults, Subscription, UserPlaylist, VideoSummary,
 };
 
 use crate::dom;
@@ -23,6 +23,7 @@ pub enum Route {
     Playlists,
     RemotePlaylist(String),
     History,
+    Downloads,
     Settings,
     Search(String),
     Channel {
@@ -42,6 +43,7 @@ impl Route {
             Route::Channels => "channels",
             Route::Playlists | Route::RemotePlaylist(_) => "playlists",
             Route::History => "history",
+            Route::Downloads => "downloads",
             Route::Settings => "settings",
             Route::Search(_) => "search",
             Route::Channel { .. } => "channel",
@@ -90,6 +92,8 @@ pub struct AppState {
     pub skipped_segments: HashSet<String>,
     pub last_progress_save: f64,
     pub settings_tab: String,
+    pub downloads: Vec<DownloadJob>,
+    pub ffmpeg: FfmpegStatus,
     pub nav_generation: u64,
 }
 
@@ -129,6 +133,8 @@ impl Default for AppState {
             skipped_segments: HashSet::new(),
             last_progress_save: 0.0,
             settings_tab: "general".to_string(),
+            downloads: Vec::new(),
+            ffmpeg: FfmpegStatus::default(),
             nav_generation: 0,
         }
     }
@@ -153,6 +159,28 @@ pub fn mark_video_watched(store: &AppStore, video_id: &str, progress: f64) {
     let entry = st.watched_videos.entry(video_id.to_string()).or_insert(0.0);
     if progress > *entry {
         *entry = progress;
+    }
+}
+
+pub fn upsert_download_job(store: &AppStore, job: DownloadJob) {
+    let mut st = store.borrow_mut();
+    if let Some(existing) = st.downloads.iter_mut().find(|j| j.id == job.id) {
+        *existing = job;
+    } else {
+        st.downloads.insert(0, job);
+    }
+    update_downloads_badge(&st.downloads);
+}
+
+pub fn update_downloads_badge(jobs: &[DownloadJob]) {
+    let active_count = jobs.iter().filter(|j| j.status.is_active()).count();
+    if let Some(badge) = dom::by_id("downloads-badge") {
+        if active_count > 0 {
+            badge.set_text_content(Some(&active_count.to_string()));
+            let _ = badge.class_list().remove_1("hidden");
+        } else {
+            let _ = badge.class_list().add_1("hidden");
+        }
     }
 }
 

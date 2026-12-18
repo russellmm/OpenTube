@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ot_account::AccountManager;
 use ot_domain::WindowBounds;
@@ -8,6 +8,7 @@ use ot_sabr::MediaProxyServer;
 use ot_storage::OpenTubeStore;
 
 use crate::botguard::BotGuardMinter;
+use crate::downloads::DownloadManager;
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -16,6 +17,7 @@ pub struct AppState {
     pub innertube: InnerTubeClient,
     pub proxy: MediaProxyServer,
     pub botguard: BotGuardMinter,
+    pub downloads: Arc<DownloadManager>,
     pub last_normal_bounds: Mutex<Option<WindowBounds>>,
 }
 
@@ -29,6 +31,7 @@ impl AppState {
         let innertube = InnerTubeClient::new().map_err(|e| e.to_string())?;
         let proxy = MediaProxyServer::start().await.map_err(|e| e.to_string())?;
         let botguard = BotGuardMinter::new();
+        let downloads = Arc::new(DownloadManager::new()?);
 
         Ok(Self {
             data_dir,
@@ -37,6 +40,7 @@ impl AppState {
             innertube,
             proxy,
             botguard,
+            downloads,
             last_normal_bounds: Mutex::new(initial_bounds),
         })
     }

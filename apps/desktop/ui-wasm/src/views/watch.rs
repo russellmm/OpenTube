@@ -319,6 +319,12 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         )
     };
 
+    let download_disabled = if watch.details.is_live || is_upcoming_premiere {
+        " disabled title=\"Live streams and upcoming premieres cannot be downloaded\""
+    } else {
+        " title=\"Download video (MP4/MKV) or audio only (MP3)\""
+    };
+
     let main = dom::main_el();
     main.set_inner_html(&format!(
         r#"<div id="watch-container" class="{container_cls}">
@@ -339,6 +345,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     </div>
     <div class="toolbar-group">
       <button type="button" id="btn-yt-fallback" class="btn" title="Switch between OpenTube player and YouTube's own player">YouTube Player</button>
+      <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download</button>
       <button type="button" id="btn-add-playlist" class="btn">📑 Save</button>
       <button type="button" id="btn-fav" class="btn">★ Favorite</button>
       <button type="button" id="btn-copy-yt" class="btn">Copy Link</button>
@@ -669,6 +676,19 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
                 .unwrap_or(0);
             toggle_youtube_fallback(&st, enable, cur).await;
         });
+    });
+
+    let st_dl = store.clone();
+    let vid_dl = watch.details.video_id.clone();
+    let sid_dl = watch.session_id.clone();
+    let title_dl = watch.details.title.clone();
+    dom::on_click_id("btn-download-video", move |_| {
+        crate::views::downloads::show_download_modal(
+            &st_dl,
+            vid_dl.clone(),
+            Some(sid_dl.clone()),
+            title_dl.clone(),
+        );
     });
 
     let st_pl = store.clone();

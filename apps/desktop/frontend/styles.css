@@ -1629,3 +1629,252 @@ kbd {
   color: #fff;
   max-width: 600px;
 }
+
+
+/* ============================================================================
+ * Video & MP3 Downloads (Sidebar badge, Modal, Queue Cards, FFmpeg banners)
+ * ============================================================================ */
+
+.nav-badge {
+  margin-left: auto;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sidebar.collapsed .nav-badge {
+  display: none;
+}
+
+.dl-modal-card {
+  width: min(560px, 94vw);
+  max-height: 88vh;
+  overflow-y: auto;
+}
+
+.dl-modal-video-meta {
+  margin-bottom: 10px;
+}
+
+.dl-modal-title {
+  font-weight: 600;
+  font-size: 15px;
+  margin-bottom: 3px;
+}
+
+.dl-mode-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.dl-mode-panel {
+  margin-bottom: 14px;
+}
+
+.dl-opt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.dl-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.dl-opt-row:hover {
+  background: var(--bg-hover);
+}
+
+.dl-opt-row.selected {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+}
+
+.dl-opt-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.dl-opt-size {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-modal-footer {
+  justify-content: flex-end;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.ffmpeg-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ffmpeg-ok {
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  color: #4ade80;
+}
+
+.ffmpeg-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.ffmpeg-missing {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: var(--text);
+}
+
+.ffmpeg-installing {
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.45);
+  color: var(--text);
+}
+
+.downloads-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.dl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.dl-card-title-group {
+  flex: 1;
+  min-width: 200px;
+}
+
+.dl-card-title {
+  font-weight: 600;
+  font-size: 15px;
+  margin-bottom: 4px;
+}
+
+.dl-card-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dl-status-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.dl-badge-queued {
+  background: rgba(156, 163, 175, 0.18);
+  color: var(--text-muted);
+}
+
+.dl-badge-active {
+  background: rgba(59, 130, 246, 0.18);
+  color: #60a5fa;
+}
+
+.dl-badge-done {
+  background: rgba(34, 197, 94, 0.18);
+  color: #4ade80;
+}
+
+.dl-badge-failed {
+  background: rgba(239, 68, 68, 0.18);
+  color: #f87171;
+}
+
+.dl-badge-cancelled {
+  background: rgba(156, 163, 175, 0.18);
+  color: var(--text-muted);
+}
+
+.dl-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--bg);
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+
+.dl-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.15s ease;
+}
+
+.dl-progress-fill.dl-badge-done {
+  background: #22c55e;
+}
+
+.dl-progress-fill.dl-badge-failed {
+  background: #ef4444;
+}
+
+.dl-stats-row {
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-path-text {
+  word-break: break-all;
+  opacity: 0.85;
+}
+
+.dl-error-text {
+  color: #f87171;
+  font-size: 13px;
+}

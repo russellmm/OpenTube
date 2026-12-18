@@ -28,6 +28,7 @@ pub fn start() {
     wire_global_shell(&store);
     wire_search_bar(&store);
     wire_keyboard_shortcuts(&store);
+    wire_download_events(&store);
 
     let st_boot = store.clone();
     spawn_local(async move {
@@ -108,6 +109,7 @@ fn wire_global_shell(store: &AppStore) {
                     "channels" => Route::Channels,
                     "playlists" => Route::Playlists,
                     "history" => Route::History,
+                    "downloads" => Route::Downloads,
                     "settings" => Route::Settings,
                     _ => Route::Subscriptions,
                 };
@@ -137,6 +139,51 @@ fn wire_global_shell(store: &AppStore) {
     });
     let _ = doc.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
     cb.forget();
+}
+
+fn wire_download_events(store: &AppStore) {
+    let st_dl = store.clone();
+    let dl_cb = Closure::<dyn FnMut(JsValue)>::new(move |payload: JsValue| {
+        if let Ok(job) = serde_wasm_bindgen::from_value::<ot_domain::DownloadJob>(payload) {
+            let prev_status = st_dl
+                .borrow()
+                .downloads
+                .iter()
+                .find(|j| j.id == job.id)
+                .map(|j| j.status);
+            let now_status = job.status;
+            let title = job.title.clone();
+            let err_opt = job.error.clone();
+
+            crate::state::upsert_download_job(&st_dl, job);
+            views::downloads::refresh_if_visible(&st_dl);
+
+            if prev_status != Some(now_status) {
+                match now_status {
+                    ot_domain::DownloadStatus::Completed => {
+                        dom::toast(&format!("Download complete: {title}"));
+                    }
+                    ot_domain::DownloadStatus::Failed => {
+                        let msg = err_opt.unwrap_or_else(|| "Unknown error".to_string());
+                        dom::toast(&format!("Download failed ({title}): {msg}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+    tauri_ipc::bridge_listen_tauri_event("download-updated", &dl_cb);
+    dl_cb.forget();
+
+    let st_ff = store.clone();
+    let ff_cb = Closure::<dyn FnMut(JsValue)>::new(move |payload: JsValue| {
+        if let Ok(status) = serde_wasm_bindgen::from_value::<ot_domain::FfmpegStatus>(payload) {
+            views::downloads::handle_ffmpeg_status_update(&st_ff, status.clone());
+            views::settings::refresh_ffmpeg_status_if_visible(&st_ff, &status);
+        }
+    });
+    tauri_ipc::bridge_listen_tauri_event("ffmpeg-status", &ff_cb);
+    ff_cb.forget();
 }
 
 fn wire_search_bar(store: &AppStore) {

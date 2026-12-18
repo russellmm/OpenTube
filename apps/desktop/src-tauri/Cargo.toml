@@ -15,16 +15,19 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 ot-account.workspace = true
 ot-domain.workspace = true
+ot-download.workspace = true
 ot-innertube.workspace = true
 ot-ipc.workspace = true
 ot-sabr.workspace = true
 ot-sponsorblock.workspace = true
 ot-storage.workspace = true
 
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 tauri = { version = "2", features = ["tray-icon", "unstable"] }
 tauri-plugin-dialog = "2"

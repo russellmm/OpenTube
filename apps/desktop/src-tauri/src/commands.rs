@@ -10,9 +10,14 @@ use tauri_plugin_opener::OpenerExt;
 
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
-    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, HistoryEntry, PlaylistVideo,
+    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, DownloadJob, DownloadMode,
+    DownloadOptionsResponse, DownloadTarget, FfmpegStatus, HistoryEntry, PlaylistVideo,
     SearchFilters, SearchHistoryEntry, SearchResults, SponsorAction, SponsorCategory,
-    SponsorSegment, StreamFormat, Subscription, UserPlaylist, VideoDetails, VideoSummary,
+    SponsorSegment, StartDownloadRequest, StreamFormat, Subscription, UserPlaylist, VideoDetails,
+    VideoSummary,
+};
+use ot_download::{
+    build_download_options, default_downloads_dir, resolve_unique_path, suggested_filename,
 };
 use ot_innertube::{AccountCredentials, PlaylistPage};
 use ot_ipc::ImportReport;
@@ -668,6 +673,12 @@ pub async fn prepare_watch(
         .proxy
         .register_session(RegisteredSession {
             video_id: payload.details.video_id.clone(),
+            title: payload.details.title.clone(),
+            author: payload.details.author.clone(),
+            thumbnail_url: payload.details.thumbnail_url.clone(),
+            is_live: payload.details.is_live,
+            is_upcoming: payload.details.is_upcoming
+                || payload.playability_status == "LIVE_STREAM_OFFLINE",
             duration_seconds: payload.details.length_seconds,
             formats: payload.details.formats.clone(),
             captions: payload.details.captions.clone(),
@@ -1324,4 +1335,331 @@ pub async fn resize_youtube_fallback(
 #[tauri::command]
 pub async fn close_youtube_fallback(app: AppHandle) {
     youtube_fallback::close_fallback(&app);
+}
+
+// =============================================================================
+// Video & MP3 Downloads + FFmpeg Management
+// =============================================================================
+
+async fn resolve_or_register_download_session(
+    app: &AppHandle,
+    state: &AppState,
+    video_id: &str,
+    existing_session_id: Option<&str>,
+) -> Result<(String, RegisteredSession), String> {
+    if let Some(sid) = existing_session_id.filter(|s| !s.trim().is_empty()) {
+        if let Some(existing) = state.proxy.get_session(sid).await {
+            if existing.video_id == video_id {
+                return Ok((sid.to_string(), existing));
+            }
+        }
+    }
+
+    let creds = snapshot_creds(state);
+    let mut sabr_config: Option<SabrSessionConfig> = None;
+    let payload = match state
+        .botguard
+        .prepare_web_sabr_session(
+            app,
+            state.data_dir.clone(),
+            &state.innertube,
+            video_id,
+            &creds,
+        )
+        .await
+    {
+        Ok(WebSabrOutcome::Playable(resolved)) => {
+            let ust_bytes = resolved
+                .payload
+                .sabr
+                .as_ref()
+                .and_then(|s| s.ustreamer_config.as_deref())
+                .and_then(decode_base64_flex);
+            sabr_config = Some(SabrSessionConfig {
+                server_abr_streaming_url: resolved.deciphered_sabr_url,
+                ustreamer_config: ust_bytes,
+                po_token: decode_base64_flex(&resolved.po_token),
+                client_version: resolved.client_version,
+                duration_seconds: resolved.payload.details.length_seconds,
+                formats: resolved.payload.details.formats.clone(),
+            });
+            resolved.payload
+        }
+        Ok(WebSabrOutcome::NonPlayable(payload)) => payload,
+        Err(err) => {
+            return Err(format!("Could not prepare video streams for download: {err}"));
+        }
+    };
+
+    let stream_ua = if payload.stream_user_agent.is_empty() {
+        state.innertube.user_agent().to_string()
+    } else {
+        payload.stream_user_agent.clone()
+    };
+
+    let session = RegisteredSession {
+        video_id: payload.details.video_id.clone(),
+        title: payload.details.title.clone(),
+        author: payload.details.author.clone(),
+        thumbnail_url: payload.details.thumbnail_url.clone(),
+        is_live: payload.details.is_live,
+        is_upcoming: payload.details.is_upcoming
+            || payload.playability_status == "LIVE_STREAM_OFFLINE",
+        duration_seconds: payload.details.length_seconds,
+        formats: payload.details.formats.clone(),
+        captions: payload.details.captions.clone(),
+        user_agent: stream_ua,
+        send_browser_headers: payload.send_browser_headers,
+        cookie_header: creds.cookie_header,
+        sabr: sabr_config,
+    };
+    let (session_id, _manifest_url) = state.proxy.register_session(session.clone()).await;
+    Ok((session_id, session))
+}
+
+#[tauri::command]
+pub fn check_ffmpeg(state: State<'_, AppState>) -> Result<FfmpegStatus, String> {
+    let settings = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.load_settings().unwrap_or_default()
+    };
+    Ok(state
+        .downloads
+        .ffmpeg_status(&settings.ffmpeg_path, &state.data_dir))
+}
+
+#[tauri::command]
+pub async fn install_ffmpeg(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FfmpegStatus, String> {
+    state
+        .downloads
+        .install_ffmpeg(app, state.data_dir.clone())
+        .await
+}
+
+#[tauri::command]
+pub async fn pick_download_folder_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .set_title("Select default folder for OpenTube downloads")
+        .blocking_pick_folder();
+    match picked {
+        Some(f) => {
+            let path = f.into_path().map_err(|e| e.to_string())?;
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn pick_ffmpeg_binary_dialog(app: AppHandle) -> Result<Option<String>, String> {
+    let dlg = app.dialog().file().set_title("Locate FFmpeg executable");
+    #[cfg(windows)]
+    let dlg = dlg.add_filter("Executable", &["exe"]);
+    let picked = dlg.blocking_pick_file();
+    match picked {
+        Some(f) => {
+            let path = f.into_path().map_err(|e| e.to_string())?;
+            Ok(Some(path.to_string_lossy().into_owned()))
+        }
+        None => Ok(None),
+    }
+}
+
+#[tauri::command]
+pub async fn get_download_options(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    video_id: String,
+    session_id: Option<String>,
+) -> Result<DownloadOptionsResponse, String> {
+    let settings = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.load_settings().unwrap_or_default()
+    };
+    let (sid, session) =
+        resolve_or_register_download_session(&app, &state, &video_id, session_id.as_deref())
+            .await?;
+
+    let (video_options, best_audio) =
+        build_download_options(&session.formats, session.duration_seconds);
+    let ffmpeg = state
+        .downloads
+        .ffmpeg_status(&settings.ffmpeg_path, &state.data_dir);
+
+    Ok(DownloadOptionsResponse {
+        video_id: session.video_id,
+        title: session.title,
+        author: session.author,
+        length_seconds: session.duration_seconds,
+        thumbnail_url: session.thumbnail_url,
+        session_id: sid,
+        is_live: session.is_live,
+        is_upcoming: session.is_upcoming,
+        video_options,
+        best_audio,
+        ffmpeg,
+    })
+}
+
+#[tauri::command]
+pub async fn start_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: StartDownloadRequest,
+) -> Result<Option<DownloadJob>, String> {
+    let settings = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store.load_settings().unwrap_or_default()
+    };
+
+    let ffmpeg = state
+        .downloads
+        .ffmpeg_status(&settings.ffmpeg_path, &state.data_dir);
+
+    let needs_ffmpeg = match &request.target {
+        DownloadTarget::AudioMp3 { .. } => true,
+        DownloadTarget::Video {
+            video_itag,
+            audio_itag,
+            ..
+        } => video_itag != audio_itag,
+    };
+    if needs_ffmpeg && !ffmpeg.available {
+        return Err(
+            "FFmpeg is required for HD muxing and MP3 conversion. Click 'Download FFmpeg' first."
+                .to_string(),
+        );
+    }
+    let ffmpeg_bin = PathBuf::from(ffmpeg.path.unwrap_or_default());
+
+    let (_sid, session) = resolve_or_register_download_session(
+        &app,
+        &state,
+        &request.video_id,
+        request.session_id.as_deref(),
+    )
+    .await?;
+
+    if session.is_live || session.is_upcoming {
+        return Err("Live streams and upcoming premieres cannot be downloaded.".to_string());
+    }
+
+    let title = if request.title.trim().is_empty() {
+        session.title.clone()
+    } else {
+        request.title.clone()
+    };
+    let author = if request.author.trim().is_empty() {
+        session.author.clone()
+    } else {
+        request.author.clone()
+    };
+    let thumbnail_url = request
+        .thumbnail_url
+        .clone()
+        .or_else(|| session.thumbnail_url.clone());
+
+    let (ext, suffix, filter_name) = match &request.target {
+        DownloadTarget::Video {
+            container, label, ..
+        } => {
+            let clean_ext = if container.eq_ignore_ascii_case("mkv") {
+                "mkv"
+            } else {
+                "mp4"
+            };
+            let short_tag = label.split_whitespace().next().unwrap_or("video");
+            let fname = if clean_ext == "mkv" {
+                "Matroska Video"
+            } else {
+                "MP4 Video"
+            };
+            (clean_ext, Some(short_tag.to_string()), fname)
+        }
+        DownloadTarget::AudioMp3 { .. } => ("mp3", None, "MP3 Audio"),
+    };
+
+    let suggested = suggested_filename(&title, suffix.as_deref(), ext);
+    let base_dir = if settings.download_folder_path.trim().is_empty() {
+        default_downloads_dir()
+    } else {
+        PathBuf::from(settings.download_folder_path.trim())
+    };
+
+    let prompt = request.prompt_location || settings.download_mode == DownloadMode::PromptFolder;
+    let output_path = if prompt {
+        let mut dlg = app
+            .dialog()
+            .file()
+            .set_title("Save OpenTube Download")
+            .set_file_name(&suggested)
+            .add_filter(filter_name, &[ext]);
+        if base_dir.is_dir() {
+            dlg = dlg.set_directory(&base_dir);
+        }
+        let Some(picked) = dlg.blocking_save_file() else {
+            return Ok(None);
+        };
+        picked.into_path().map_err(|e| e.to_string())?
+    } else {
+        std::fs::create_dir_all(&base_dir).map_err(|e| e.to_string())?;
+        resolve_unique_path(&base_dir, &suggested)
+    };
+
+    let job = state.downloads.enqueue(
+        app,
+        session,
+        title,
+        author,
+        thumbnail_url,
+        request.target,
+        output_path,
+        ffmpeg_bin,
+    );
+    Ok(Some(job))
+}
+
+#[tauri::command]
+pub fn list_downloads(state: State<'_, AppState>) -> Vec<DownloadJob> {
+    state.downloads.list_jobs()
+}
+
+#[tauri::command]
+pub fn cancel_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Vec<DownloadJob> {
+    state.downloads.cancel_job(&app, &job_id)
+}
+
+#[tauri::command]
+pub fn clear_finished_downloads(state: State<'_, AppState>) -> Vec<DownloadJob> {
+    state.downloads.clear_finished()
+}
+
+#[tauri::command]
+pub fn open_downloaded_path(
+    app: AppHandle,
+    path: String,
+    reveal_folder: bool,
+) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("File no longer exists on disk.".to_string());
+    }
+    if reveal_folder {
+        app.opener()
+            .reveal_item_in_dir(&p)
+            .map_err(|e| e.to_string())
+    } else {
+        app.opener()
+            .open_path(&path, None::<&str>)
+            .map_err(|e| e.to_string())
+    }
 }

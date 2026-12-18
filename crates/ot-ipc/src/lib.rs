@@ -1,6 +1,6 @@
 //! Typed IPC contracts shared between the Tauri v2 desktop host and the UI.
 
-use ot_domain::{AccountStatus, AppSettings};
+use ot_domain::{AccountStatus, AppSettings, DownloadJob};
 use serde::{Deserialize, Serialize};
 
 /// Standardized error envelope returned across IPC boundaries.
@@ -71,5 +71,6 @@ pub enum AppEvent {
     SystemThemeChanged { dark: bool },
     OpenDeepLink { url: String },
     NavigateTo { route: String },
+    DownloadUpdated(Box<DownloadJob>),
     Toast { message: String, is_error: bool },
 }

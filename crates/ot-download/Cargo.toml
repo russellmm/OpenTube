@@ -1,0 +1,20 @@
+[package]
+name = "ot-download"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Video and MP3 audio download engine (SABR streaming + lossless FFmpeg muxing/MP3)"
+
+[dependencies]
+ot-domain.workspace = true
+ot-sabr.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "process", "sync", "time"] }
+uuid.workspace = true
+
+[lints]
+workspace = true
