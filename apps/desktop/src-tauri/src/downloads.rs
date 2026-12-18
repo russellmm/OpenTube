@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::Semaphore;
 
-use ot_domain::{DownloadJob, DownloadStatus, DownloadTarget, FfmpegStatus};
+use ot_domain::{ClipRange, DownloadJob, DownloadStatus, DownloadTarget, FfmpegStatus};
 use ot_download::{
     detect_ffmpeg, execute_download, install_ffmpeg_into_app, DownloadError, ExecuteDownloadParams,
 };
@@ -173,11 +173,12 @@ impl DownloadManager {
         author: String,
         thumbnail_url: Option<String>,
         target: DownloadTarget,
+        clip: Option<ClipRange>,
         output_path: PathBuf,
         ffmpeg_bin: PathBuf,
     ) -> DownloadJob {
         let id = uuid::Uuid::new_v4().to_string();
-        let format_label = match &target {
+        let base_label = match &target {
             DownloadTarget::Video {
                 label, container, ..
             } => format!("{label} · {}", container.to_ascii_uppercase()),
@@ -188,6 +189,14 @@ impl DownloadManager {
                     format!("MP3 · {bitrate_kbps} kbps")
                 }
             }
+        };
+        let format_label = match clip {
+            Some(c) => format!(
+                "{base_label} · Clip {}–{}",
+                format_clock(c.start_seconds),
+                format_clock(c.end_seconds)
+            ),
+            None => base_label,
         };
 
         let job = DownloadJob {
@@ -251,6 +260,7 @@ impl DownloadManager {
                 ExecuteDownloadParams {
                     session: &session,
                     target: &target,
+                    clip,
                     title: &title,
                     author: &author,
                     thumbnail_url: thumbnail_url.as_deref(),
@@ -367,4 +377,15 @@ fn now_millis() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn format_clock(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
 }

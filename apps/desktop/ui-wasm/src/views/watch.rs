@@ -322,7 +322,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     let download_disabled = if watch.details.is_live || is_upcoming_premiere {
         " disabled title=\"Live streams and upcoming premieres cannot be downloaded\""
     } else {
-        " title=\"Download video (MP4/MKV) or audio only (MP3)\""
+        " title=\"Download or clip video (MP4/MKV) or audio only (MP3)\""
     };
 
     let main = dom::main_el();
@@ -345,7 +345,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     </div>
     <div class="toolbar-group">
       <button type="button" id="btn-yt-fallback" class="btn" title="Switch between OpenTube player and YouTube's own player">YouTube Player</button>
-      <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download</button>
+      <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download / Clip</button>
       <button type="button" id="btn-add-playlist" class="btn">📑 Save</button>
       <button type="button" id="btn-fav" class="btn">★ Favorite</button>
       <button type="button" id="btn-copy-yt" class="btn">Copy Link</button>

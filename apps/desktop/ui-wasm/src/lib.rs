@@ -36,6 +36,7 @@ pub fn start() {
             Ok(settings) => {
                 apply_appearance(&settings);
                 let landing = Route::from_landing(settings.landing_page);
+                let refresh_on_startup = settings.refresh_feed_on_startup;
                 st_boot.borrow_mut().settings = settings;
                 if let Ok(acc) = tauri_ipc::account_status().await {
                     update_account_pill(&acc);
@@ -45,6 +46,31 @@ pub fn start() {
                     sync_watched_from_history(&st_boot, &hist);
                 }
                 navigate_replace(&st_boot, landing);
+
+                if refresh_on_startup {
+                    let st_bg = st_boot.clone();
+                    spawn_local(async move {
+                        if let Some(btn) = dom::by_id("btn-refresh-subs") {
+                            btn.set_text_content(Some("Refreshing..."));
+                        }
+                        if let Ok(subs) = tauri_ipc::list_subscriptions().await {
+                            st_bg.borrow_mut().subscriptions = subs;
+                        }
+                        match tauri_ipc::refresh_subscriptions(true).await {
+                            Ok(videos) => {
+                                st_bg.borrow_mut().feed_videos = videos;
+                                views::subscriptions::paint_feed_if_visible(&st_bg);
+                                dom::toast("Subscriptions feed refreshed.");
+                            }
+                            Err(e) => {
+                                dom::toast(&format!("Startup feed refresh failed: {e}"));
+                            }
+                        }
+                        if let Some(btn) = dom::by_id("btn-refresh-subs") {
+                            btn.set_text_content(Some("Refresh Feed"));
+                        }
+                    });
+                }
             }
             Err(e) => {
                 dom::main_el().set_inner_html(&format!(

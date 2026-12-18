@@ -6,13 +6,13 @@ use std::rc::Rc;
 use wasm_bindgen_futures::spawn_local;
 
 use ot_domain::{
-    DownloadJob, DownloadOptionsResponse, DownloadStatus, DownloadTarget, FfmpegStatus,
+    ClipRange, DownloadJob, DownloadOptionsResponse, DownloadStatus, DownloadTarget, FfmpegStatus,
     StartDownloadRequest,
 };
 
 use crate::components::close_modal;
 use crate::dom;
-use crate::fmt::{escape_html, format_bytes, format_duration, format_speed};
+use crate::fmt::{escape_html, format_bytes, format_duration, format_speed, format_time_clock};
 use crate::state::{update_downloads_badge, upsert_download_job, AppStore, Route};
 use crate::tauri_ipc;
 
@@ -466,10 +466,32 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
     let has_video_opts = !opts.video_options.is_empty();
     let has_audio_opt = opts.best_audio.is_some();
 
+    let total_secs = opts.length_seconds.max(0) as u64;
+    let current_player_secs = current_watch_seconds_for(store, &opts.video_id);
+    let saved_marks = store.borrow().clip_marks.get(&opts.video_id).copied();
+    let clip_initially_open = saved_marks.is_some_and(|(a, b)| a.is_some() || b.is_some());
+    let init_in = saved_marks.and_then(|(a, _)| a).unwrap_or(0);
+    let init_out = saved_marks.and_then(|(_, b)| b).unwrap_or(total_secs);
+
+    let set_cur_btns = match current_player_secs {
+        Some(cur) => {
+            let lbl = format_time_clock(cur as f64);
+            (
+                format!(
+                    r#"<button type="button" id="btn-dl-set-in" class="btn dl-clip-set-btn" title="Set Mark In to current playback time">Use {lbl}</button>"#
+                ),
+                format!(
+                    r#"<button type="button" id="btn-dl-set-out" class="btn dl-clip-set-btn" title="Set Mark Out to current playback time">Use {lbl}</button>"#
+                ),
+            )
+        }
+        None => (String::new(), String::new()),
+    };
+
     modal.set_inner_html(&format!(
         r#"<div class="modal-card dl-modal-card">
   <div class="modal-header">
-    <h2>Download Video / Audio</h2>
+    <h2>Download / Clip Video &amp; Audio</h2>
     <button type="button" id="btn-close-modal" class="icon-btn">✕</button>
   </div>
   <div class="dl-modal-video-meta">
@@ -501,6 +523,33 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
     <div class="video-meta" style="margin-top:8px">{audio_src}</div>
   </div>
 
+  <div class="dl-clip-section">
+    <label class="dl-clip-toggle">
+      <input id="chk-dl-clip" type="checkbox" {clip_chk} />
+      <span>✂ Clip — Download Portion Only (Mark In → Mark Out)</span>
+    </label>
+    <div id="dl-clip-box" class="dl-clip-box{clip_hid}">
+      <div class="dl-clip-grid">
+        <div class="dl-clip-field">
+          <label for="inp-dl-clip-in">Mark In (start)</label>
+          <div class="dl-clip-input-row">
+            <input id="inp-dl-clip-in" type="text" value="{in_val}" placeholder="0:00" />
+            {set_in_btn}
+          </div>
+        </div>
+        <div class="dl-clip-field">
+          <label for="inp-dl-clip-out">Mark Out (end)</label>
+          <div class="dl-clip-input-row">
+            <input id="inp-dl-clip-out" type="text" value="{out_val}" placeholder="{max_val}" />
+            {set_out_btn}
+          </div>
+        </div>
+      </div>
+      <div id="dl-clip-summary" class="dl-clip-summary"></div>
+      <div id="dl-clip-note" class="video-meta"></div>
+    </div>
+  </div>
+
   <div class="btn-row dl-modal-footer">
     <button type="button" id="btn-dl-save-as" class="btn" {start_disabled}>Save As...</button>
     <button type="button" id="btn-dl-start" class="btn-primary" {start_disabled}>⬇ Download</button>
@@ -515,6 +564,13 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
             r#"<div class="video-meta">No adaptive video resolutions found.</div>"#.to_string()
         },
         audio_src = escape_html(&audio_source_summary),
+        clip_chk = if clip_initially_open { "checked" } else { "" },
+        clip_hid = if clip_initially_open { "" } else { " hidden" },
+        in_val = format_time_clock(init_in as f64),
+        out_val = format_time_clock(init_out as f64),
+        max_val = format_time_clock(total_secs as f64),
+        set_in_btn = set_cur_btns.0,
+        set_out_btn = set_cur_btns.1,
     ));
 
     dom::on_click_id("btn-close-modal", |_| close_modal());
@@ -527,18 +583,77 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
     if mode_is_mp3.get() {
         switch_modal_mode(true);
     }
+    update_clip_feedback(store, &opts_rc.video_id, total_secs, mode_is_mp3.get());
 
     let m_v = mode_is_mp3.clone();
+    let st_mv = store.clone();
+    let vid_mv = opts_rc.video_id.clone();
     dom::on_click_id("tab-dl-video", move |_| {
         m_v.set(false);
         switch_modal_mode(false);
+        update_clip_feedback(&st_mv, &vid_mv, total_secs, false);
     });
 
     let m_a = mode_is_mp3.clone();
+    let st_ma = store.clone();
+    let vid_ma = opts_rc.video_id.clone();
     dom::on_click_id("tab-dl-mp3", move |_| {
         m_a.set(true);
         switch_modal_mode(true);
+        update_clip_feedback(&st_ma, &vid_ma, total_secs, true);
     });
+
+    // Clip toggle & Mark In / Mark Out live handlers
+    let st_ct = store.clone();
+    let vid_ct = opts_rc.video_id.clone();
+    let m_ct = mode_is_mp3.clone();
+    dom::on_change_id("chk-dl-clip", move |_| {
+        let enabled = dom::by_id_input("chk-dl-clip")
+            .map(|i| i.checked())
+            .unwrap_or(false);
+        if let Some(box_el) = dom::by_id("dl-clip-box") {
+            let _ = box_el.class_list().toggle_with_force("hidden", !enabled);
+        }
+        update_clip_feedback(&st_ct, &vid_ct, total_secs, m_ct.get());
+    });
+
+    let st_in = store.clone();
+    let vid_in = opts_rc.video_id.clone();
+    let m_in = mode_is_mp3.clone();
+    dom::on_input_id("inp-dl-clip-in", move |_| {
+        update_clip_feedback(&st_in, &vid_in, total_secs, m_in.get());
+    });
+
+    let st_out = store.clone();
+    let vid_out = opts_rc.video_id.clone();
+    let m_out = mode_is_mp3.clone();
+    dom::on_input_id("inp-dl-clip-out", move |_| {
+        update_clip_feedback(&st_out, &vid_out, total_secs, m_out.get());
+    });
+
+    if let Some(cur) = current_player_secs {
+        let st_si = store.clone();
+        let vid_si = opts_rc.video_id.clone();
+        let m_si = mode_is_mp3.clone();
+        dom::on_click_id("btn-dl-set-in", move |_| {
+            let live = current_watch_seconds_for(&st_si, &vid_si).unwrap_or(cur);
+            if let Some(inp) = dom::by_id_input("inp-dl-clip-in") {
+                inp.set_value(&format_time_clock(live as f64));
+            }
+            update_clip_feedback(&st_si, &vid_si, total_secs, m_si.get());
+        });
+
+        let st_so = store.clone();
+        let vid_so = opts_rc.video_id.clone();
+        let m_so = mode_is_mp3.clone();
+        dom::on_click_id("btn-dl-set-out", move |_| {
+            let live = current_watch_seconds_for(&st_so, &vid_so).unwrap_or(cur);
+            if let Some(inp) = dom::by_id_input("inp-dl-clip-out") {
+                inp.set_value(&format_time_clock(live as f64));
+            }
+            update_clip_feedback(&st_so, &vid_so, total_secs, m_so.get());
+        });
+    }
 
     if let Some(list_el) = dom::by_id("dl-video-list") {
         for row in dom::query_all(&list_el, "[data-dl-vidx]") {
@@ -595,6 +710,36 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
                 }
             };
 
+            let clip_enabled = dom::by_id_input("chk-dl-clip")
+                .map(|i| i.checked())
+                .unwrap_or(false);
+            let clip = if clip_enabled {
+                let raw_in = dom::by_id_input("inp-dl-clip-in")
+                    .map(|i| i.value())
+                    .unwrap_or_default();
+                let raw_out = dom::by_id_input("inp-dl-clip-out")
+                    .map(|i| i.value())
+                    .unwrap_or_default();
+                let Some(start_s) = parse_time_input(&raw_in) else {
+                    dom::toast("Invalid Mark In timestamp (use MM:SS or H:MM:SS).");
+                    return;
+                };
+                let Some(end_s) = parse_time_input(&raw_out) else {
+                    dom::toast("Invalid Mark Out timestamp (use MM:SS or H:MM:SS).");
+                    return;
+                };
+                if end_s <= start_s {
+                    dom::toast("Mark Out must be later than Mark In.");
+                    return;
+                }
+                Some(ClipRange {
+                    start_seconds: start_s,
+                    end_seconds: end_s,
+                })
+            } else {
+                None
+            };
+
             let req = StartDownloadRequest {
                 video_id: opts_s.video_id.clone(),
                 session_id: Some(opts_s.session_id.clone()),
@@ -602,6 +747,7 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
                 author: opts_s.author.clone(),
                 thumbnail_url: opts_s.thumbnail_url.clone(),
                 target,
+                clip,
                 prompt_location,
             };
 
@@ -647,5 +793,111 @@ fn switch_modal_mode(is_mp3: bool) {
     }
     if let Some(pm) = dom::by_id("panel-dl-mp3") {
         let _ = pm.class_list().toggle_with_force("hidden", !is_mp3);
+    }
+}
+
+fn current_watch_seconds_for(store: &AppStore, video_id: &str) -> Option<u64> {
+    let matches_watch = {
+        let st = store.borrow();
+        st.watch
+            .as_ref()
+            .is_some_and(|w| w.details.video_id == video_id)
+    };
+    if !matches_watch {
+        return None;
+    }
+    let v = dom::by_id_video("video-player")?;
+    let t = v.current_time();
+    if t.is_finite() && t >= 0.0 {
+        Some(t.floor() as u64)
+    } else {
+        None
+    }
+}
+
+/// Parses `SS`, `MM:SS`, or `H:MM:SS` into whole seconds.
+fn parse_time_input(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.len() {
+        1 => parts[0].trim().parse::<u64>().ok(),
+        2 => {
+            let m = parts[0].trim().parse::<u64>().ok()?;
+            let s = parts[1].trim().parse::<u64>().ok()?;
+            if s >= 60 {
+                return None;
+            }
+            Some(m.saturating_mul(60).saturating_add(s))
+        }
+        3 => {
+            let h = parts[0].trim().parse::<u64>().ok()?;
+            let m = parts[1].trim().parse::<u64>().ok()?;
+            let s = parts[2].trim().parse::<u64>().ok()?;
+            if m >= 60 || s >= 60 {
+                return None;
+            }
+            Some(
+                h.saturating_mul(3600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(s),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn update_clip_feedback(store: &AppStore, video_id: &str, total_secs: u64, is_mp3: bool) {
+    let raw_in = dom::by_id_input("inp-dl-clip-in")
+        .map(|i| i.value())
+        .unwrap_or_default();
+    let raw_out = dom::by_id_input("inp-dl-clip-out")
+        .map(|i| i.value())
+        .unwrap_or_default();
+    let parsed_in = parse_time_input(&raw_in);
+    let parsed_out = parse_time_input(&raw_out);
+
+    let enabled = dom::by_id_input("chk-dl-clip")
+        .map(|i| i.checked())
+        .unwrap_or(false);
+    if enabled {
+        store
+            .borrow_mut()
+            .clip_marks
+            .insert(video_id.to_string(), (parsed_in, parsed_out));
+    }
+
+    if let Some(summary) = dom::by_id("dl-clip-summary") {
+        match (parsed_in, parsed_out) {
+            (Some(s), Some(e)) if e > s => {
+                let clamped_e = if total_secs > 0 { e.min(total_secs) } else { e };
+                let dur = clamped_e.saturating_sub(s);
+                let _ = summary.class_list().remove_1("dl-clip-invalid");
+                summary.set_text_content(Some(&format!(
+                    "Clip length: {} ({} → {}) • Downloads only the clipped segment.",
+                    format_time_clock(dur as f64),
+                    format_time_clock(s as f64),
+                    format_time_clock(clamped_e as f64),
+                )));
+            }
+            (Some(_), Some(_)) => {
+                let _ = summary.class_list().add_1("dl-clip-invalid");
+                summary.set_text_content(Some("Mark Out must be later than Mark In."));
+            }
+            _ => {
+                let _ = summary.class_list().add_1("dl-clip-invalid");
+                summary.set_text_content(Some("Enter timestamps as MM:SS or H:MM:SS (e.g. 1:15)."));
+            }
+        }
+    }
+
+    if let Some(note) = dom::by_id("dl-clip-note") {
+        note.set_text_content(Some(if is_mp3 {
+            "MP3 clips trim to the exact second and keep ID3 tags & album art."
+        } else {
+            "Lossless stream copy (-c copy) — video start snaps to the nearest keyframe (~2–5s) with zero re-encoding."
+        }));
     }
 }

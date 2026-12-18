@@ -94,6 +94,8 @@ pub struct AppState {
     pub settings_tab: String,
     pub downloads: Vec<DownloadJob>,
     pub ffmpeg: FfmpegStatus,
+    /// Per-video remembered `(mark_in_secs, mark_out_secs)` for the Download / Clip modal.
+    pub clip_marks: HashMap<String, (Option<u64>, Option<u64>)>,
     pub nav_generation: u64,
 }
 
@@ -135,6 +137,7 @@ impl Default for AppState {
             settings_tab: "general".to_string(),
             downloads: Vec::new(),
             ffmpeg: FfmpegStatus::default(),
+            clip_marks: HashMap::new(),
             nav_generation: 0,
         }
     }

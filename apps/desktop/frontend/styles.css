@@ -1878,3 +1878,80 @@ kbd {
   color: #f87171;
   font-size: 13px;
 }
+
+/* Clip (Mark In / Mark Out) section inside the Download modal */
+.dl-clip-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  background: var(--bg);
+}
+
+.dl-clip-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.dl-clip-box {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dl-clip-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.dl-clip-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dl-clip-field label {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.dl-clip-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.dl-clip-input-row input {
+  width: 92px;
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-clip-set-btn {
+  padding: 5px 8px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dl-clip-summary {
+  font-size: 12px;
+  color: #4ade80;
+  font-variant-numeric: tabular-nums;
+}
+
+.dl-clip-invalid {
+  color: #f87171;
+}

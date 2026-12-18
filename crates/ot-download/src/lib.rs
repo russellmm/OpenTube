@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use ot_domain::{DownloadStatus, DownloadTarget};
+use ot_domain::{ClipRange, DownloadStatus, DownloadTarget};
 use ot_sabr::{download_direct_url_to_file, download_sabr_tracks, RegisteredSession, SabrDownloadSpec};
 
 pub use error::{DownloadError, Result};
@@ -36,6 +36,7 @@ pub struct DownloadUpdate {
 pub struct ExecuteDownloadParams<'a> {
     pub session: &'a RegisteredSession,
     pub target: &'a DownloadTarget,
+    pub clip: Option<ClipRange>,
     pub title: &'a str,
     pub author: &'a str,
     pub thumbnail_url: Option<&'a str>,
@@ -56,6 +57,9 @@ where
 {
     let work_dir = tempfile::tempdir()?;
     let started = Instant::now();
+    let clip_ms = params
+        .clip
+        .map(|c| (c.start_seconds as i64 * 1000, c.end_seconds as i64 * 1000));
 
     match params.target {
         DownloadTarget::Video {
@@ -78,6 +82,7 @@ where
                     let spec = SabrDownloadSpec {
                         video: None,
                         audio: (vfmt, &raw_path),
+                        clip_ms,
                         user_agent: &params.session.user_agent,
                         cookie_header: params.session.cookie_header.as_deref(),
                     };
@@ -128,10 +133,24 @@ where
                     .await
                     .map_err(|e| map_cancel(e, cancel))?;
                 }
-                if let Some(parent) = params.output_path.parent() {
-                    std::fs::create_dir_all(parent)?;
+                if let Some(c) = params.clip {
+                    ffmpeg::clip_single_stream(
+                        params.ffmpeg_bin,
+                        &raw_path,
+                        params.output_path,
+                        container,
+                        params.title,
+                        params.author,
+                        c,
+                        cancel,
+                    )
+                    .await?;
+                } else {
+                    if let Some(parent) = params.output_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(&raw_path, params.output_path)?;
                 }
-                std::fs::copy(&raw_path, params.output_path)?;
                 return Ok(());
             }
 
@@ -151,6 +170,7 @@ where
                 let spec = SabrDownloadSpec {
                     video: Some((vfmt, &video_part)),
                     audio: (afmt, &audio_part),
+                    clip_ms,
                     user_agent: &params.session.user_agent,
                     cookie_header: params.session.cookie_header.as_deref(),
                 };
@@ -239,7 +259,11 @@ where
 
             on_update(DownloadUpdate {
                 status: DownloadStatus::Muxing,
-                phase_text: format!("Muxing {} (lossless)...", container.to_ascii_uppercase()),
+                phase_text: if params.clip.is_some() {
+                    format!("Trimming & muxing {} (lossless)...", container.to_ascii_uppercase())
+                } else {
+                    format!("Muxing {} (lossless)...", container.to_ascii_uppercase())
+                },
                 bytes_downloaded: last_bytes,
                 total_bytes: last_total,
                 percent: 97.0,
@@ -254,6 +278,7 @@ where
                 container,
                 params.title,
                 params.author,
+                params.clip,
                 cancel,
             )
             .await?;
@@ -281,6 +306,7 @@ where
                 let spec = SabrDownloadSpec {
                     video: None,
                     audio: (afmt, &audio_part),
+                    clip_ms,
                     user_agent: &params.session.user_agent,
                     cookie_header: params.session.cookie_header.as_deref(),
                 };
@@ -371,6 +397,7 @@ where
                 params.title,
                 params.author,
                 params.session.duration_seconds,
+                params.clip,
                 cancel,
                 |enc_pct| {
                     let overall = (72.0 + enc_pct * 0.28).clamp(72.0, 99.0);

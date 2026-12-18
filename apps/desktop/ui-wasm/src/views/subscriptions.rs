@@ -163,6 +163,20 @@ pub async fn render(store: &AppStore, force_refresh: bool) {
     }
 }
 
+/// Re-renders the Subscriptions feed in place if the user is currently viewing Subscriptions.
+pub fn paint_feed_if_visible(store: &AppStore) {
+    if store.borrow().route == Route::Subscriptions {
+        let sub_count = store.borrow().subscriptions.len();
+        if let Some(h) = dom::by_id("subs-heading") {
+            if sub_count > 0 {
+                h.set_text_content(Some(&format!("Subscriptions ({sub_count} channels)")));
+            }
+        }
+        paint_tag_bar(store);
+        paint_feed(store);
+    }
+}
+
 fn paint_tag_bar(store: &AppStore) {
     let Some(bar) = dom::by_id("subs-tag-bar") else {
         return;

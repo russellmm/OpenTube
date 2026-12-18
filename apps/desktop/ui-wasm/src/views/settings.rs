@@ -693,7 +693,11 @@ fn render_subscription_panel(s: &AppSettings) -> String {
         r#"<section class="card">
   <h2>Subscription</h2>
   <div class="setting-row">
-    <label for="chk-fetch-auto">Fetch Feed Automatically</label>
+    <label for="chk-refresh-startup">Refresh Subscriptions Feed Automatically on Startup</label>
+    <input id="chk-refresh-startup" type="checkbox" {rs} />
+  </div>
+  <div class="setting-row">
+    <label for="chk-fetch-auto">Fetch Feed Automatically (for uncached channels)</label>
     <input id="chk-fetch-auto" type="checkbox" {fa} />
   </div>
   <div class="setting-row">
@@ -715,6 +719,7 @@ fn render_subscription_panel(s: &AppSettings) -> String {
     </div>
   </div>
 </section>"#,
+        rs = chk(s.refresh_feed_on_startup),
         fa = chk(s.fetch_subscriptions_automatically),
         rss = chk(s.use_rss_feeds),
         unsub = chk(s.unsubscription_popup_status),
@@ -724,6 +729,9 @@ fn render_subscription_panel(s: &AppSettings) -> String {
 }
 
 fn bind_subscription_panel(store: &AppStore) {
+    bind_checkbox(store, "chk-refresh-startup", |s, v| {
+        s.refresh_feed_on_startup = v
+    });
     bind_checkbox(store, "chk-fetch-auto", |s, v| {
         s.fetch_subscriptions_automatically = v
     });

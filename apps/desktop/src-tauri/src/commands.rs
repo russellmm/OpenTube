@@ -10,8 +10,8 @@ use tauri_plugin_opener::OpenerExt;
 
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
-    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, DownloadJob, DownloadMode,
-    DownloadOptionsResponse, DownloadTarget, FfmpegStatus, HistoryEntry, PlaylistVideo,
+    ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, ClipRange, DownloadJob,
+    DownloadMode, DownloadOptionsResponse, DownloadTarget, FfmpegStatus, HistoryEntry, PlaylistVideo,
     SearchFilters, SearchHistoryEntry, SearchResults, SponsorAction, SponsorCategory,
     SponsorSegment, StartDownloadRequest, StreamFormat, Subscription, UserPlaylist, VideoDetails,
     VideoSummary,
@@ -1521,14 +1521,15 @@ pub async fn start_download(
         .downloads
         .ffmpeg_status(&settings.ffmpeg_path, &state.data_dir);
 
-    let needs_ffmpeg = match &request.target {
-        DownloadTarget::AudioMp3 { .. } => true,
-        DownloadTarget::Video {
-            video_itag,
-            audio_itag,
-            ..
-        } => video_itag != audio_itag,
-    };
+    let needs_ffmpeg = request.clip.is_some()
+        || match &request.target {
+            DownloadTarget::AudioMp3 { .. } => true,
+            DownloadTarget::Video {
+                video_itag,
+                audio_itag,
+                ..
+            } => video_itag != audio_itag,
+        };
     if needs_ffmpeg && !ffmpeg.available {
         return Err(
             "FFmpeg is required for HD muxing and MP3 conversion. Click 'Download FFmpeg' first."
@@ -1549,6 +1550,28 @@ pub async fn start_download(
         return Err("Live streams and upcoming premieres cannot be downloaded.".to_string());
     }
 
+    let normalized_clip: Option<ClipRange> = if let Some(c) = request.clip {
+        let max_dur = session.duration_seconds.max(0) as u64;
+        let end = if max_dur > 0 {
+            c.end_seconds.min(max_dur)
+        } else {
+            c.end_seconds
+        };
+        if end <= c.start_seconds {
+            return Err("Clip Mark Out must be later than Mark In.".to_string());
+        }
+        if c.start_seconds == 0 && max_dur > 0 && end >= max_dur {
+            None
+        } else {
+            Some(ClipRange {
+                start_seconds: c.start_seconds,
+                end_seconds: end,
+            })
+        }
+    } else {
+        None
+    };
+
     let title = if request.title.trim().is_empty() {
         session.title.clone()
     } else {
@@ -1564,6 +1587,14 @@ pub async fn start_download(
         .clone()
         .or_else(|| session.thumbnail_url.clone());
 
+    let clip_file_tag = normalized_clip.map(|c| {
+        format!(
+            "{}-{}",
+            format_filename_ts(c.start_seconds),
+            format_filename_ts(c.end_seconds)
+        )
+    });
+
     let (ext, suffix, filter_name) = match &request.target {
         DownloadTarget::Video {
             container, label, ..
@@ -1574,14 +1605,18 @@ pub async fn start_download(
                 "mp4"
             };
             let short_tag = label.split_whitespace().next().unwrap_or("video");
+            let combined_tag = match &clip_file_tag {
+                Some(ct) => format!("{short_tag} {ct}"),
+                None => short_tag.to_string(),
+            };
             let fname = if clean_ext == "mkv" {
                 "Matroska Video"
             } else {
                 "MP4 Video"
             };
-            (clean_ext, Some(short_tag.to_string()), fname)
+            (clean_ext, Some(combined_tag), fname)
         }
-        DownloadTarget::AudioMp3 { .. } => ("mp3", None, "MP3 Audio"),
+        DownloadTarget::AudioMp3 { .. } => ("mp3", clip_file_tag, "MP3 Audio"),
     };
 
     let suggested = suggested_filename(&title, suffix.as_deref(), ext);
@@ -1618,10 +1653,22 @@ pub async fn start_download(
         author,
         thumbnail_url,
         request.target,
+        normalized_clip,
         output_path,
         ffmpeg_bin,
     );
     Ok(Some(job))
+}
+
+fn format_filename_ts(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}h{m:02}m{s:02}s")
+    } else {
+        format!("{m:02}m{s:02}s")
+    }
 }
 
 #[tauri::command]

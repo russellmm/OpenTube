@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-use ot_domain::FfmpegStatus;
+use ot_domain::{ClipRange, FfmpegStatus};
 
 use crate::error::{DownloadError, Result};
 
@@ -395,7 +395,8 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Losslessly muxes a video stream and audio stream into `.mp4` or `.mkv` using `-c copy`
-/// (zero video or audio re-encoding).
+/// (zero video or audio re-encoding). When `clip` is provided, trims cleanly to `[start..end]`
+/// at the nearest keyframe using `-copyts` + `-avoid_negative_ts make_zero`.
 #[allow(clippy::too_many_arguments)]
 pub async fn mux_video_and_audio(
     ffmpeg_bin: &Path,
@@ -405,6 +406,7 @@ pub async fn mux_video_and_audio(
     container: &str,
     title: &str,
     author: &str,
+    clip: Option<ClipRange>,
     cancel: &AtomicBool,
 ) -> Result<()> {
     if cancel.load(Ordering::Relaxed) {
@@ -421,12 +423,27 @@ pub async fn mux_video_and_audio(
     let tmp_output = parent.join(format!(".opentube_mux_{}.{ext}", uuid::Uuid::new_v4()));
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
-        .arg("-i")
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if clip.is_some() {
+        cmd.arg("-copyts");
+    }
+    cmd.arg("-i")
         .arg(video_path)
         .arg("-i")
         .arg(audio_path)
-        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+        .args(["-map", "0:v:0", "-map", "1:a:0"]);
+
+    if let Some(c) = clip {
+        cmd.arg("-ss")
+            .arg(c.start_seconds.to_string())
+            .arg("-to")
+            .arg(c.end_seconds.to_string());
+    }
+
+    cmd.args(["-c", "copy"]);
+    if clip.is_some() {
+        cmd.args(["-avoid_negative_ts", "make_zero"]);
+    }
 
     if !title.trim().is_empty() {
         cmd.arg("-metadata").arg(format!("title={}", title.trim()));
@@ -465,7 +482,80 @@ pub async fn mux_video_and_audio(
     }
 }
 
-/// Converts an audio stream to `.mp3` with optional ID3 metadata and embedded cover art thumbnail.
+/// Losslessly clips a single pre-muxed input stream (`-c copy`) into `.mp4` or `.mkv`.
+#[allow(clippy::too_many_arguments)]
+pub async fn clip_single_stream(
+    ffmpeg_bin: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    container: &str,
+    title: &str,
+    author: &str,
+    clip: ClipRange,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    let ext = if container.eq_ignore_ascii_case("mkv") {
+        "mkv"
+    } else {
+        "mp4"
+    };
+    let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let tmp_output = parent.join(format!(".opentube_clip_{}.{ext}", uuid::Uuid::new_v4()));
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-copyts"])
+        .arg("-i")
+        .arg(input_path)
+        .arg("-ss")
+        .arg(clip.start_seconds.to_string())
+        .arg("-to")
+        .arg(clip.end_seconds.to_string())
+        .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+
+    if !title.trim().is_empty() {
+        cmd.arg("-metadata").arg(format!("title={}", title.trim()));
+    }
+    if !author.trim().is_empty() {
+        cmd.arg("-metadata")
+            .arg(format!("artist={}", author.trim()));
+    }
+    if ext == "mp4" {
+        cmd.args(["-movflags", "+faststart"]);
+    }
+    cmd.arg(&tmp_output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    apply_no_window_tokio(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    let res = wait_child_cancellable(&mut child, cancel).await;
+    match res {
+        Ok(Ok(())) => {
+            if output_path.exists() {
+                let _ = std::fs::remove_file(output_path);
+            }
+            std::fs::rename(&tmp_output, output_path)?;
+            Ok(())
+        }
+        Ok(Err(stderr_msg)) => {
+            let _ = std::fs::remove_file(&tmp_output);
+            Err(DownloadError::FfmpegFailed(stderr_msg))
+        }
+        Err(cancel_err) => {
+            let _ = std::fs::remove_file(&tmp_output);
+            Err(cancel_err)
+        }
+    }
+}
+
+/// Converts an audio stream to `.mp3` with optional ID3 metadata, embedded cover art thumbnail,
+/// and optional exact-second `clip` trimming via `atrim` (preserving attached cover art).
 #[allow(clippy::too_many_arguments)]
 pub async fn convert_audio_to_mp3<F>(
     ffmpeg_bin: &Path,
@@ -477,6 +567,7 @@ pub async fn convert_audio_to_mp3<F>(
     title: &str,
     author: &str,
     duration_seconds: i64,
+    clip: Option<ClipRange>,
     cancel: &AtomicBool,
     mut on_percent: F,
 ) -> Result<()>
@@ -499,9 +590,11 @@ where
         "error",
         "-progress",
         "pipe:1",
-    ])
-    .arg("-i")
-    .arg(audio_path);
+    ]);
+    if clip.is_some() {
+        cmd.arg("-copyts");
+    }
+    cmd.arg("-i").arg(audio_path);
 
     let has_cover = embed_metadata && cover_art_path.is_some_and(|p| p.is_file());
     if let Some(cover) = cover_art_path.filter(|_| has_cover) {
@@ -509,6 +602,13 @@ where
         cmd.args(["-map", "0:a:0", "-map", "1:v:0"]);
     } else {
         cmd.arg("-vn");
+    }
+
+    if let Some(c) = clip {
+        cmd.arg("-af").arg(format!(
+            "atrim=start={}:end={},asetpts=PTS-STARTPTS",
+            c.start_seconds, c.end_seconds
+        ));
     }
 
     cmd.args(["-c:a", "libmp3lame"]);
@@ -554,7 +654,10 @@ where
 
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take();
-    let total_us = (duration_seconds.max(1) as f64) * 1_000_000.0;
+    let expected_secs = clip
+        .map(|c| c.duration_seconds().max(1) as f64)
+        .unwrap_or_else(|| duration_seconds.max(1) as f64);
+    let total_us = expected_secs * 1_000_000.0;
 
     if let Some(out_stream) = stdout {
         let mut lines = BufReader::new(out_stream).lines();

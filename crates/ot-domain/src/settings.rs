@@ -170,6 +170,7 @@ pub struct AppSettings {
     // --- Subscriptions & Playlists ---
     pub use_rss_feeds: bool,
     pub fetch_subscriptions_automatically: bool,
+    pub refresh_feed_on_startup: bool,
     pub only_show_latest_from_channel: bool,
     pub only_show_latest_from_channel_number: u32,
     pub unsubscription_popup_status: bool,
@@ -270,6 +271,7 @@ impl Default for AppSettings {
             // Subscriptions & Playlists
             use_rss_feeds: false,
             fetch_subscriptions_automatically: true,
+            refresh_feed_on_startup: false,
             only_show_latest_from_channel: false,
             only_show_latest_from_channel_number: 1,
             unsubscription_popup_status: false,

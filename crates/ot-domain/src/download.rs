@@ -96,6 +96,20 @@ pub enum DownloadTarget {
     },
 }
 
+/// Optional time window (in whole seconds) for downloading only a clipped portion of a video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipRange {
+    pub start_seconds: u64,
+    pub end_seconds: u64,
+}
+
+impl ClipRange {
+    pub fn duration_seconds(self) -> u64 {
+        self.end_seconds.saturating_sub(self.start_seconds)
+    }
+}
+
 /// Request sent from the UI to enqueue a new download.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -108,6 +122,8 @@ pub struct StartDownloadRequest {
     #[serde(default)]
     pub thumbnail_url: Option<String>,
     pub target: DownloadTarget,
+    #[serde(default)]
+    pub clip: Option<ClipRange>,
     #[serde(default)]
     pub prompt_location: bool,
 }
