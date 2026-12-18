@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use ot_account::AccountManager;
 use ot_domain::{
     ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, PlaylistSummary, SearchFilters,
-    SearchResults, StoryboardSpec, VideoDetails, VideoSummary,
+    SearchItem, SearchResults, StoryboardSpec, VideoDetails, VideoSummary,
 };
 
 use crate::error::{InnerTubeError, Result};
@@ -192,7 +192,9 @@ impl InnerTubeClient {
         Ok(serde_json::from_str(&text)?)
     }
 
-    /// Searches YouTube for videos, channels, and playlists with optional filters.
+    /// Searches YouTube for videos, channels, and playlists with server-side filters,
+    /// `after:`/`before:` custom date range operators, granular client-side duration/view
+    /// filtering, and automatic multi-page continuation scanning when requested.
     pub async fn search(
         &self,
         query: &str,
@@ -200,29 +202,75 @@ impl InnerTubeClient {
         continuation: Option<&str>,
         creds: &AccountCredentials,
     ) -> Result<SearchResults> {
-        let body = match continuation {
-            Some(tok) => json!({
-                "context": self.base_context(),
-                "continuation": tok,
-            }),
-            None => {
+        let effective_query = build_effective_search_query(query, filters);
+        let target_results = filters.and_then(|f| f.effective_target_results());
+        let max_pages: u32 = match target_results {
+            None => 1,
+            Some(target) => ((target / 12) + 3).clamp(4, 12) as u32,
+        };
+
+        let mut collected: Vec<SearchItem> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut next_cont: Option<String> = continuation.map(ToString::to_string);
+        let mut pages_scanned: u32 = 0;
+        let mut raw_scanned: u32 = 0;
+
+        for page_idx in 0..max_pages {
+            let body = if let Some(ref tok) = next_cont {
+                json!({
+                    "context": self.base_context(),
+                    "continuation": tok,
+                })
+            } else if page_idx == 0 {
                 let mut obj = json!({
                     "context": self.base_context(),
-                    "query": query,
+                    "query": effective_query,
                 });
                 if let Some(params) = filters.and_then(encode_search_filters) {
                     obj["params"] = json!(params);
                 }
                 obj
-            }
-        };
+            } else {
+                break;
+            };
 
-        let json = self.post_innertube("search", &body, creds).await?;
-        let (items, next_continuation) = parse_search_response(&json);
+            let json = self.post_innertube("search", &body, creds).await?;
+            let (page_items, page_cont) = parse_search_response(&json);
+            pages_scanned += 1;
+            raw_scanned = raw_scanned.saturating_add(page_items.len() as u32);
+            next_cont = page_cont;
+
+            for item in page_items {
+                let dedup_key = search_item_key(&item);
+                if !seen_ids.insert(dedup_key) {
+                    continue;
+                }
+                if filters.is_none_or(|f| item_matches_client_filters(&item, f)) {
+                    collected.push(item);
+                    if let Some(limit) = target_results {
+                        if collected.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(limit) = target_results {
+                if collected.len() >= limit {
+                    break;
+                }
+            }
+            if next_cont.is_none() {
+                break;
+            }
+        }
+
         Ok(SearchResults {
             query: query.to_string(),
-            items,
-            continuation: next_continuation,
+            items: collected,
+            continuation: next_cont,
+            pages_scanned,
+            raw_scanned,
         })
     }
 
@@ -969,9 +1017,152 @@ pub fn prepare_player_es6_nsig(pjs: &str) -> Option<(u64, String)> {
     Some((sts, patched))
 }
 
+fn sanitize_iso_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() != 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: u32 = s[0..4].parse().ok()?;
+    let m: u32 = s[5..7].parse().ok()?;
+    let d: u32 = s[8..10].parse().ok()?;
+    if !(1990..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Appends YouTube's native `after:YYYY-MM-DD` / `before:YYYY-MM-DD` search operators when
+/// a custom date range is configured in `filters`.
+pub fn build_effective_search_query(raw_query: &str, filters: Option<&SearchFilters>) -> String {
+    let mut out = raw_query.trim().to_string();
+    let Some(f) = filters else {
+        return out;
+    };
+    let lower = out.to_ascii_lowercase();
+    if let Some(after) = f.date_after.as_deref().and_then(sanitize_iso_date) {
+        if !lower.contains("after:") {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("after:");
+            out.push_str(&after);
+        }
+    }
+    if let Some(before) = f.date_before.as_deref().and_then(sanitize_iso_date) {
+        if !lower.contains("before:") {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str("before:");
+            out.push_str(&before);
+        }
+    }
+    out
+}
+
+fn search_item_key(item: &SearchItem) -> String {
+    match item {
+        SearchItem::Video(v) => format!("v:{}", v.video_id),
+        SearchItem::Channel(c) => format!("c:{}", c.channel_id),
+        SearchItem::Playlist(p) => format!("p:{}", p.playlist_id),
+    }
+}
+
+/// Evaluates granular client-side filters (exact duration range, view count bounds, exclude Shorts).
+pub fn item_matches_client_filters(item: &SearchItem, filters: &SearchFilters) -> bool {
+    if !filters.has_client_side_filters() {
+        return true;
+    }
+
+    match item {
+        SearchItem::Video(v) => {
+            if filters.exclude_shorts
+                && !v.is_live
+                && !v.is_upcoming
+                && v.length_seconds > 0
+                && v.length_seconds <= 60
+            {
+                return false;
+            }
+            if let Some(min_dur) = filters.min_duration_secs {
+                if v.is_live || v.length_seconds < min_dur as i64 {
+                    return false;
+                }
+            }
+            if let Some(max_dur) = filters.max_duration_secs {
+                if v.is_live || v.length_seconds <= 0 || v.length_seconds > max_dur as i64 {
+                    return false;
+                }
+            }
+            if let Some(min_v) = filters.min_views {
+                if v.view_count.is_none_or(|c| c < min_v) {
+                    return false;
+                }
+            }
+            if let Some(max_v) = filters.max_views {
+                if v.view_count.is_none_or(|c| c > max_v) {
+                    return false;
+                }
+            }
+            true
+        }
+        SearchItem::Channel(_) | SearchItem::Playlist(_) => {
+            // Hide non-video cards when video-specific numeric bounds (duration/views) are active.
+            filters.min_duration_secs.is_none()
+                && filters.max_duration_secs.is_none()
+                && filters.min_views.is_none()
+                && filters.max_views.is_none()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_date_range_query_and_filters_video_bounds() {
+        let f = SearchFilters {
+            date_after: Some("2026-12-01".into()),
+            date_before: Some("2026-12-18".into()),
+            min_duration_secs: Some(300),
+            max_duration_secs: Some(1200),
+            min_views: Some(10_000),
+            max_views: Some(500_000),
+            exclude_shorts: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_effective_search_query("deepseek flash", Some(&f)),
+            "deepseek flash after:2026-12-01 before:2026-12-18"
+        );
+
+        let make_vid = |secs: i64, views: Option<u64>| {
+            SearchItem::Video(VideoSummary {
+                video_id: "vid12345678".into(),
+                title: "Demo".into(),
+                author: "Author".into(),
+                author_id: "UC123".into(),
+                length_seconds: secs,
+                view_count: views,
+                published: None,
+                published_text: None,
+                is_live: false,
+                is_upcoming: false,
+                thumbnail_url: None,
+            })
+        };
+
+        assert!(item_matches_client_filters(&make_vid(600, Some(50_000)), &f));
+        assert!(!item_matches_client_filters(&make_vid(45, Some(50_000)), &f)); // short & < min_dur
+        assert!(!item_matches_client_filters(&make_vid(1500, Some(50_000)), &f)); // > max_dur
+        assert!(!item_matches_client_filters(&make_vid(600, Some(5_000)), &f)); // < min_views
+        assert!(!item_matches_client_filters(&make_vid(600, Some(900_000)), &f)); // > max_views
+    }
 
     #[test]
     fn extracts_ytcfg_ytatn_and_player_id_from_watch_html() {

@@ -317,8 +317,8 @@ pub enum SearchDuration {
     Long,
 }
 
-/// Combined YouTube search filter options.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Combined YouTube search filter options (server-side facets + granular client-side ranges).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchFilters {
     #[serde(default)]
@@ -329,11 +329,137 @@ pub struct SearchFilters {
     pub result_type: SearchResultType,
     #[serde(default)]
     pub duration: SearchDuration,
+
+    /// Custom date range lower bound (`YYYY-MM-DD`, mapped to YouTube `after:` operator).
+    #[serde(default)]
+    pub date_after: Option<String>,
+    /// Custom date range upper bound (`YYYY-MM-DD`, mapped to YouTube `before:` operator).
+    #[serde(default)]
+    pub date_before: Option<String>,
+
+    /// Desired number of matching results (triggers auto-pagination when > ~20 or when client filters are active).
+    #[serde(default)]
+    pub max_results: Option<u32>,
+
+    /// Minimum video duration in seconds (client-side + automatic YouTube duration bucket).
+    #[serde(default)]
+    pub min_duration_secs: Option<u64>,
+    /// Maximum video duration in seconds (client-side + automatic YouTube duration bucket).
+    #[serde(default)]
+    pub max_duration_secs: Option<u64>,
+
+    /// Minimum view count (client-side filter on parsed `view_count`).
+    #[serde(default)]
+    pub min_views: Option<u64>,
+    /// Maximum view count (client-side filter on parsed `view_count`).
+    #[serde(default)]
+    pub max_views: Option<u64>,
+
+    /// Exclude short-form clips (`<= 60s`).
+    #[serde(default)]
+    pub exclude_shorts: bool,
+    /// Server-side YouTube `HD` feature flag.
+    #[serde(default)]
+    pub hd_only: bool,
+    /// Server-side YouTube `4K` feature flag.
+    #[serde(default)]
+    pub four_k_only: bool,
+    /// Server-side YouTube `Live` feature flag.
+    #[serde(default)]
+    pub live_only: bool,
+    /// Server-side YouTube `Subtitles/CC` feature flag.
+    #[serde(default)]
+    pub subtitles_only: bool,
+    /// Server-side YouTube `Creative Commons` feature flag.
+    #[serde(default)]
+    pub creative_commons_only: bool,
 }
 
 impl SearchFilters {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    pub fn has_custom_date_range(&self) -> bool {
+        self.date_after
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self
+                .date_before
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    pub fn has_client_side_filters(&self) -> bool {
+        self.min_duration_secs.is_some()
+            || self.max_duration_secs.is_some()
+            || self.min_views.is_some()
+            || self.max_views.is_some()
+            || self.exclude_shorts
+    }
+
+    pub fn has_video_feature_flags(&self) -> bool {
+        self.hd_only
+            || self.four_k_only
+            || self.live_only
+            || self.subtitles_only
+            || self.creative_commons_only
+    }
+
+    /// Effective result count target when multi-page fetching should run.
+    pub fn effective_target_results(&self) -> Option<usize> {
+        if let Some(n) = self.max_results.filter(|&v| v > 0) {
+            return Some((n as usize).clamp(1, 250));
+        }
+        if self.has_client_side_filters() {
+            return Some(25);
+        }
+        None
+    }
+
+    /// Number of non-default filter facets currently active (for UI badge counts).
+    pub fn active_count(&self) -> usize {
+        let mut n = 0;
+        if self.sort_by != SearchSortBy::Relevance {
+            n += 1;
+        }
+        if self.has_custom_date_range() || self.upload_date != SearchUploadDate::Any {
+            n += 1;
+        }
+        if self.result_type != SearchResultType::All {
+            n += 1;
+        }
+        if self.duration != SearchDuration::Any
+            || self.min_duration_secs.is_some()
+            || self.max_duration_secs.is_some()
+        {
+            n += 1;
+        }
+        if self.max_results.is_some_and(|v| v > 0) {
+            n += 1;
+        }
+        if self.min_views.is_some() || self.max_views.is_some() {
+            n += 1;
+        }
+        if self.exclude_shorts {
+            n += 1;
+        }
+        if self.hd_only {
+            n += 1;
+        }
+        if self.four_k_only {
+            n += 1;
+        }
+        if self.live_only {
+            n += 1;
+        }
+        if self.subtitles_only {
+            n += 1;
+        }
+        if self.creative_commons_only {
+            n += 1;
+        }
+        n
     }
 }
 
@@ -369,6 +495,12 @@ pub struct SearchResults {
     pub items: Vec<SearchItem>,
     #[serde(default)]
     pub continuation: Option<String>,
+    /// Number of YouTube search pages fetched to produce this batch.
+    #[serde(default)]
+    pub pages_scanned: u32,
+    /// Total raw items inspected across scanned pages before client-side filters.
+    #[serde(default)]
+    pub raw_scanned: u32,
 }
 
 /// SponsorBlock segment category.

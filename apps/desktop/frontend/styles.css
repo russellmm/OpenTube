@@ -1515,14 +1515,26 @@ kbd {
 /* Search Filters Bar */
 .search-filters-panel {
   display: flex;
-  flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 14px;
+  flex-direction: column;
+  gap: 12px;
   background: var(--bg-elev);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 12px 16px;
+  padding: 14px 16px;
   margin-bottom: 18px;
+}
+
+.search-filters-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 14px;
+}
+
+.search-filters-bottom {
+  align-items: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 .search-filter-group {
@@ -1539,8 +1551,87 @@ kbd {
   color: var(--text-muted);
 }
 
+.search-range-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.search-range-sep {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.filter-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm, 6px);
+  padding: 6px 9px;
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+  color-scheme: dark;
+}
+
+.filter-input:focus {
+  border-color: var(--accent);
+}
+
+.filter-date {
+  width: 136px;
+}
+
+.filter-num {
+  width: 114px;
+}
+
+.search-feature-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.filter-chip:hover {
+  border-color: var(--accent);
+}
+
+.filter-chip input[type="checkbox"] {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.filter-chip:has(input:checked) {
+  border-color: var(--accent);
+  background: rgba(239, 68, 68, 0.14);
+}
+
 .search-filter-actions {
   margin-left: auto;
+  display: flex;
+  gap: 8px;
+}
+
+.search-summary-bar {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 12px;
 }
 
 /* Upcoming Premiere Cards & Watch Slate */

@@ -322,6 +322,24 @@ async fn handle_search(args: &[String]) -> Result<(), String> {
         upload_date,
         result_type,
         duration,
+        date_after: parse_flag_value(args, "--after"),
+        date_before: parse_flag_value(args, "--before"),
+        max_results: parse_flag_value(args, "--limit")
+            .and_then(|v| v.parse::<u32>().ok()),
+        min_duration_secs: parse_flag_value(args, "--min-duration")
+            .and_then(|v| v.parse::<u64>().ok()),
+        max_duration_secs: parse_flag_value(args, "--max-duration")
+            .and_then(|v| v.parse::<u64>().ok()),
+        min_views: parse_flag_value(args, "--min-views")
+            .and_then(|v| v.parse::<u64>().ok()),
+        max_views: parse_flag_value(args, "--max-views")
+            .and_then(|v| v.parse::<u64>().ok()),
+        exclude_shorts: args.iter().any(|a| a == "--exclude-shorts"),
+        hd_only: args.iter().any(|a| a == "--hd"),
+        four_k_only: args.iter().any(|a| a == "--4k"),
+        live_only: args.iter().any(|a| a == "--live"),
+        subtitles_only: args.iter().any(|a| a == "--cc"),
+        creative_commons_only: args.iter().any(|a| a == "--creative-commons"),
     };
     let creds = load_creds(args);
     let client = InnerTubeClient::new().map_err(|e| e.to_string())?;
@@ -331,11 +349,12 @@ async fn handle_search(args: &[String]) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
 
     println!(
-        "Search results for {:?} (filters={:?}, signed_in={}, items={}, has_more={}):",
+        "Search results for {:?} (signed_in={}, items={}, pages_scanned={}, raw_scanned={}, has_more={}):",
         query,
-        filters,
         creds.is_signed_in(),
         res.items.len(),
+        res.pages_scanned,
+        res.raw_scanned,
         res.continuation.is_some()
     );
     for item in res.items.iter().take(8) {

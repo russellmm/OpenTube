@@ -2,7 +2,7 @@
 
 [package]
 name = "ot-ui-wasm"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Clean-room Rust WASM frontend for OpenTube desktop application"

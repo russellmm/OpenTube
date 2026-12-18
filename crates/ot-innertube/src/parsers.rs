@@ -936,13 +936,18 @@ pub fn unwrap_youtube_redirect(raw: &str) -> String {
 
 /// Encodes `SearchFilters` into YouTube's InnerTube `/youtubei/v1/search` protobuf `params` string.
 ///
-/// Returns `None` when all filters are set to their defaults.
+/// Automatically picks the tightest matching YouTube server-side duration bucket when exact
+/// `min_duration_secs` / `max_duration_secs` bounds are specified, omits the coarse upload-date
+/// preset when a custom `after:`/`before:` date range is active, and encodes server-side feature
+/// flags (`HD`, `4K`, `Live`, `Subtitles/CC`, `Creative Commons`).
+///
+/// Returns `None` when no server-side protobuf facets are needed.
 pub fn encode_search_filters(filters: &SearchFilters) -> Option<String> {
     if filters.is_default() {
         return None;
     }
 
-    let mut outer = Vec::with_capacity(16);
+    let mut outer = Vec::with_capacity(24);
 
     // Field 1 (varint): Sort order (0=relevance, 1=rating, 2=upload_date, 3=view_count).
     let sort_code: Option<u8> = match filters.sort_by {
@@ -957,21 +962,39 @@ pub fn encode_search_filters(filters: &SearchFilters) -> Option<String> {
     }
 
     // Field 2 (length-delimited submessage): filter facets.
-    let mut sub = Vec::with_capacity(12);
-    let date_code: Option<u8> = match filters.upload_date {
-        SearchUploadDate::Any => None,
-        SearchUploadDate::LastHour => Some(1),
-        SearchUploadDate::Today => Some(2),
-        SearchUploadDate::ThisWeek => Some(3),
-        SearchUploadDate::ThisMonth => Some(4),
-        SearchUploadDate::ThisYear => Some(5),
+    let mut sub = Vec::with_capacity(20);
+
+    // Omit coarse upload_date preset when a custom `after:`/`before:` date range is active.
+    let date_code: Option<u8> = if filters.has_custom_date_range() {
+        None
+    } else {
+        match filters.upload_date {
+            SearchUploadDate::Any => None,
+            SearchUploadDate::LastHour => Some(1),
+            SearchUploadDate::Today => Some(2),
+            SearchUploadDate::ThisWeek => Some(3),
+            SearchUploadDate::ThisMonth => Some(4),
+            SearchUploadDate::ThisYear => Some(5),
+        }
     };
     if let Some(code) = date_code {
         sub.push(0x08);
         sub.push(code);
     }
 
-    let type_code: Option<u8> = match filters.result_type {
+    // YouTube requires type=Video when video-only feature flags are set.
+    let effective_type = if filters.result_type == SearchResultType::All
+        && (filters.has_video_feature_flags()
+            || filters.min_duration_secs.is_some()
+            || filters.max_duration_secs.is_some()
+            || filters.min_views.is_some()
+            || filters.max_views.is_some())
+    {
+        SearchResultType::Video
+    } else {
+        filters.result_type
+    };
+    let type_code: Option<u8> = match effective_type {
         SearchResultType::All => None,
         SearchResultType::Video => Some(1),
         SearchResultType::Channel => Some(2),
@@ -982,7 +1005,18 @@ pub fn encode_search_filters(filters: &SearchFilters) -> Option<String> {
         sub.push(code);
     }
 
-    let dur_code: Option<u8> = match filters.duration {
+    // Determine effective server-side duration bucket (explicit preset, or auto-tightened from exact bounds).
+    let effective_dur = if filters.duration != SearchDuration::Any {
+        filters.duration
+    } else {
+        match (filters.min_duration_secs, filters.max_duration_secs) {
+            (_, Some(max_s)) if max_s <= 240 => SearchDuration::Short,
+            (Some(min_s), Some(max_s)) if min_s >= 240 && max_s <= 1200 => SearchDuration::Medium,
+            (Some(min_s), _) if min_s >= 1200 => SearchDuration::Long,
+            _ => SearchDuration::Any,
+        }
+    };
+    let dur_code: Option<u8> = match effective_dur {
         SearchDuration::Any => None,
         SearchDuration::Short => Some(1),
         SearchDuration::Long => Some(2),
@@ -991,6 +1025,28 @@ pub fn encode_search_filters(filters: &SearchFilters) -> Option<String> {
     if let Some(code) = dur_code {
         sub.push(0x18);
         sub.push(code);
+    }
+
+    // Server-side feature flags inside the filter submessage (varint bool = 1).
+    if filters.hd_only {
+        sub.push(0x20); // field 4
+        sub.push(0x01);
+    }
+    if filters.subtitles_only {
+        sub.push(0x28); // field 5
+        sub.push(0x01);
+    }
+    if filters.creative_commons_only {
+        sub.push(0x30); // field 6
+        sub.push(0x01);
+    }
+    if filters.live_only {
+        sub.push(0x40); // field 8
+        sub.push(0x01);
+    }
+    if filters.four_k_only {
+        sub.push(0x70); // field 14
+        sub.push(0x01);
     }
 
     if !sub.is_empty() {
@@ -1860,8 +1916,34 @@ mod tests {
             upload_date: SearchUploadDate::Today,
             result_type: SearchResultType::All,
             duration: SearchDuration::Long,
+            ..Default::default()
         };
         assert!(encode_search_filters(&f_combo).is_some());
+
+        // Auto-tightened duration bucket: 8m..15m (480..900s) -> type=Video + Medium (0x18 0x03)
+        let f_exact_med = SearchFilters {
+            min_duration_secs: Some(480),
+            max_duration_secs: Some(900),
+            ..Default::default()
+        };
+        // 0x12 0x04 0x10 0x01 0x18 0x03 => "EgQQARgD"
+        assert_eq!(encode_search_filters(&f_exact_med).as_deref(), Some("EgQQARgD"));
+
+        // Server-side 4K flag automatically implies type=Video (0x10 0x01 0x70 0x01)
+        let f_4k = SearchFilters {
+            four_k_only: true,
+            ..Default::default()
+        };
+        // 0x12 0x04 0x10 0x01 0x70 0x01 => "EgQQAXAB"
+        assert_eq!(encode_search_filters(&f_4k).as_deref(), Some("EgQQAXAB"));
+
+        // Custom date range suppresses coarse upload_date preset in protobuf params.
+        let f_custom_date = SearchFilters {
+            upload_date: SearchUploadDate::Today,
+            date_after: Some("2026-12-01".into()),
+            ..Default::default()
+        };
+        assert_eq!(encode_search_filters(&f_custom_date), None);
     }
 
     #[test]
