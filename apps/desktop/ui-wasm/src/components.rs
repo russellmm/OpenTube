@@ -448,6 +448,7 @@ pub fn show_shortcuts_modal() {
       <tr><td><kbd>F</kbd></td><td>Toggle Fullscreen</td></tr>
       <tr><td><kbd>T</kbd></td><td>Toggle Full-Window Theater Mode</td></tr>
       <tr><td><kbd>C</kbd></td><td>Toggle Captions</td></tr>
+      <tr><td><kbd>I</kbd> / <kbd>O</kbd></td><td>Set Clip Mark In / Mark Out at current playhead</td></tr>
       <tr><td><kbd>&lt;</kbd> / <kbd>&gt;</kbd></td><td>Decrease / Increase playback speed (0.25x steps)</td></tr>
       <tr><td><kbd>/</kbd></td><td>Focus Search bar</td></tr>
       <tr><td><kbd>Alt+←</kbd> / <kbd>Alt+→</kbd></td><td>Navigate Back / Forward</td></tr>

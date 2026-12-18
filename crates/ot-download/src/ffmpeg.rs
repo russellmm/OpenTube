@@ -395,8 +395,14 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
 }
 
 /// Losslessly muxes a video stream and audio stream into `.mp4` or `.mkv` using `-c copy`
-/// (zero video or audio re-encoding). When `clip` is provided, trims cleanly to `[start..end]`
-/// at the nearest keyframe using `-copyts` + `-avoid_negative_ts make_zero`.
+/// (zero video or audio re-encoding).
+///
+/// When `clip` is provided, uses a 2-step StreamCut-style **input-side keyframe seek**:
+/// 1. Muxes the downloaded SABR clip window into a temp `.mp4`/`.mkv` preserving original
+///    timestamps (`-copyts -c copy`), which builds a clean keyframe seek index and preserves
+///    exact sub-millisecond timebases.
+/// 2. Cuts using input-side `-ss <start> -i <window> -t <dur> -c copy -avoid_negative_ts make_zero`,
+///    so frame 0 is guaranteed to be a clean IDR keyframe aligned with audio at `0:00` (zero stutter).
 #[allow(clippy::too_many_arguments)]
 pub async fn mux_video_and_audio(
     ffmpeg_bin: &Path,
@@ -422,28 +428,112 @@ pub async fn mux_video_and_audio(
     std::fs::create_dir_all(parent)?;
     let tmp_output = parent.join(format!(".opentube_mux_{}.{ext}", uuid::Uuid::new_v4()));
 
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
-    if clip.is_some() {
-        cmd.arg("-copyts");
+    if let Some(c) = clip {
+        // Step A: Losslessly mux the clipped SABR window into a seekable temp file preserving PTS.
+        let win_dir = video_path.parent().unwrap_or(parent);
+        let tmp_window = win_dir.join(format!(".opentube_win_{}.{ext}", uuid::Uuid::new_v4()));
+
+        let mut win_cmd = Command::new(ffmpeg_bin);
+        win_cmd
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-copyts"])
+            .arg("-i")
+            .arg(video_path)
+            .arg("-i")
+            .arg(audio_path)
+            .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
+        if ext == "mp4" {
+            win_cmd.args(["-movflags", "+faststart"]);
+        }
+        win_cmd
+            .arg(&tmp_window)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        apply_no_window_tokio(&mut win_cmd);
+
+        let mut win_child = win_cmd.spawn()?;
+        match wait_child_cancellable(&mut win_child, cancel).await {
+            Ok(Ok(())) => {}
+            Ok(Err(stderr_msg)) => {
+                let _ = std::fs::remove_file(&tmp_window);
+                return Err(DownloadError::FfmpegFailed(stderr_msg));
+            }
+            Err(cancel_err) => {
+                let _ = std::fs::remove_file(&tmp_window);
+                return Err(cancel_err);
+            }
+        }
+
+        // Step B: StreamCut-style input-side keyframe seek (-ss BEFORE -i) + -t duration + -c copy.
+        let clip_dur = c.duration_seconds().max(1);
+        let mut cut_cmd = Command::new(ffmpeg_bin);
+        cut_cmd
+            .args(["-y", "-hide_banner", "-loglevel", "error"])
+            .arg("-ss")
+            .arg(c.start_seconds.to_string())
+            .arg("-i")
+            .arg(&tmp_window)
+            .arg("-t")
+            .arg(clip_dur.to_string())
+            .args([
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a:0",
+                "-c",
+                "copy",
+                "-avoid_negative_ts",
+                "make_zero",
+            ]);
+        if !title.trim().is_empty() {
+            cut_cmd
+                .arg("-metadata")
+                .arg(format!("title={}", title.trim()));
+        }
+        if !author.trim().is_empty() {
+            cut_cmd
+                .arg("-metadata")
+                .arg(format!("artist={}", author.trim()));
+        }
+        if ext == "mp4" {
+            cut_cmd.args(["-movflags", "+faststart"]);
+        }
+        cut_cmd
+            .arg(&tmp_output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        apply_no_window_tokio(&mut cut_cmd);
+
+        let mut cut_child = cut_cmd.spawn()?;
+        let cut_res = wait_child_cancellable(&mut cut_child, cancel).await;
+        let _ = std::fs::remove_file(&tmp_window);
+        return match cut_res {
+            Ok(Ok(())) => {
+                if output_path.exists() {
+                    let _ = std::fs::remove_file(output_path);
+                }
+                std::fs::rename(&tmp_output, output_path)?;
+                Ok(())
+            }
+            Ok(Err(stderr_msg)) => {
+                let _ = std::fs::remove_file(&tmp_output);
+                Err(DownloadError::FfmpegFailed(stderr_msg))
+            }
+            Err(cancel_err) => {
+                let _ = std::fs::remove_file(&tmp_output);
+                Err(cancel_err)
+            }
+        };
     }
-    cmd.arg("-i")
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
+        .arg("-i")
         .arg(video_path)
         .arg("-i")
         .arg(audio_path)
-        .args(["-map", "0:v:0", "-map", "1:a:0"]);
-
-    if let Some(c) = clip {
-        cmd.arg("-ss")
-            .arg(c.start_seconds.to_string())
-            .arg("-to")
-            .arg(c.end_seconds.to_string());
-    }
-
-    cmd.args(["-c", "copy"]);
-    if clip.is_some() {
-        cmd.args(["-avoid_negative_ts", "make_zero"]);
-    }
+        .args(["-map", "0:v:0", "-map", "1:a:0", "-c", "copy"]);
 
     if !title.trim().is_empty() {
         cmd.arg("-metadata").arg(format!("title={}", title.trim()));
@@ -482,7 +572,8 @@ pub async fn mux_video_and_audio(
     }
 }
 
-/// Losslessly clips a single pre-muxed input stream (`-c copy`) into `.mp4` or `.mkv`.
+/// Losslessly clips a single pre-muxed input stream (`-c copy`) using StreamCut-style
+/// input-side keyframe seek (`-ss` before `-i`).
 #[allow(clippy::too_many_arguments)]
 pub async fn clip_single_stream(
     ffmpeg_bin: &Path,
@@ -507,14 +598,15 @@ pub async fn clip_single_stream(
     std::fs::create_dir_all(parent)?;
     let tmp_output = parent.join(format!(".opentube_clip_{}.{ext}", uuid::Uuid::new_v4()));
 
+    let clip_dur = clip.duration_seconds().max(1);
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-copyts"])
-        .arg("-i")
-        .arg(input_path)
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"])
         .arg("-ss")
         .arg(clip.start_seconds.to_string())
-        .arg("-to")
-        .arg(clip.end_seconds.to_string())
+        .arg("-i")
+        .arg(input_path)
+        .arg("-t")
+        .arg(clip_dur.to_string())
         .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
 
     if !title.trim().is_empty() {

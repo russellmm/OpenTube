@@ -15,10 +15,21 @@ use crate::tauri_ipc;
 
 pub async fn render(store: &AppStore, force_refresh: bool) {
     let main = dom::main_el();
-    let (list_type, hide_premieres) = {
+    let (list_type, hide_premieres, gen) = {
         let st = store.borrow();
-        (st.settings.list_type, st.settings.hide_upcoming_premieres)
+        (
+            st.settings.list_type,
+            st.settings.hide_upcoming_premieres,
+            st.nav_generation,
+        )
     };
+
+    let refresh_btn_lbl = if force_refresh {
+        "Refreshing..."
+    } else {
+        "Refresh Feed"
+    };
+    let refresh_btn_dis = if force_refresh { " disabled" } else { "" };
 
     main.set_inner_html(&format!(
         r#"<div class="view-header">
@@ -26,7 +37,7 @@ pub async fn render(store: &AppStore, force_refresh: bool) {
   <div class="btn-row" style="margin:0">
     <button type="button" id="btn-subs-hide-premieres" class="btn{prem_cls}" title="Hide upcoming premieres that are not yet viewable">{prem_lbl}</button>
     <button type="button" id="btn-subs-view-toggle" class="btn" title="Toggle Grid / List layout">{view_lbl}</button>
-    <button type="button" id="btn-refresh-subs" class="btn">Refresh Feed</button>
+    <button type="button" id="btn-refresh-subs" class="btn"{refresh_btn_dis}>{refresh_btn_lbl}</button>
     <button type="button" id="btn-import-file" class="btn-primary">Import File (.db / .csv / .json / .opml)</button>
     <button type="button" id="btn-import-ft" class="btn">Import FreeTube Folder</button>
   </div>
@@ -145,6 +156,9 @@ pub async fn render(store: &AppStore, force_refresh: bool) {
 
     match tauri_ipc::refresh_subscriptions(force_refresh).await {
         Ok(videos) => {
+            if store.borrow().nav_generation != gen {
+                return;
+            }
             {
                 let mut st = store.borrow_mut();
                 st.feed_videos = videos;
@@ -153,10 +167,21 @@ pub async fn render(store: &AppStore, force_refresh: bool) {
             if let Some(h) = dom::by_id("subs-heading") {
                 h.set_text_content(Some(&format!("Subscriptions ({sub_count} channels)")));
             }
+            if let Some(btn) = dom::by_id("btn-refresh-subs") {
+                btn.set_text_content(Some("Refresh Feed"));
+                let _ = btn.remove_attribute("disabled");
+            }
             paint_tag_bar(store);
             paint_feed(store);
+            if force_refresh {
+                dom::toast("Subscriptions feed refreshed.");
+            }
         }
         Err(e) => {
+            if let Some(btn) = dom::by_id("btn-refresh-subs") {
+                btn.set_text_content(Some("Refresh Feed"));
+                let _ = btn.remove_attribute("disabled");
+            }
             dom::toast(&format!("Failed to load subscriptions: {e}"));
             body.set_text_content(Some(&format!("Failed to load subscriptions: {e}")));
         }

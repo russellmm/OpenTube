@@ -328,7 +328,7 @@ impl ClipTrackSpooler {
             .truncate(true)
             .open(&spool_path)?;
 
-        let win_start_ms = clip_start_ms.saturating_sub(6_000).max(0);
+        let win_start_ms = clip_start_ms.saturating_sub(8_000).max(0);
         let win_end_ms = clip_end_ms.saturating_add(3_000).min(duration_ms.max(1));
 
         Ok(Self {

@@ -86,7 +86,13 @@ fn navigate_internal(store: &AppStore, target: Route, push_history: bool) {
         }
 
         match target {
-            Route::Subscriptions => subscriptions::render(&st_clone, false).await,
+            Route::Subscriptions => {
+                let force = {
+                    let mut st = st_clone.borrow_mut();
+                    std::mem::take(&mut st.pending_startup_feed_refresh)
+                };
+                subscriptions::render(&st_clone, force).await;
+            }
             Route::Channels => channels::render_subscribed_channels(&st_clone).await,
             Route::Playlists => playlists::render_local_playlists(&st_clone).await,
             Route::RemotePlaylist(id) => playlists::render_remote_playlist(&st_clone, id).await,

@@ -96,6 +96,8 @@ pub struct AppState {
     pub ffmpeg: FfmpegStatus,
     /// Per-video remembered `(mark_in_secs, mark_out_secs)` for the Download / Clip modal.
     pub clip_marks: HashMap<String, (Option<u64>, Option<u64>)>,
+    /// One-shot flag consumed by `Route::Subscriptions` on initial startup to force a full refresh.
+    pub pending_startup_feed_refresh: bool,
     pub nav_generation: u64,
 }
 
@@ -138,6 +140,7 @@ impl Default for AppState {
             downloads: Vec::new(),
             ffmpeg: FfmpegStatus::default(),
             clip_marks: HashMap::new(),
+            pending_startup_feed_refresh: false,
             nav_generation: 0,
         }
     }

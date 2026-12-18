@@ -322,7 +322,12 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     let download_disabled = if watch.details.is_live || is_upcoming_premiere {
         " disabled title=\"Live streams and upcoming premieres cannot be downloaded\""
     } else {
-        " title=\"Download or clip video (MP4/MKV) or audio only (MP3)\""
+        " title=\"Download full video (MP4/MKV) or audio only (MP3)\""
+    };
+    let clip_disabled = if watch.details.is_live || is_upcoming_premiere {
+        " disabled title=\"Live streams and upcoming premieres cannot be clipped\""
+    } else {
+        " title=\"Open interactive Clip Scrubber (Mark In / Mark Out — keys I / O)\""
     };
 
     let main = dom::main_el();
@@ -345,11 +350,48 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     </div>
     <div class="toolbar-group">
       <button type="button" id="btn-yt-fallback" class="btn" title="Switch between OpenTube player and YouTube's own player">YouTube Player</button>
-      <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download / Clip</button>
+      <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download</button>
+      <button type="button" id="btn-toggle-clip" class="btn"{clip_disabled}>✂ Clip</button>
       <button type="button" id="btn-add-playlist" class="btn">📑 Save</button>
       <button type="button" id="btn-fav" class="btn">★ Favorite</button>
       <button type="button" id="btn-copy-yt" class="btn">Copy Link</button>
       <button type="button" id="btn-open-yt" class="btn">Open in Browser</button>
+    </div>
+  </div>
+
+  <div id="clip-bar" class="clip-bar hidden">
+    <div class="clip-ruler">
+      <span>0:00</span>
+      <span id="clip-ruler-hint">Drag In/Out handles or click timeline to scrub • Keys: I = Set In, O = Set Out</span>
+      <span id="clip-ruler-end">{total_dur_str}</span>
+    </div>
+    <div id="clip-track" class="clip-track" title="Drag In/Out handles or scrub playhead">
+      <div id="clip-range-fill" class="clip-range-fill" style="left:0%;width:100%"></div>
+      <div id="clip-handle-in" class="clip-handle" style="left:0%" title="Drag to adjust Mark In"></div>
+      <div id="clip-handle-out" class="clip-handle" style="left:100%" title="Drag to adjust Mark Out"></div>
+      <div id="clip-playhead" class="clip-playhead" style="left:0%"></div>
+    </div>
+    <div class="clip-controls-row">
+      <div class="clip-marks-group">
+        <span class="video-meta">In</span>
+        <span id="clip-lbl-in" class="clip-tc-badge">0:00</span>
+        <button type="button" id="btn-clip-set-in" class="btn clip-nudge-btn" title="Set Mark In to current playhead (I)">Set In (I)</button>
+        <button type="button" id="btn-clip-in-minus" class="btn clip-nudge-btn" title="Move Mark In earlier 1s">−1s</button>
+        <button type="button" id="btn-clip-in-plus" class="btn clip-nudge-btn" title="Move Mark In later 1s">+1s</button>
+
+        <span class="video-meta" style="margin-left:8px">Out</span>
+        <span id="clip-lbl-out" class="clip-tc-badge">{total_dur_str}</span>
+        <button type="button" id="btn-clip-set-out" class="btn clip-nudge-btn" title="Set Mark Out to current playhead (O)">Set Out (O)</button>
+        <button type="button" id="btn-clip-out-minus" class="btn clip-nudge-btn" title="Move Mark Out earlier 1s">−1s</button>
+        <button type="button" id="btn-clip-out-plus" class="btn clip-nudge-btn" title="Move Mark Out later 1s">+1s</button>
+
+        <span id="clip-lbl-len" class="clip-len-badge">Length: {total_dur_str}</span>
+      </div>
+      <div class="btn-row" style="margin:0">
+        <button type="button" id="btn-clip-preview" class="btn" title="Play from Mark In and auto-pause at Mark Out">▶ Preview Clip</button>
+        <button type="button" id="btn-clip-download" class="btn-primary">⬇ Download Clip...</button>
+        <button type="button" id="btn-clip-close" class="icon-btn" title="Close Clip Scrubber">✕</button>
+      </div>
     </div>
   </div>
 
@@ -413,6 +455,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         // Wire custom YouTube-style overlay controls & live storyboard seek preview
         let chapters = parse_description_chapters(&watch.details.description_text);
         wire_player_controls(store, watch, &video_el, chapters);
+        wire_clip_scrubber(store, watch, &video_el);
 
         // Mount media stream (Audio-only, Shaka DASH, or legacy muxed)
         mount_selected_stream(store, watch, start_time, audio_only).await;
@@ -1551,6 +1594,422 @@ fn wire_player_controls(
             if !drag.get() {
                 hide();
             }
+        });
+    }
+}
+
+// =============================================================================
+// StreamCut-style Interactive Clip Scrubber Bar & Keyboard Mark In / Mark Out
+// =============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipDragMode {
+    None,
+    MarkIn,
+    MarkOut,
+    Playhead,
+}
+
+fn read_clip_bounds(store: &AppStore, video_id: &str, dur_secs: u64) -> (u64, u64) {
+    let max_d = dur_secs.max(1);
+    let saved = store.borrow().clip_marks.get(video_id).copied();
+    let start = saved.and_then(|(a, _)| a).unwrap_or(0).min(max_d.saturating_sub(1));
+    let end = saved
+        .and_then(|(_, b)| b)
+        .unwrap_or(max_d)
+        .clamp(start.saturating_add(1).min(max_d), max_d);
+    (start, end)
+}
+
+fn paint_clip_bar_visuals(start: u64, end: u64, playhead: f64, dur: f64) {
+    let d = dur.max(1.0);
+    let in_pct = ((start as f64 / d) * 100.0).clamp(0.0, 100.0);
+    let out_pct = ((end as f64 / d) * 100.0).clamp(in_pct, 100.0);
+    let ph_pct = ((playhead / d) * 100.0).clamp(0.0, 100.0);
+
+    if let Some(fill) = dom::by_id_html("clip-range-fill") {
+        let _ = fill.style().set_property("left", &format!("{in_pct:.3}%"));
+        let _ = fill
+            .style()
+            .set_property("width", &format!("{:.3}%", (out_pct - in_pct).max(0.2)));
+    }
+    if let Some(hi) = dom::by_id_html("clip-handle-in") {
+        let _ = hi.style().set_property("left", &format!("{in_pct:.3}%"));
+    }
+    if let Some(ho) = dom::by_id_html("clip-handle-out") {
+        let _ = ho.style().set_property("left", &format!("{out_pct:.3}%"));
+    }
+    if let Some(ph) = dom::by_id_html("clip-playhead") {
+        let _ = ph.style().set_property("left", &format!("{ph_pct:.3}%"));
+    }
+    if let Some(li) = dom::by_id("clip-lbl-in") {
+        li.set_text_content(Some(&format_time_clock(start as f64)));
+    }
+    if let Some(lo) = dom::by_id("clip-lbl-out") {
+        lo.set_text_content(Some(&format_time_clock(end as f64)));
+    }
+    if let Some(ll) = dom::by_id("clip-lbl-len") {
+        ll.set_text_content(Some(&format!(
+            "Length: {}",
+            format_time_clock(end.saturating_sub(start) as f64)
+        )));
+    }
+    if let Some(re) = dom::by_id("clip-ruler-end") {
+        re.set_text_content(Some(&format_time_clock(d)));
+    }
+}
+
+fn open_clip_bar_ui(open: bool) {
+    if let Some(bar) = dom::by_id("clip-bar") {
+        let _ = bar.class_list().toggle_with_force("hidden", !open);
+    }
+    if let Some(btn) = dom::by_id("btn-toggle-clip") {
+        let _ = btn.class_list().toggle_with_force("btn-active", open);
+    }
+}
+
+/// Sets Mark In to the active Watch player's current playhead (keyboard shortcut `I`).
+pub fn clip_mark_in_from_playhead(store: &AppStore) {
+    let Some((video_id, fallback_len)) = store
+        .borrow()
+        .watch
+        .as_ref()
+        .filter(|w| !w.details.is_live && !w.details.is_upcoming)
+        .map(|w| (w.details.video_id.clone(), w.details.length_seconds))
+    else {
+        return;
+    };
+    let Some(video) = dom::by_id_video("video-player") else {
+        return;
+    };
+    let dur = effective_duration(&video, fallback_len);
+    let dur_u = dur.floor().max(1.0) as u64;
+    let cur = (video.current_time().max(0.0).floor() as u64).min(dur_u.saturating_sub(1));
+    let (_, prev_out) = read_clip_bounds(store, &video_id, dur_u);
+    let next_out = if prev_out <= cur {
+        dur_u
+    } else {
+        prev_out
+    };
+    store
+        .borrow_mut()
+        .clip_marks
+        .insert(video_id, (Some(cur), Some(next_out)));
+    open_clip_bar_ui(true);
+    paint_clip_bar_visuals(cur, next_out, video.current_time().max(0.0), dur);
+    show_player_hud(&format!("✂ Mark In: {}", format_time_clock(cur as f64)));
+}
+
+/// Sets Mark Out to the active Watch player's current playhead (keyboard shortcut `O`).
+pub fn clip_mark_out_from_playhead(store: &AppStore) {
+    let Some((video_id, fallback_len)) = store
+        .borrow()
+        .watch
+        .as_ref()
+        .filter(|w| !w.details.is_live && !w.details.is_upcoming)
+        .map(|w| (w.details.video_id.clone(), w.details.length_seconds))
+    else {
+        return;
+    };
+    let Some(video) = dom::by_id_video("video-player") else {
+        return;
+    };
+    let dur = effective_duration(&video, fallback_len);
+    let dur_u = dur.floor().max(1.0) as u64;
+    let cur = (video.current_time().max(0.0).floor() as u64).clamp(1, dur_u);
+    let (prev_in, _) = read_clip_bounds(store, &video_id, dur_u);
+    let next_in = if prev_in >= cur {
+        0
+    } else {
+        prev_in
+    };
+    store
+        .borrow_mut()
+        .clip_marks
+        .insert(video_id, (Some(next_in), Some(cur)));
+    open_clip_bar_ui(true);
+    paint_clip_bar_visuals(next_in, cur, video.current_time().max(0.0), dur);
+    show_player_hud(&format!("✂ Mark Out: {}", format_time_clock(cur as f64)));
+}
+
+fn wire_clip_scrubber(
+    store: &AppStore,
+    watch: &WatchSessionResponse,
+    video_el: &web_sys::HtmlVideoElement,
+) {
+    let video_id = watch.details.video_id.clone();
+    let session_id = watch.session_id.clone();
+    let title = watch.details.title.clone();
+    let fallback_len = watch.details.length_seconds;
+    let previewing = Rc::new(Cell::new(false));
+    let drag_mode = Rc::new(Cell::new(ClipDragMode::None));
+    let last_scrub_ms = Rc::new(Cell::new(0.0f64));
+
+    let refresh_clip_ui = {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        Rc::new(move || {
+            let dur = effective_duration(&vid, fallback_len);
+            let dur_u = dur.floor().max(1.0) as u64;
+            let (s, e) = read_clip_bounds(&st, &vid_id, dur_u);
+            paint_clip_bar_visuals(s, e, vid.current_time().max(0.0), dur);
+        })
+    };
+
+    // Toggle Clip Scrubber bar
+    {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        let ref_ui = refresh_clip_ui.clone();
+        dom::on_click_id("btn-toggle-clip", move |_| {
+            let currently_hidden = dom::by_id("clip-bar")
+                .map(|b| b.class_list().contains("hidden"))
+                .unwrap_or(true);
+            if currently_hidden {
+                let dur_u = effective_duration(&vid, fallback_len).floor().max(1.0) as u64;
+                let (s, e) = read_clip_bounds(&st, &vid_id, dur_u);
+                st.borrow_mut()
+                    .clip_marks
+                    .insert(vid_id.clone(), (Some(s), Some(e)));
+                open_clip_bar_ui(true);
+                ref_ui();
+            } else {
+                open_clip_bar_ui(false);
+            }
+        });
+    }
+
+    {
+        let prev = previewing.clone();
+        dom::on_click_id("btn-clip-close", move |_| {
+            prev.set(false);
+            open_clip_bar_ui(false);
+        });
+    }
+
+    // Set In / Set Out buttons
+    {
+        let st = store.clone();
+        dom::on_click_id("btn-clip-set-in", move |_| {
+            clip_mark_in_from_playhead(&st);
+        });
+    }
+    {
+        let st = store.clone();
+        dom::on_click_id("btn-clip-set-out", move |_| {
+            clip_mark_out_from_playhead(&st);
+        });
+    }
+
+    // Nudge helper (±1s with instant live frame seek)
+    let make_nudge = |is_in: bool, delta: i64| {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        move |_: web_sys::MouseEvent| {
+            let dur = effective_duration(&vid, fallback_len);
+            let dur_u = dur.floor().max(1.0) as u64;
+            let (mut s, mut e) = read_clip_bounds(&st, &vid_id, dur_u);
+            let seek_target = if is_in {
+                let next = (s as i64 + delta).clamp(0, (e.saturating_sub(1)) as i64) as u64;
+                s = next;
+                next
+            } else {
+                let next = (e as i64 + delta).clamp((s + 1) as i64, dur_u as i64) as u64;
+                e = next;
+                next
+            };
+            st.borrow_mut()
+                .clip_marks
+                .insert(vid_id.clone(), (Some(s), Some(e)));
+            vid.set_current_time(seek_target as f64);
+            paint_clip_bar_visuals(s, e, seek_target as f64, dur);
+        }
+    };
+    dom::on_click_id("btn-clip-in-minus", make_nudge(true, -1));
+    dom::on_click_id("btn-clip-in-plus", make_nudge(true, 1));
+    dom::on_click_id("btn-clip-out-minus", make_nudge(false, -1));
+    dom::on_click_id("btn-clip-out-plus", make_nudge(false, 1));
+
+    // Preview Clip: jump to Mark In, play, and auto-pause at Mark Out
+    {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        let prev = previewing.clone();
+        dom::on_click_id("btn-clip-preview", move |_| {
+            let dur_u = effective_duration(&vid, fallback_len).floor().max(1.0) as u64;
+            let (s, _e) = read_clip_bounds(&st, &vid_id, dur_u);
+            prev.set(true);
+            vid.set_current_time(s as f64);
+            let _ = vid.play();
+            show_player_hud(&format!("▶ Previewing from {}", format_time_clock(s as f64)));
+        });
+    }
+
+    // Open Download modal with Clip range pre-selected
+    {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let sid = session_id;
+        let ttl = title;
+        let vid = video_el.clone();
+        dom::on_click_id("btn-clip-download", move |_| {
+            let dur_u = effective_duration(&vid, fallback_len).floor().max(1.0) as u64;
+            let (s, e) = read_clip_bounds(&st, &vid_id, dur_u);
+            st.borrow_mut()
+                .clip_marks
+                .insert(vid_id.clone(), (Some(s), Some(e)));
+            crate::views::downloads::show_download_modal(
+                &st,
+                vid_id.clone(),
+                Some(sid.clone()),
+                ttl.clone(),
+            );
+        });
+    }
+
+    // Keep clip playhead synced during playback + auto-pause at Mark Out during Preview Clip
+    {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        let prev = previewing.clone();
+        let dm = drag_mode.clone();
+        dom::on_event(video_el, "timeupdate", move |_| {
+            let bar_hidden = dom::by_id("clip-bar")
+                .map(|b| b.class_list().contains("hidden"))
+                .unwrap_or(true);
+            if bar_hidden && !prev.get() {
+                return;
+            }
+            let dur = effective_duration(&vid, fallback_len);
+            let dur_u = dur.floor().max(1.0) as u64;
+            let (s, e) = read_clip_bounds(&st, &vid_id, dur_u);
+            let cur = vid.current_time().max(0.0);
+            if prev.get() && cur >= e as f64 {
+                prev.set(false);
+                let _ = vid.pause();
+                vid.set_current_time(e as f64);
+                show_player_hud(&format!("⏸ Clip end ({})", format_time_clock(e as f64)));
+            }
+            if dm.get() == ClipDragMode::None && !bar_hidden {
+                paint_clip_bar_visuals(s, e, cur, dur);
+            }
+        });
+    }
+
+    // StreamCut-style interactive dragging on #clip-track (In handle, Out handle, or Playhead)
+    let Some(track) = dom::by_id("clip-track") else {
+        return;
+    };
+
+    let apply_drag = {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        let trk = track.clone();
+        let dm = drag_mode.clone();
+        let last_ms = last_scrub_ms.clone();
+        Rc::new(move |client_x: f64, force_seek: bool| {
+            let rect = trk.get_bounding_client_rect();
+            let w = rect.width().max(1.0);
+            let frac = ((client_x - rect.left()) / w).clamp(0.0, 1.0);
+            let dur = effective_duration(&vid, fallback_len);
+            let dur_u = dur.floor().max(1.0) as u64;
+            let t = frac * dur;
+            let t_u = t.round() as u64;
+
+            let (mut s, mut e) = read_clip_bounds(&st, &vid_id, dur_u);
+            let target_seek = match dm.get() {
+                ClipDragMode::MarkIn => {
+                    s = t_u.min(e.saturating_sub(1));
+                    st.borrow_mut()
+                        .clip_marks
+                        .insert(vid_id.clone(), (Some(s), Some(e)));
+                    s as f64
+                }
+                ClipDragMode::MarkOut => {
+                    e = t_u.clamp(s.saturating_add(1).min(dur_u), dur_u);
+                    st.borrow_mut()
+                        .clip_marks
+                        .insert(vid_id.clone(), (Some(s), Some(e)));
+                    e as f64
+                }
+                ClipDragMode::Playhead => t,
+                ClipDragMode::None => return,
+            };
+
+            paint_clip_bar_visuals(s, e, target_seek, dur);
+
+            // Throttle live video scrubbing to ~8 Hz (125ms) during drag, exact seek on release.
+            let now = js_sys::Date::now();
+            if force_seek || (now - last_ms.get()) >= 125.0 {
+                last_ms.set(now);
+                vid.set_current_time(target_seek);
+            }
+        })
+    };
+
+    {
+        let st = store.clone();
+        let vid_id = video_id.clone();
+        let vid = video_el.clone();
+        let trk = track.clone();
+        let dm = drag_mode.clone();
+        let prev = previewing.clone();
+        let apply = apply_drag.clone();
+        dom::on_pointer(&track, "pointerdown", move |ev| {
+            ev.prevent_default();
+            prev.set(false);
+            let _ = trk.set_pointer_capture(ev.pointer_id());
+
+            let rect = trk.get_bounding_client_rect();
+            let w = rect.width().max(1.0);
+            let dur = effective_duration(&vid, fallback_len);
+            let dur_u = dur.floor().max(1.0) as u64;
+            let (s, e) = read_clip_bounds(&st, &vid_id, dur_u);
+            let x_in = rect.left() + (s as f64 / dur.max(1.0)) * w;
+            let x_out = rect.left() + (e as f64 / dur.max(1.0)) * w;
+            let cx = ev.client_x() as f64;
+
+            let dist_in = (cx - x_in).abs();
+            let dist_out = (cx - x_out).abs();
+            let mode = if dist_in <= 14.0 && dist_in <= dist_out {
+                ClipDragMode::MarkIn
+            } else if dist_out <= 14.0 {
+                ClipDragMode::MarkOut
+            } else {
+                ClipDragMode::Playhead
+            };
+            dm.set(mode);
+            apply(cx, true);
+        });
+    }
+
+    {
+        let dm = drag_mode.clone();
+        let apply = apply_drag.clone();
+        dom::on_pointer(&track, "pointermove", move |ev| {
+            if dm.get() != ClipDragMode::None {
+                apply(ev.client_x() as f64, false);
+            }
+        });
+    }
+
+    for ev_name in ["pointerup", "pointercancel"] {
+        let trk = track.clone();
+        let dm = drag_mode.clone();
+        let apply = apply_drag.clone();
+        dom::on_pointer(&track, ev_name, move |ev| {
+            if dm.get() == ClipDragMode::None {
+                return;
+            }
+            apply(ev.client_x() as f64, true);
+            dm.set(ClipDragMode::None);
+            let _ = trk.release_pointer_capture(ev.pointer_id());
         });
     }
 }

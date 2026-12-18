@@ -897,7 +897,7 @@ fn update_clip_feedback(store: &AppStore, video_id: &str, total_secs: u64, is_mp
         note.set_text_content(Some(if is_mp3 {
             "MP3 clips trim to the exact second and keep ID3 tags & album art."
         } else {
-            "Lossless stream copy (-c copy) — video start snaps to the nearest keyframe (~2–5s) with zero re-encoding."
+            "Lossless stream copy (-c copy) with keyframe-aligned input seek — stutter-free playback, zero re-encoding (start snaps to nearest keyframe)."
         }));
     }
 }

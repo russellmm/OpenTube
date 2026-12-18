@@ -45,14 +45,18 @@ pub fn start() {
                 if let Ok(hist) = tauri_ipc::list_history().await {
                     sync_watched_from_history(&st_boot, &hist);
                 }
-                navigate_replace(&st_boot, landing);
+                if refresh_on_startup && landing == Route::Subscriptions {
+                    // Let the initial Subscriptions view itself execute the forced refresh
+                    // (same single code path as clicking "Refresh Feed", zero race condition).
+                    st_boot.borrow_mut().pending_startup_feed_refresh = true;
+                }
+                navigate_replace(&st_boot, landing.clone());
 
-                if refresh_on_startup {
+                if refresh_on_startup && landing != Route::Subscriptions {
+                    // Landing on another view: refresh subscriptions once in the background
+                    // so the cache is already fresh when switching to Subscriptions.
                     let st_bg = st_boot.clone();
                     spawn_local(async move {
-                        if let Some(btn) = dom::by_id("btn-refresh-subs") {
-                            btn.set_text_content(Some("Refreshing..."));
-                        }
                         if let Ok(subs) = tauri_ipc::list_subscriptions().await {
                             st_bg.borrow_mut().subscriptions = subs;
                         }
@@ -65,9 +69,6 @@ pub fn start() {
                             Err(e) => {
                                 dom::toast(&format!("Startup feed refresh failed: {e}"));
                             }
-                        }
-                        if let Some(btn) = dom::by_id("btn-refresh-subs") {
-                            btn.set_text_content(Some("Refresh Feed"));
                         }
                     });
                 }
@@ -496,6 +497,14 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
             }
             "t" => {
                 views::watch::toggle_theater_mode(&st);
+            }
+            "i" => {
+                ev.prevent_default();
+                views::watch::clip_mark_in_from_playhead(&st);
+            }
+            "o" => {
+                ev.prevent_default();
+                views::watch::clip_mark_out_from_playhead(&st);
             }
             "c" => {
                 if let Some(sel) = dom::by_id_select("sel-captions") {
