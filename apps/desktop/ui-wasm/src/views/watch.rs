@@ -24,9 +24,21 @@ use crate::fmt::{
 };
 use crate::state::{confirm_unsubscribe, mark_video_watched, AppStore, Route};
 use crate::tauri_ipc::{self, WatchSessionResponse};
-use crate::views::navigate;
+use crate::views::{navigate, navigate_replace};
 
 pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
+    ACTIVE_VIDEO_ID.with(|id| *id.borrow_mut() = video_id.clone());
+    MANUAL_QUALITY_OVERRIDE.with(|ov| {
+        if ov
+            .borrow()
+            .as_ref()
+            .map(|(saved_vid, _)| saved_vid != &video_id)
+            .unwrap_or(false)
+        {
+            *ov.borrow_mut() = None;
+        }
+    });
+
     {
         let mut st = store.borrow_mut();
         st.skipped_segments.clear();
@@ -713,7 +725,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         let cur = dom::by_id_video("video-player")
             .map(|v| v.current_time().max(0.0))
             .unwrap_or(0.0);
-        navigate(
+        navigate_replace(
             &st_rel,
             Route::Watch {
                 video_id: vid_rel.clone(),
@@ -888,6 +900,7 @@ async fn mount_selected_stream(
         return;
     };
     let settings = store.borrow().settings.clone();
+    let manual_override = saved_manual_quality(&watch.details.video_id);
 
     tauri_ipc::destroy_player().await;
 
@@ -898,19 +911,35 @@ async fn mount_selected_stream(
             .filter(|f| f.has_audio && !f.has_video)
             .collect();
         if !audio_formats.is_empty() {
+            let wanted_lbl = manual_override
+                .as_deref()
+                .and_then(|s| s.strip_prefix("lbl:"));
+            let chosen = wanted_lbl
+                .and_then(|lbl| {
+                    audio_formats.iter().copied().find(|f| {
+                        format!(
+                            "{} ({})",
+                            f.label,
+                            f.mime_type.split(';').next().unwrap_or("")
+                        ) == lbl
+                    })
+                })
+                .unwrap_or(audio_formats[0]);
             let opts: String = audio_formats
                 .iter()
                 .map(|f| {
+                    let selected = f.proxy_url == chosen.proxy_url;
                     format!(
-                        "<option value=\"{}\">{} ({})</option>",
+                        "<option value=\"{}\" {}>{} ({})</option>",
                         escape_html(&f.proxy_url),
+                        if selected { "selected" } else { "" },
                         escape_html(&f.label),
                         escape_html(f.mime_type.split(';').next().unwrap_or(""))
                     )
                 })
                 .collect();
             format_sel.set_inner_html(&opts);
-            video_el.set_src(&audio_formats[0].proxy_url);
+            video_el.set_src(&chosen.proxy_url);
             if start_time > 0.0 {
                 video_el.set_current_time(start_time);
             }
@@ -945,10 +974,16 @@ async fn mount_selected_stream(
             });
         });
 
+        let target_quality = match manual_override.as_deref() {
+            Some("auto") => "auto",
+            Some(v) if v.starts_with("h:") => &v[2..],
+            _ => &settings.default_quality,
+        };
+
         let res = tauri_ipc::mount_dash(
             &video_el,
             &watch.manifest_url,
-            &settings.default_quality,
+            target_quality,
             start_time,
             &on_err,
         )
@@ -977,11 +1012,29 @@ async fn mount_selected_stream(
     }
 
     // Legacy muxed fallback
+    let wanted_lbl = manual_override
+        .as_deref()
+        .and_then(|s| s.strip_prefix("lbl:"));
+    let initial_url = wanted_lbl
+        .and_then(|lbl| {
+            watch.formats.iter().find(|f| {
+                format!(
+                    "{} ({})",
+                    f.label,
+                    f.mime_type.split(';').next().unwrap_or("")
+                ) == lbl
+            })
+        })
+        .map(|f| f.proxy_url.as_str())
+        .or(watch.muxed_stream_url.as_deref())
+        .or_else(|| watch.formats.first().map(|f| f.proxy_url.as_str()))
+        .unwrap_or("");
+
     let opts: String = watch
         .formats
         .iter()
         .map(|f| {
-            let selected = watch.muxed_stream_url.as_deref() == Some(f.proxy_url.as_str());
+            let selected = !initial_url.is_empty() && f.proxy_url == initial_url;
             format!(
                 "<option value=\"{}\" {}>{} ({})</option>",
                 escape_html(&f.proxy_url),
@@ -997,13 +1050,8 @@ async fn mount_selected_stream(
         &opts
     });
 
-    let initial = watch
-        .muxed_stream_url
-        .as_deref()
-        .or_else(|| watch.formats.first().map(|f| f.proxy_url.as_str()))
-        .unwrap_or("");
-    if !initial.is_empty() {
-        video_el.set_src(initial);
+    if !initial_url.is_empty() {
+        video_el.set_src(initial_url);
         if start_time > 0.0 {
             video_el.set_current_time(start_time);
         }
@@ -2041,6 +2089,45 @@ enum SettingsMenuPage {
 
 thread_local! {
     static SETTINGS_MENU_PAGE: Cell<SettingsMenuPage> = const { Cell::new(SettingsMenuPage::Closed) };
+    static ACTIVE_VIDEO_ID: RefCell<String> = const { RefCell::new(String::new()) };
+    static MANUAL_QUALITY_OVERRIDE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+}
+
+pub fn clear_manual_quality_override() {
+    MANUAL_QUALITY_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+}
+
+fn saved_manual_quality(video_id: &str) -> Option<String> {
+    MANUAL_QUALITY_OVERRIDE.with(|ov| {
+        ov.borrow()
+            .as_ref()
+            .filter(|(vid, _)| vid == video_id)
+            .map(|(_, q)| q.clone())
+    })
+}
+
+fn remember_manual_quality(val: &str) {
+    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
+    if vid.is_empty() || val.is_empty() {
+        return;
+    }
+    let token = if val == "auto" || val.starts_with("h:") {
+        val.to_string()
+    } else {
+        let (_, opts) = read_select_options("sel-format");
+        let lbl = opts
+            .into_iter()
+            .find(|(v, _)| v == val)
+            .map(|(_, t)| t)
+            .unwrap_or_default();
+        if lbl.is_empty() {
+            return;
+        }
+        format!("lbl:{lbl}")
+    };
+    MANUAL_QUALITY_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some((vid, token));
+    });
 }
 
 const ICON_CAPTIONS: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg>"#;
@@ -2138,6 +2225,7 @@ fn read_select_options(select_id: &str) -> (String, Vec<(String, String)>) {
 }
 
 fn apply_format_selection(val: &str, show_hud: bool) {
+    remember_manual_quality(val);
     if val == "auto" || val.starts_with("h:") {
         tauri_ipc::bridge_select_dash_quality(val);
         if show_hud {

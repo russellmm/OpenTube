@@ -51,6 +51,10 @@ pub fn navigate_forward(store: &AppStore) {
 
 fn navigate_internal(store: &AppStore, target: Route, push_history: bool) {
     watch::flush_current_watch_progress(store);
+    watch::close_player_settings_menu();
+    if !matches!(target, Route::Watch { .. }) {
+        watch::clear_manual_quality_override();
+    }
     hide_context_menu();
     close_modal();
 
