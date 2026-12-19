@@ -14,6 +14,16 @@ pub struct FormatId {
 }
 
 #[derive(Clone, PartialEq, Message)]
+pub struct TimeRange {
+    #[prost(int64, optional, tag = "1")]
+    pub start_ticks: Option<i64>,
+    #[prost(int64, optional, tag = "2")]
+    pub duration_ticks: Option<i64>,
+    #[prost(int32, optional, tag = "3")]
+    pub timescale: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
 pub struct BufferedRange {
     #[prost(message, optional, tag = "1")]
     pub format_id: Option<FormatId>,
@@ -25,6 +35,8 @@ pub struct BufferedRange {
     pub start_segment_index: Option<i32>,
     #[prost(int32, optional, tag = "5")]
     pub end_segment_index: Option<i32>,
+    #[prost(message, optional, tag = "6")]
+    pub time_range: Option<TimeRange>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -69,8 +81,24 @@ pub struct SabrContext {
 pub struct SabrContextUpdate {
     #[prost(int32, optional, tag = "1")]
     pub r#type: Option<i32>,
+    #[prost(int32, optional, tag = "2")]
+    pub scope: Option<i32>,
     #[prost(bytes = "vec", optional, tag = "3")]
     pub value: Option<Vec<u8>>,
+    #[prost(bool, optional, tag = "4")]
+    pub send_by_default: Option<bool>,
+    #[prost(int32, optional, tag = "5")]
+    pub write_policy: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct SabrContextSendingPolicy {
+    #[prost(int32, repeated, tag = "1")]
+    pub start_policy: Vec<i32>,
+    #[prost(int32, repeated, tag = "2")]
+    pub stop_policy: Vec<i32>,
+    #[prost(int32, repeated, tag = "3")]
+    pub discard_policy: Vec<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -83,6 +111,8 @@ pub struct StreamerContext {
     pub playback_cookie: Option<Vec<u8>>,
     #[prost(message, repeated, tag = "5")]
     pub sabr_contexts: Vec<SabrContext>,
+    #[prost(int32, repeated, tag = "6")]
+    pub unsent_sabr_contexts: Vec<i32>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -129,6 +159,43 @@ pub struct MediaHeader {
     pub format_id: Option<FormatId>,
     #[prost(int64, optional, tag = "14")]
     pub content_length: Option<i64>,
+    #[prost(message, optional, tag = "15")]
+    pub time_range: Option<TimeRange>,
+}
+
+impl MediaHeader {
+    /// Returns the segment start time in milliseconds, falling back to `time_range` ticks.
+    pub fn effective_start_ms(&self) -> Option<i64> {
+        if let Some(ms) = self.start_ms.filter(|&v| v >= 0) {
+            if ms > 0 || self.time_range.is_none() {
+                return Some(ms);
+            }
+        }
+        if let Some(tr) = &self.time_range {
+            if let (Some(ticks), Some(scale)) = (tr.start_ticks, tr.timescale) {
+                if ticks >= 0 && scale > 0 {
+                    return Some((ticks.saturating_mul(1000)) / i64::from(scale));
+                }
+            }
+        }
+        self.start_ms.filter(|&v| v >= 0)
+    }
+
+    /// Returns the segment duration in milliseconds, falling back to `time_range` ticks.
+    pub fn effective_duration_ms(&self) -> Option<i64> {
+        if let Some(ms) = self.duration_ms.filter(|&v| v > 0) {
+            return Some(ms);
+        }
+        if let Some(tr) = &self.time_range {
+            if let (Some(ticks), Some(scale)) = (tr.duration_ticks, tr.timescale) {
+                if ticks > 0 && scale > 0 {
+                    let s = i64::from(scale);
+                    return Some((ticks.saturating_mul(1000) + s - 1) / s);
+                }
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -206,6 +273,7 @@ mod tests {
                 po_token: Some(b"potoken-bytes".to_vec()),
                 playback_cookie: None,
                 sabr_contexts: vec![],
+                unsent_sabr_contexts: vec![],
             }),
         };
 

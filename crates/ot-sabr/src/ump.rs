@@ -154,6 +154,61 @@ pub fn parse_parts(bytes: Bytes) -> Result<Vec<UmpPart>> {
     Ok(parts)
 }
 
+/// Streaming UMP frame decoder that extracts complete [`UmpPart`]s as network chunks arrive.
+#[derive(Debug, Default)]
+pub struct IncrementalUmpParser {
+    buf: BytesMut,
+}
+
+impl IncrementalUmpParser {
+    pub fn new() -> Self {
+        Self {
+            buf: BytesMut::new(),
+        }
+    }
+
+    /// Appends raw response bytes and drains every complete UMP part currently available.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<UmpPart>> {
+        self.buf.extend_from_slice(chunk);
+        let mut parts = Vec::new();
+        let mut offset = 0usize;
+
+        while offset < self.buf.len() {
+            let Some((part_type, n1)) = read_varint(&self.buf[offset..]) else {
+                break;
+            };
+            let Some((part_size, n2)) = read_varint(&self.buf[offset + n1..]) else {
+                break;
+            };
+            let header_len = n1 + n2;
+            let Some(end) = offset
+                .checked_add(header_len)
+                .and_then(|v| v.checked_add(part_size as usize))
+            else {
+                return Err(SabrError::InvalidUmp("UMP part_size overflow".into()));
+            };
+            if end > self.buf.len() {
+                break;
+            }
+            let payload = Bytes::copy_from_slice(&self.buf[offset + header_len..end]);
+            parts.push(UmpPart {
+                part_type,
+                data: payload,
+            });
+            offset = end;
+        }
+
+        if offset > 0 {
+            let _ = self.buf.split_to(offset);
+        }
+        Ok(parts)
+    }
+
+    pub fn has_trailing_bytes(&self) -> bool {
+        !self.buf.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

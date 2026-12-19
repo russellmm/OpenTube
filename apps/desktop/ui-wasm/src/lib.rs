@@ -234,6 +234,19 @@ fn wire_download_events(store: &AppStore) {
     });
     tauri_ipc::bridge_listen_tauri_event("ffmpeg-status", &ff_cb);
     ff_cb.forget();
+
+    #[derive(serde::Deserialize)]
+    struct SabrBackoffPayload {
+        video_id: String,
+        remaining_ms: u64,
+    }
+    let sabr_cb = Closure::<dyn FnMut(JsValue)>::new(move |payload: JsValue| {
+        if let Ok(ev) = serde_wasm_bindgen::from_value::<SabrBackoffPayload>(payload) {
+            views::watch::handle_sabr_backoff(&ev.video_id, ev.remaining_ms);
+        }
+    });
+    tauri_ipc::bridge_listen_tauri_event("sabr-backoff", &sabr_cb);
+    sabr_cb.forget();
 }
 
 fn wire_search_bar(store: &AppStore) {

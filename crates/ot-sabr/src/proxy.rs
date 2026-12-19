@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -24,7 +24,13 @@ use ot_domain::{CaptionTrack, StreamFormat};
 
 use crate::dash::build_dash_mpd_with_options;
 use crate::error::Result;
-use crate::sabr_stream::{parse_http_range, SabrSessionConfig, SabrSessionState};
+use crate::sabr_stream::{
+    parse_http_range, SabrBackoffCallback, SabrSessionConfig, SabrSessionState,
+};
+
+/// Callback invoked when a proxied SABR session waits on a server-imposed backoff timer
+/// (`(video_id, remaining_ms)`, with `0` once the wait clears).
+pub type ProxyBackoffCallback = Arc<dyn Fn(&str, u64) + Send + Sync>;
 
 /// Playback session data registered with the localhost media proxy.
 #[derive(Debug, Clone)]
@@ -54,6 +60,7 @@ struct ProxyState {
     token: String,
     http: reqwest::Client,
     sessions: RwLock<HashMap<String, StoredSession>>,
+    backoff_cb: StdRwLock<Option<ProxyBackoffCallback>>,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +85,7 @@ impl MediaProxyServer {
 
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(30))
             .tcp_keepalive(Some(Duration::from_secs(15)))
             .pool_idle_timeout(Duration::from_secs(60))
             .build()?;
@@ -87,6 +94,7 @@ impl MediaProxyServer {
             token: token.clone(),
             http,
             sessions: RwLock::new(HashMap::new()),
+            backoff_cb: StdRwLock::new(None),
         });
 
         let app = Router::new()
@@ -126,13 +134,34 @@ impl MediaProxyServer {
         format!("http://{}", self.addr)
     }
 
+    /// Installs a listener notified whenever any SABR session pauses for a server backoff timer.
+    pub fn set_backoff_callback(&self, cb: ProxyBackoffCallback) {
+        if let Ok(mut guard) = self.state.backoff_cb.write() {
+            *guard = Some(cb);
+        }
+    }
+
     /// Registers a playback session and returns its unique `session_id` and manifest URL.
     pub async fn register_session(&self, session: RegisteredSession) -> (String, String) {
         let session_id = Uuid::new_v4().to_string();
-        let sabr_state = session
-            .sabr
-            .clone()
-            .map(|cfg| Arc::new(SabrSessionState::new(cfg)));
+        let state_for_cb = Arc::clone(&self.state);
+        let vid_for_cb = session.video_id.clone();
+        let session_backoff_cb: SabrBackoffCallback = Arc::new(move |remaining_ms| {
+            let cb = state_for_cb
+                .backoff_cb
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(cb) = cb {
+                cb(&vid_for_cb, remaining_ms);
+            }
+        });
+        let sabr_state = session.sabr.clone().map(|cfg| {
+            Arc::new(SabrSessionState::with_backoff_callback(
+                cfg,
+                Some(session_backoff_cb),
+            ))
+        });
         {
             let mut guard = self.state.sessions.write().await;
             // Keep memory bounded by retaining only the latest few active sessions.
@@ -231,12 +260,16 @@ fn cors_headers() -> HeaderMap {
     headers
 }
 
+fn cors_error(status: StatusCode) -> Response {
+    (status, cors_headers()).into_response()
+}
+
 async fn handle_health(
     State(state): State<Arc<ProxyState>>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
     if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
+        return cors_error(StatusCode::FORBIDDEN);
     }
     (StatusCode::OK, cors_headers(), "ok").into_response()
 }
@@ -247,7 +280,7 @@ async fn handle_manifest(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
+        return cors_error(StatusCode::FORBIDDEN);
     }
 
     let session = {
@@ -256,7 +289,7 @@ async fn handle_manifest(
     };
 
     let Some(session) = session else {
-        return StatusCode::NOT_FOUND.into_response();
+        return cors_error(StatusCode::NOT_FOUND);
     };
 
     // Always anchor manifest URLs strictly to our bound loopback address (ignore untrusted Host headers).
@@ -289,25 +322,25 @@ async fn handle_stream(
     req_headers: HeaderMap,
 ) -> Response {
     if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
+        return cors_error(StatusCode::FORBIDDEN);
     }
 
     let (session, sabr_state) = {
         let guard = state.sessions.read().await;
         match guard.get(&session_id) {
             Some(s) => (s.meta.clone(), s.sabr_state.clone()),
-            None => return StatusCode::NOT_FOUND.into_response(),
+            None => return cors_error(StatusCode::NOT_FOUND),
         }
     };
 
     let Some(fmt) = session.formats.iter().find(|f| f.itag == itag) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return cors_error(StatusCode::NOT_FOUND);
     };
 
     if fmt.url.is_empty() {
         // Route through SABR UMP streaming engine when no direct URL is present.
         let Some(sabr_arc) = sabr_state else {
-            return StatusCode::BAD_GATEWAY.into_response();
+            return cors_error(StatusCode::BAD_GATEWAY);
         };
         let range = req_headers
             .get(header::RANGE)
@@ -324,7 +357,13 @@ async fn handle_stream(
             .await
         {
             Ok(s) => s,
-            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(err) => {
+                eprintln!(
+                    "[OpenTube SABR] video={} itag={} range={:?} failed: {err}",
+                    session.video_id, fmt.itag, range
+                );
+                return cors_error(StatusCode::BAD_GATEWAY);
+            }
         };
 
         let mut headers = cors_headers();
@@ -386,7 +425,13 @@ async fn handle_stream(
         Ok(resp) => resp,
         Err(_) => match build_upstream().send().await {
             Ok(resp) => resp,
-            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+            Err(err) => {
+                eprintln!(
+                    "[OpenTube Proxy] direct stream video={} itag={} failed: {err}",
+                    session.video_id, fmt.itag
+                );
+                return cors_error(StatusCode::BAD_GATEWAY);
+            }
         },
     };
 
@@ -414,7 +459,7 @@ async fn handle_caption(
     Query(q): Query<TokenQuery>,
 ) -> Response {
     if !authorize(&state, &q) {
-        return StatusCode::FORBIDDEN.into_response();
+        return cors_error(StatusCode::FORBIDDEN);
     }
 
     let session = {
@@ -423,11 +468,11 @@ async fn handle_caption(
     };
 
     let Some(session) = session else {
-        return StatusCode::NOT_FOUND.into_response();
+        return cors_error(StatusCode::NOT_FOUND);
     };
 
     let Some(track) = session.captions.get(index) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return cors_error(StatusCode::NOT_FOUND);
     };
 
     let caption_url = if track.url.contains("fmt=") {
@@ -447,7 +492,7 @@ async fn handle_caption(
         .await
     {
         Ok(r) => r,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(_) => return cors_error(StatusCode::BAD_GATEWAY),
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16())

@@ -8,7 +8,7 @@ mod state;
 mod tray;
 mod youtube_fallback;
 
-use tauri::{Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 
 use ot_domain::WindowBounds;
 use ot_storage::OpenTubeStore;
@@ -175,6 +175,19 @@ fn main() {
         .setup(move |app| {
             let state = tauri::async_runtime::block_on(AppState::initialize(data_dir.clone()))
                 .map_err(|e| std::io::Error::other(format!("AppState init failed: {e}")))?;
+
+            let app_handle_sabr = app.handle().clone();
+            state
+                .proxy
+                .set_backoff_callback(std::sync::Arc::new(move |video_id, remaining_ms| {
+                    let _ = app_handle_sabr.emit(
+                        "sabr-backoff",
+                        serde_json::json!({
+                            "video_id": video_id,
+                            "remaining_ms": remaining_ms,
+                        }),
+                    );
+                }));
 
             restore_window_bounds(app, &state);
             app.manage(state);

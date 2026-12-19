@@ -18,7 +18,7 @@ use ot_domain::StreamFormat;
 
 use crate::error::{Result, SabrError};
 use crate::protos::{
-    BufferedRange, ClientAbrState, ClientInfo, FormatId, SabrContext, StreamerContext,
+    BufferedRange, ClientAbrState, ClientInfo, FormatId, SabrContext, StreamerContext, TimeRange,
     VideoPlaybackAbrRequest,
 };
 use crate::sabr_stream::{parse_sabr_ump_response, SabrMediaSegment, SabrSessionConfig};
@@ -127,8 +127,12 @@ impl DiskTrackWriter {
                 self.init_end = end;
             }
         } else {
-            let start_ms = seg.header.start_ms.unwrap_or(fallback_time_ms).max(0);
-            let duration_ms = seg.header.duration_ms.unwrap_or(5_000).max(1);
+            let start_ms = seg
+                .header
+                .effective_start_ms()
+                .unwrap_or(fallback_time_ms)
+                .max(0);
+            let duration_ms = seg.header.effective_duration_ms().unwrap_or(5_000).max(1);
             let seq = seg.header.sequence_number.unwrap_or(1).max(1) as i32;
             self.segments.insert(
                 offset,
@@ -207,6 +211,11 @@ impl DiskTrackWriter {
                 duration_ms: Some(covered_ms),
                 start_segment_index: Some(1),
                 end_segment_index: Some(covered_seq),
+                time_range: Some(TimeRange {
+                    start_ticks: Some(0),
+                    duration_ticks: Some(covered_ms),
+                    timescale: Some(1000),
+                }),
             };
             (covered_ms, Some(br))
         } else {
@@ -466,12 +475,18 @@ impl ClipTrackSpooler {
         }
 
         if let Some((anchor_ms, covered_end, anchor_seq, end_seq)) = self.contiguous_clip_span() {
+            let dur_ms = covered_end.saturating_sub(anchor_ms).max(1);
             let br = BufferedRange {
                 format_id: Some(format_id_for(&self.fmt)),
                 start_time_ms: Some(anchor_ms),
-                duration_ms: Some(covered_end.saturating_sub(anchor_ms).max(1)),
+                duration_ms: Some(dur_ms),
                 start_segment_index: Some(anchor_seq),
                 end_segment_index: Some(end_seq),
+                time_range: Some(TimeRange {
+                    start_ticks: Some(anchor_ms),
+                    duration_ticks: Some(dur_ms),
+                    timescale: Some(1000),
+                }),
             };
             (covered_end, Some(br))
         } else {
@@ -749,6 +764,7 @@ where
                 po_token: config.po_token.clone(),
                 playback_cookie: playback_cookie.clone(),
                 sabr_contexts: contexts,
+                unsent_sabr_contexts: Vec::new(),
             }),
         };
 
@@ -1083,6 +1099,7 @@ where
                 po_token: config.po_token.clone(),
                 playback_cookie: playback_cookie.clone(),
                 sabr_contexts: contexts,
+                unsent_sabr_contexts: Vec::new(),
             }),
         };
 

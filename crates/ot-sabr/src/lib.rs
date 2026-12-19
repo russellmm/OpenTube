@@ -14,6 +14,6 @@ pub use downloader::{
     download_direct_url_to_file, download_sabr_tracks, DownloadProgressTick, SabrDownloadSpec,
 };
 pub use error::{Result, SabrError};
-pub use proxy::{MediaProxyServer, RegisteredSession};
-pub use sabr_stream::{decode_base64_flex, SabrSessionConfig};
+pub use proxy::{MediaProxyServer, ProxyBackoffCallback, RegisteredSession};
+pub use sabr_stream::{decode_base64_flex, SabrBackoffCallback, SabrSessionConfig};
 pub use ump::{UmpPart, UmpPartId};

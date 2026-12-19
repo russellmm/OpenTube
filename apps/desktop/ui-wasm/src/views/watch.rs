@@ -298,6 +298,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
       {caption_tracks}
     </video>
     <div id="player-hud" class="player-hud"></div>
+    <div id="sabr-backoff-pill" class="sabr-backoff-pill hidden" role="status" aria-live="polite"></div>
     <div id="player-controls" class="player-controls">
       <div id="player-settings-menu" class="player-settings-menu hidden" role="menu" aria-label="Player settings"></div>
       <div class="seek-bar-wrap">
@@ -2571,4 +2572,69 @@ fn bind_settings_back_button(menu: &web_sys::Element) {
             open_player_settings_menu(SettingsMenuPage::Root);
         });
     }
+}
+
+thread_local! {
+    static SABR_BACKOFF_INTERVAL: Cell<Option<i32>> = const { Cell::new(None) };
+    static SABR_BACKOFF_DEADLINE_MS: Cell<f64> = const { Cell::new(0.0) };
+}
+
+fn paint_sabr_backoff_pill() -> bool {
+    let deadline = SABR_BACKOFF_DEADLINE_MS.with(|d| d.get());
+    let remaining_ms = deadline - js_sys::Date::now();
+    let Some(el) = dom::by_id("sabr-backoff-pill") else {
+        return false;
+    };
+    if remaining_ms <= 200.0 {
+        let _ = el.class_list().add_1("hidden");
+        el.set_text_content(Some(""));
+        return false;
+    }
+    let secs = (remaining_ms / 1000.0).ceil() as u64;
+    el.set_text_content(Some(&format!("Remaining SABR backoff time: {secs}s")));
+    let _ = el.class_list().remove_1("hidden");
+    true
+}
+
+pub fn clear_sabr_backoff_ui() {
+    SABR_BACKOFF_DEADLINE_MS.with(|d| d.set(0.0));
+    SABR_BACKOFF_INTERVAL.with(|slot| {
+        if let Some(id) = slot.take() {
+            dom::window().clear_interval_with_handle(id);
+        }
+    });
+    if let Some(el) = dom::by_id("sabr-backoff-pill") {
+        let _ = el.class_list().add_1("hidden");
+        el.set_text_content(Some(""));
+    }
+}
+
+pub fn handle_sabr_backoff(video_id: &str, remaining_ms: u64) {
+    let is_active = ACTIVE_VIDEO_ID.with(|id| id.borrow().as_str() == video_id);
+    if !is_active {
+        return;
+    }
+    if remaining_ms < 500 {
+        clear_sabr_backoff_ui();
+        return;
+    }
+    SABR_BACKOFF_DEADLINE_MS.with(|d| d.set(js_sys::Date::now() + remaining_ms as f64));
+    paint_sabr_backoff_pill();
+
+    SABR_BACKOFF_INTERVAL.with(|slot| {
+        if let Some(old_id) = slot.take() {
+            dom::window().clear_interval_with_handle(old_id);
+        }
+        let cb = Closure::<dyn FnMut()>::new(|| {
+            if !paint_sabr_backoff_pill() {
+                clear_sabr_backoff_ui();
+            }
+        });
+        if let Ok(id) = dom::window()
+            .set_interval_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 250)
+        {
+            slot.set(Some(id));
+        }
+        cb.forget();
+    });
 }
