@@ -3,6 +3,7 @@
 // fallback ResizeObserver syncing, clipboard copy, and fullscreen/PiP.
 (() => {
   let activeShaka = null;
+  let activeVideoEl = null;
   let variantByHeight = new Map();
   let fallbackObserver = null;
   let fallbackScrollEl = null;
@@ -12,6 +13,7 @@
     if (activeShaka) {
       const p = activeShaka;
       activeShaka = null;
+      activeVideoEl = null;
       variantByHeight = new Map();
       await p.destroy().catch(() => {});
     }
@@ -27,6 +29,15 @@
       const player = new shaka.Player();
       await player.attach(videoEl);
       activeShaka = player;
+      activeVideoEl = videoEl;
+
+      const notifyQuality = () => {
+        if (activeVideoEl) {
+          activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
+        }
+      };
+      player.addEventListener("adaptation", notifyQuality);
+      player.addEventListener("variantchanged", notifyQuality);
 
       player.addEventListener("error", (ev) => {
         console.error("Shaka player error:", ev.detail);
@@ -71,20 +82,30 @@
 
   function selectDashQuality(value) {
     if (!activeShaka) return false;
+    let changed = false;
     if (value === "auto") {
       activeShaka.configure({ abr: { enabled: true } });
-      return true;
-    }
-    if (typeof value === "string" && value.startsWith("h:")) {
+      changed = true;
+    } else if (typeof value === "string" && value.startsWith("h:")) {
       const h = parseInt(value.slice(2), 10);
       const tr = variantByHeight.get(h);
       if (tr) {
         activeShaka.configure({ abr: { enabled: false } });
         activeShaka.selectVariantTrack(tr, true);
-        return true;
+        changed = true;
       }
     }
-    return false;
+    if (changed && activeVideoEl) {
+      activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
+    }
+    return changed;
+  }
+
+  function getActiveDashHeight() {
+    if (!activeShaka) return 0;
+    const tracks = activeShaka.getVariantTracks();
+    const active = tracks.find((t) => t.active && t.height);
+    return active ? Number(active.height) || 0 : 0;
   }
 
   function setCaptionTrack(videoEl, langCode) {
@@ -212,6 +233,7 @@
     mountDash,
     destroyPlayer,
     selectDashQuality,
+    getActiveDashHeight,
     setCaptionTrack,
     captureScreenshot,
     observeFallbackBounds,

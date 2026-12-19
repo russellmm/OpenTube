@@ -38,6 +38,9 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = selectDashQuality)]
     pub fn bridge_select_dash_quality(value: &str) -> bool;
 
+    #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = getActiveDashHeight)]
+    pub fn bridge_get_active_dash_height() -> u32;
+
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = setCaptionTrack)]
     pub fn bridge_set_caption_track(video_el: &HtmlVideoElement, lang_code: &str);
 

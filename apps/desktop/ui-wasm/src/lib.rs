@@ -162,6 +162,29 @@ fn wire_global_shell(store: &AppStore) {
                     close_modal();
                 }
             }
+            if views::watch::is_player_settings_open() {
+                let in_menu = dom::by_id("player-settings-menu")
+                    .map(|m| m.contains(Some(&target)))
+                    .unwrap_or(false);
+                let in_btn = dom::by_id("ctrl-settings")
+                    .map(|b| b.contains(Some(&target)))
+                    .unwrap_or(false);
+                if !in_menu && !in_btn {
+                    views::watch::close_player_settings_menu();
+                    let in_stage = dom::by_id("player-stage")
+                        .map(|s| s.contains(Some(&target)))
+                        .unwrap_or(false);
+                    if !in_stage {
+                        if let Some(v) = dom::by_id_video("video-player") {
+                            if !v.paused() {
+                                if let Some(stage) = dom::by_id("player-stage") {
+                                    let _ = stage.class_list().remove_1("controls-visible");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     });
     let _ = doc.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref());
@@ -359,6 +382,7 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
         if key == "Escape" {
             close_modal();
             hide_context_menu();
+            views::watch::close_player_settings_menu();
             if let Some(dd) = dom::by_id("search-suggestions") {
                 let _ = dd.class_list().add_1("hidden");
             }
@@ -514,6 +538,13 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                         sel.set_selected_index(0);
                     }
                     tauri_ipc::bridge_set_caption_track(&video, &sel.value());
+                    views::watch::sync_player_settings_ui();
+                    let cap_txt = if sel.value().is_empty() {
+                        "Captions: Off"
+                    } else {
+                        "Captions: On"
+                    };
+                    views::watch::show_player_hud(cap_txt);
                 }
             }
             "<" | "," if ev.shift_key() => {
@@ -522,6 +553,7 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                 if let Some(sel) = dom::by_id_select("sel-speed") {
                     sel.set_value(&format!("{next}"));
                 }
+                views::watch::sync_player_settings_ui();
                 dom::toast(&format!("Speed: {next}x"));
             }
             ">" | "." if ev.shift_key() => {
@@ -530,6 +562,7 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                 if let Some(sel) = dom::by_id_select("sel-speed") {
                     sel.set_value(&format!("{next}"));
                 }
+                views::watch::sync_player_settings_ui();
                 dom::toast(&format!("Speed: {next}x"));
             }
             _ => {}

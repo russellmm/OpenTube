@@ -287,6 +287,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     </video>
     <div id="player-hud" class="player-hud"></div>
     <div id="player-controls" class="player-controls">
+      <div id="player-settings-menu" class="player-settings-menu hidden" role="menu" aria-label="Player settings"></div>
       <div class="seek-bar-wrap">
         <div id="seek-preview" class="seek-preview">
           <div id="seek-preview-img" class="seek-preview-img" style="{preview_img_style}"></div>
@@ -310,6 +311,10 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
           <span id="ctrl-time" class="ctrl-time">0:00 / {total_dur_str}</span>
         </div>
         <div class="controls-right">
+          <button type="button" id="ctrl-settings" class="ctrl-btn ctrl-settings-btn" title="Settings" aria-label="Player settings" aria-haspopup="menu" aria-expanded="false">
+            <svg class="ctrl-gear-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
+            <span id="ctrl-settings-badge" class="ctrl-quality-badge hidden"></span>
+          </button>
           <button type="button" id="ctrl-theater" class="ctrl-btn" title="Theater Mode (T)">▭</button>
           <button type="button" id="ctrl-pip" class="ctrl-btn" title="Picture-in-Picture">⧉</button>
           <button type="button" id="ctrl-fullscreen" class="ctrl-btn" title="Fullscreen (F)">⛶</button>
@@ -588,10 +593,17 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     }
 
     // Toolbar controls
+    dom::on_change_id("sel-format", |_| {
+        if let Some(sel) = dom::by_id_select("sel-format") {
+            apply_format_selection(&sel.value(), false);
+        }
+    });
+
     dom::on_change_id("sel-speed", |_| {
         if let (Some(sel), Some(v)) = (dom::by_id_select("sel-speed"), dom::by_id_video("video-player")) {
             if let Ok(rate) = sel.value().parse::<f64>() {
                 v.set_playback_rate(rate);
+                sync_player_settings_ui();
             }
         }
     });
@@ -602,6 +614,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             dom::by_id_video("video-player"),
         ) {
             tauri_ipc::bridge_set_caption_track(&v, &sel.value());
+            sync_player_settings_ui();
         }
     });
 
@@ -904,19 +917,7 @@ async fn mount_selected_stream(
             if settings.autoplay_videos {
                 let _ = video_el.play();
             }
-            dom::on_change_id("sel-format", |_| {
-                if let (Some(sel), Some(v)) =
-                    (dom::by_id_select("sel-format"), dom::by_id_video("video-player"))
-                {
-                    let cur = v.current_time();
-                    let playing = !v.paused();
-                    v.set_src(&sel.value());
-                    v.set_current_time(cur);
-                    if playing {
-                        let _ = v.play();
-                    }
-                }
-            });
+            sync_player_settings_ui();
             return;
         }
     }
@@ -963,11 +964,7 @@ async fn mount_selected_stream(
             if let Some(sel_h) = res.selected_height {
                 format_sel.set_value(&format!("h:{sel_h}"));
             }
-            dom::on_change_id("sel-format", |_| {
-                if let Some(sel) = dom::by_id_select("sel-format") {
-                    tauri_ipc::bridge_select_dash_quality(&sel.value());
-                }
-            });
+            sync_player_settings_ui();
 
             if start_time > 0.0 && (video_el.current_time() - start_time).abs() > 2.0 {
                 video_el.set_current_time(start_time);
@@ -1014,20 +1011,7 @@ async fn mount_selected_stream(
             let _ = video_el.play();
         }
     }
-
-    dom::on_change_id("sel-format", |_| {
-        if let (Some(sel), Some(v)) =
-            (dom::by_id_select("sel-format"), dom::by_id_video("video-player"))
-        {
-            let cur = v.current_time();
-            let playing = !v.paused();
-            v.set_src(&sel.value());
-            v.set_current_time(cur);
-            if playing {
-                let _ = v.play();
-            }
-        }
-    });
+    sync_player_settings_ui();
 }
 
 pub fn toggle_theater_mode(store: &AppStore) {
@@ -1068,6 +1052,7 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
         if let Some(ctrl) = dom::by_id("player-controls") {
             let _ = ctrl.class_list().add_1("hidden");
         }
+        close_player_settings_menu();
         let r = stage.get_bounding_client_rect();
         match tauri_ipc::open_youtube_fallback(
             &vid,
@@ -1197,7 +1182,7 @@ fn wire_player_controls(
             if let Some(stage) = dom::by_id("player-stage") {
                 let _ = stage.class_list().add_1("controls-visible");
             }
-            if vid.paused() || drag.get() || hov.get() {
+            if vid.paused() || drag.get() || hov.get() || is_player_settings_open() {
                 return;
             }
             let drag_c = drag.clone();
@@ -1206,7 +1191,7 @@ fn wire_player_controls(
             let timer_c = timer.clone();
             let cb = Closure::<dyn FnMut()>::once(move || {
                 timer_c.set(None);
-                if !vid_c.paused() && !drag_c.get() && !hov_c.get() {
+                if !vid_c.paused() && !drag_c.get() && !hov_c.get() && !is_player_settings_open() {
                     if let Some(stage) = dom::by_id("player-stage") {
                         let _ = stage.class_list().remove_1("controls-visible");
                     }
@@ -1287,6 +1272,8 @@ fn wire_player_controls(
 
     // Initial sync
     sync_ui();
+    close_player_settings_menu();
+    sync_player_settings_ui();
 
     // Sync on media lifecycle events
     for ev_name in [
@@ -1301,6 +1288,9 @@ fn wire_player_controls(
         let su = sync_ui.clone();
         dom::on_event(video_el, ev_name, move |_| su());
     }
+    for ev_name in ["ratechange", "ot-quality-change"] {
+        dom::on_event(video_el, ev_name, |_| sync_player_settings_ui());
+    }
     for ev_name in ["play", "pause", "ended"] {
         let su = sync_ui.clone();
         let sh = schedule_hide.clone();
@@ -1310,10 +1300,15 @@ fn wire_player_controls(
         });
     }
 
-    // Click video to play/pause, double-click to toggle fullscreen
+    // Click video to dismiss open settings menu or toggle play/pause; double-click to fullscreen
     let vid_click = video_el.clone();
     let sh_click = schedule_hide.clone();
     dom::on_click(video_el, move |_| {
+        if is_player_settings_open() {
+            close_player_settings_menu();
+            sh_click();
+            return;
+        }
         if vid_click.paused() {
             let _ = vid_click.play();
         } else {
@@ -1336,7 +1331,7 @@ fn wire_player_controls(
         let drag_l = is_dragging.clone();
         let vid_l = video_el.clone();
         dom::on_mouse(&stage, "mouseleave", move |_| {
-            if !vid_l.paused() && !drag_l.get() {
+            if !vid_l.paused() && !drag_l.get() && !is_player_settings_open() {
                 if let Some(st) = dom::by_id("player-stage") {
                     let _ = st.class_list().remove_1("controls-visible");
                 }
@@ -1355,6 +1350,23 @@ fn wire_player_controls(
         dom::on_mouse(&ctrl, "mouseleave", move |_| {
             hov_out.set(false);
             sh_out();
+        });
+    }
+
+    // FreeTube-style overlay settings gear button & menu
+    let sh_gear = schedule_hide.clone();
+    dom::on_click_id("ctrl-settings", move |ev| {
+        ev.stop_propagation();
+        if is_player_settings_open() {
+            close_player_settings_menu();
+        } else {
+            open_player_settings_menu(SettingsMenuPage::Root);
+        }
+        sh_gear();
+    });
+    if let Some(menu) = dom::by_id("player-settings-menu") {
+        dom::on_click(&menu, |ev| {
+            ev.stop_propagation();
         });
     }
 
@@ -2010,6 +2022,465 @@ fn wire_clip_scrubber(
             apply(ev.client_x() as f64, true);
             dm.set(ClipDragMode::None);
             let _ = trk.release_pointer_capture(ev.pointer_id());
+        });
+    }
+}
+
+// =============================================================================
+// FreeTube-style Video Overlay Settings Menu (Captions, Speed, Resolution, Loop)
+// =============================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsMenuPage {
+    Closed,
+    Root,
+    Captions,
+    Speed,
+    Resolution,
+}
+
+thread_local! {
+    static SETTINGS_MENU_PAGE: Cell<SettingsMenuPage> = const { Cell::new(SettingsMenuPage::Closed) };
+}
+
+const ICON_CAPTIONS: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg>"#;
+const ICON_SPEED: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M13.05 9.79 10 7.5v9l3.05-2.29L16 12l-2.95-2.21zM11 4.07V2.05c-2.01.2-3.84 1-5.32 2.21L7.1 5.69A7.94 7.94 0 0 1 11 4.07zM5.69 7.1 4.26 5.68A9.95 9.95 0 0 0 2.05 11h2.02c.18-1.46.76-2.79 1.62-3.9zM4.07 13H2.05c.2 2.01 1 3.84 2.21 5.32l1.43-1.43A7.94 7.94 0 0 1 4.07 13zm1.61 6.74A9.98 9.98 0 0 0 11 21.95v-2.02a7.94 7.94 0 0 1-3.9-1.62l-1.42 1.43zM22 12c0 5.16-3.92 9.42-8.95 9.95v-2.02C16.97 19.41 20 16.07 20 12s-3.03-7.41-6.95-7.93V2.05C18.08 2.58 22 6.84 22 12z"/></svg>"#;
+const ICON_RESOLUTION: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>"#;
+const ICON_LOOP: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>"#;
+const ICON_CHEVRON_RIGHT: &str = r#"<svg class="ps-chevron" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M9.29 6.71a1 1 0 0 0 0 1.41L13.17 12l-3.88 3.88a1 1 0 1 0 1.41 1.41l4.59-4.59a1 1 0 0 0 0-1.41L10.7 6.7a1 1 0 0 0-1.41.01z"/></svg>"#;
+const ICON_CHEVRON_LEFT: &str = r#"<svg class="ps-back-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M14.71 6.71a1 1 0 0 0-1.41 0L8.71 11.3a1 1 0 0 0 0 1.41l4.59 4.59a1 1 0 1 0 1.41-1.41L10.83 12l3.88-3.88a1 1 0 0 0 0-1.41z"/></svg>"#;
+const ICON_CHECK: &str = r#"<svg class="ps-check-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M9 16.17 4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/></svg>"#;
+
+const SPEED_RATES: [f64; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
+
+pub fn is_player_settings_open() -> bool {
+    SETTINGS_MENU_PAGE.with(|p| p.get() != SettingsMenuPage::Closed)
+}
+
+pub fn close_player_settings_menu() {
+    SETTINGS_MENU_PAGE.with(|p| p.set(SettingsMenuPage::Closed));
+    if let Some(menu) = dom::by_id("player-settings-menu") {
+        let _ = menu.class_list().add_1("hidden");
+    }
+    if let Some(btn) = dom::by_id("ctrl-settings") {
+        let _ = btn.class_list().remove_1("menu-open");
+        let _ = btn.set_attribute("aria-expanded", "false");
+    }
+    if let Some(stage) = dom::by_id("player-stage") {
+        let _ = stage.class_list().remove_1("settings-open");
+    }
+}
+
+fn open_player_settings_menu(page: SettingsMenuPage) {
+    SETTINGS_MENU_PAGE.with(|p| p.set(page));
+    if let Some(menu) = dom::by_id("player-settings-menu") {
+        let _ = menu.class_list().remove_1("hidden");
+    }
+    if let Some(btn) = dom::by_id("ctrl-settings") {
+        let _ = btn.class_list().add_1("menu-open");
+        let _ = btn.set_attribute("aria-expanded", "true");
+    }
+    if let Some(stage) = dom::by_id("player-stage") {
+        let _ = stage.class_list().add_1("settings-open");
+        let _ = stage.class_list().add_1("controls-visible");
+    }
+    render_player_settings_menu(page);
+}
+
+fn quality_badge_for_height(h: u32) -> Option<&'static str> {
+    if h >= 4320 {
+        Some("8K")
+    } else if h >= 2160 {
+        Some("4K")
+    } else if h >= 720 {
+        Some("HD")
+    } else {
+        None
+    }
+}
+
+fn parse_resolution_height(value: &str, label: &str) -> Option<u32> {
+    if let Some(rest) = value.strip_prefix("h:") {
+        return rest.parse::<u32>().ok().filter(|&h| h > 0);
+    }
+    if value == "auto" {
+        let active = tauri_ipc::bridge_get_active_dash_height();
+        return if active > 0 { Some(active) } else { None };
+    }
+    // Legacy/muxed label like "720p (video/mp4)" or "1080p60"
+    let trimmed = label.trim();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !digits.is_empty() && trimmed[digits.len()..].starts_with('p') {
+        return digits.parse::<u32>().ok().filter(|&h| h > 0);
+    }
+    None
+}
+
+fn format_playback_rate(rate: f64) -> String {
+    let rounded = (rate * 100.0).round() / 100.0;
+    format!("{rounded}x")
+}
+
+fn read_select_options(select_id: &str) -> (String, Vec<(String, String)>) {
+    let Some(sel) = dom::by_id_select(select_id) else {
+        return (String::new(), Vec::new());
+    };
+    let current = sel.value();
+    let opts = dom::query_all(&sel, "option")
+        .into_iter()
+        .map(|opt| {
+            let val = opt.get_attribute("value").unwrap_or_default();
+            let text = opt.text_content().unwrap_or_default();
+            (val, text)
+        })
+        .collect();
+    (current, opts)
+}
+
+fn apply_format_selection(val: &str, show_hud: bool) {
+    if val == "auto" || val.starts_with("h:") {
+        tauri_ipc::bridge_select_dash_quality(val);
+        if show_hud {
+            let label = if let Some(h) = val.strip_prefix("h:") {
+                format!("Resolution: {h}p")
+            } else {
+                "Resolution: Auto".to_string()
+            };
+            show_player_hud(&label);
+        }
+    } else if !val.is_empty() {
+        if let Some(v) = dom::by_id_video("video-player") {
+            let cur = v.current_time();
+            let playing = !v.paused();
+            v.set_src(val);
+            v.set_current_time(cur);
+            if playing {
+                let _ = v.play();
+            }
+        }
+    }
+    sync_player_settings_ui();
+}
+
+fn current_resolution_display() -> (String, Option<&'static str>) {
+    let (cur_val, opts) = read_select_options("sel-format");
+    let cur_label = opts
+        .iter()
+        .find(|(v, _)| *v == cur_val)
+        .map(|(_, t)| t.as_str())
+        .unwrap_or("Auto");
+
+    if cur_val == "auto" {
+        let active_h = tauri_ipc::bridge_get_active_dash_height();
+        if active_h > 0 {
+            return (
+                format!("Auto ({active_h}p)"),
+                quality_badge_for_height(active_h),
+            );
+        }
+        return ("Auto".to_string(), None);
+    }
+
+    let height = parse_resolution_height(&cur_val, cur_label);
+    let badge = height.and_then(quality_badge_for_height);
+    let short = cur_label
+        .split(" (")
+        .next()
+        .unwrap_or(cur_label)
+        .trim()
+        .to_string();
+    let display = if short.is_empty() {
+        "Auto".to_string()
+    } else {
+        short
+    };
+    (display, badge)
+}
+
+fn current_caption_label() -> String {
+    let (cur_val, opts) = read_select_options("sel-captions");
+    if cur_val.is_empty() {
+        return "Off".to_string();
+    }
+    opts.into_iter()
+        .find(|(v, _)| v == &cur_val)
+        .map(|(_, t)| t)
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "On".to_string())
+}
+
+pub fn sync_player_settings_ui() {
+    let (_, badge) = current_resolution_display();
+    if let Some(badge_el) = dom::by_id("ctrl-settings-badge") {
+        if let Some(txt) = badge {
+            badge_el.set_text_content(Some(txt));
+            let _ = badge_el.class_list().remove_1("hidden");
+        } else {
+            badge_el.set_text_content(Some(""));
+            let _ = badge_el.class_list().add_1("hidden");
+        }
+    }
+
+    let page = SETTINGS_MENU_PAGE.with(|p| p.get());
+    if page != SettingsMenuPage::Closed {
+        render_player_settings_menu(page);
+    }
+}
+
+fn render_quality_badge_html(badge: Option<&'static str>) -> String {
+    match badge {
+        Some(b) => format!(r#"<sup class="ps-quality-tag">{b}</sup>"#),
+        None => String::new(),
+    }
+}
+
+fn render_player_settings_menu(page: SettingsMenuPage) {
+    let Some(menu) = dom::by_id("player-settings-menu") else {
+        return;
+    };
+
+    match page {
+        SettingsMenuPage::Closed => {
+            let _ = menu.class_list().add_1("hidden");
+        }
+        SettingsMenuPage::Root => {
+            let cap_lbl = current_caption_label();
+            let rate = dom::by_id_video("video-player")
+                .map(|v| v.playback_rate())
+                .unwrap_or(1.0);
+            let speed_lbl = format_playback_rate(rate);
+            let (res_lbl, res_badge) = current_resolution_display();
+            let res_badge_html = render_quality_badge_html(res_badge);
+            let is_loop = dom::by_id_video("video-player")
+                .map(|v| v.loop_())
+                .unwrap_or(false);
+            let loop_lbl = if is_loop { "On" } else { "Off" };
+            let loop_cls = if is_loop {
+                "ps-value ps-value-on"
+            } else {
+                "ps-value"
+            };
+
+            menu.set_inner_html(&format!(
+                r#"<div class="ps-list">
+  <button type="button" class="ps-row" data-ps-nav="captions" role="menuitem">
+    <span class="ps-row-left">{ICON_CAPTIONS}<span class="ps-label">Captions (c)</span></span>
+    <span class="ps-row-right"><span class="ps-value">{cap}</span>{ICON_CHEVRON_RIGHT}</span>
+  </button>
+  <button type="button" class="ps-row" data-ps-nav="speed" role="menuitem">
+    <span class="ps-row-left">{ICON_SPEED}<span class="ps-label">Playback speed</span></span>
+    <span class="ps-row-right"><span class="ps-value">{speed}</span>{ICON_CHEVRON_RIGHT}</span>
+  </button>
+  <button type="button" class="ps-row" data-ps-nav="resolution" role="menuitem">
+    <span class="ps-row-left">{ICON_RESOLUTION}<span class="ps-label">Resolution</span></span>
+    <span class="ps-row-right"><span class="ps-value">{res}{res_badge_html}</span>{ICON_CHEVRON_RIGHT}</span>
+  </button>
+  <button type="button" class="ps-row" data-ps-action="toggle-loop" role="menuitemcheckbox" aria-checked="{is_loop}">
+    <span class="ps-row-left">{ICON_LOOP}<span class="ps-label">Loop</span></span>
+    <span class="ps-row-right"><span class="{loop_cls}">{loop_lbl}</span></span>
+  </button>
+</div>"#,
+                cap = escape_html(&cap_lbl),
+                speed = escape_html(&speed_lbl),
+                res = escape_html(&res_lbl),
+            ));
+
+            for btn in dom::query_all(&menu, "[data-ps-nav]") {
+                let target_page = match btn.get_attribute("data-ps-nav").as_deref() {
+                    Some("captions") => SettingsMenuPage::Captions,
+                    Some("speed") => SettingsMenuPage::Speed,
+                    Some("resolution") => SettingsMenuPage::Resolution,
+                    _ => SettingsMenuPage::Root,
+                };
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    open_player_settings_menu(target_page);
+                });
+            }
+
+            for btn in dom::query_all(&menu, "[data-ps-action='toggle-loop']") {
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    if let Some(v) = dom::by_id_video("video-player") {
+                        let next = !v.loop_();
+                        v.set_loop(next);
+                        show_player_hud(if next { "🔁 Loop: On" } else { "🔁 Loop: Off" });
+                        render_player_settings_menu(SettingsMenuPage::Root);
+                    }
+                });
+            }
+        }
+        SettingsMenuPage::Captions => {
+            let (cur_val, opts) = read_select_options("sel-captions");
+            let mut items_html = String::new();
+            for (val, text) in &opts {
+                let active = *val == cur_val;
+                let check = if active {
+                    ICON_CHECK
+                } else {
+                    r#"<span class="ps-check-spacer"></span>"#
+                };
+                let cls = if active {
+                    "ps-option active"
+                } else {
+                    "ps-option"
+                };
+                items_html.push_str(&format!(
+                    r#"<button type="button" class="{cls}" data-ps-caption="{val}" role="menuitemradio" aria-checked="{active}">{check}<span class="ps-option-label">{lbl}</span></button>"#,
+                    val = escape_html(val),
+                    lbl = escape_html(text),
+                ));
+            }
+            if opts.len() <= 1 {
+                items_html.push_str(
+                    r#"<div class="ps-empty-note">No captions available for this video</div>"#,
+                );
+            }
+
+            menu.set_inner_html(&format!(
+                r#"<button type="button" class="ps-header" data-ps-back="root">{ICON_CHEVRON_LEFT}<span>Captions</span></button>
+<div class="ps-options-scroll">{items_html}</div>"#
+            ));
+
+            bind_settings_back_button(&menu);
+            for btn in dom::query_all(&menu, "[data-ps-caption]") {
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    let code = btn_c.get_attribute("data-ps-caption").unwrap_or_default();
+                    if let Some(sel) = dom::by_id_select("sel-captions") {
+                        sel.set_value(&code);
+                    }
+                    if let Some(v) = dom::by_id_video("video-player") {
+                        tauri_ipc::bridge_set_caption_track(&v, &code);
+                    }
+                    let lbl = current_caption_label();
+                    show_player_hud(&format!("Captions: {lbl}"));
+                    open_player_settings_menu(SettingsMenuPage::Root);
+                });
+            }
+        }
+        SettingsMenuPage::Speed => {
+            let cur_rate = dom::by_id_video("video-player")
+                .map(|v| v.playback_rate())
+                .unwrap_or(1.0);
+            let mut items_html = String::new();
+            for r in SPEED_RATES {
+                let active = (cur_rate - r).abs() < 0.01;
+                let check = if active {
+                    ICON_CHECK
+                } else {
+                    r#"<span class="ps-check-spacer"></span>"#
+                };
+                let cls = if active {
+                    "ps-option active"
+                } else {
+                    "ps-option"
+                };
+                let lbl = format_playback_rate(r);
+                items_html.push_str(&format!(
+                    r#"<button type="button" class="{cls}" data-ps-speed="{r}" role="menuitemradio" aria-checked="{active}">{check}<span class="ps-option-label">{lbl}</span></button>"#
+                ));
+            }
+
+            menu.set_inner_html(&format!(
+                r#"<button type="button" class="ps-header" data-ps-back="root">{ICON_CHEVRON_LEFT}<span>Playback speed</span></button>
+<div class="ps-options-scroll">{items_html}</div>"#
+            ));
+
+            bind_settings_back_button(&menu);
+            for btn in dom::query_all(&menu, "[data-ps-speed]") {
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    if let Some(rate) = btn_c
+                        .get_attribute("data-ps-speed")
+                        .and_then(|s| s.parse::<f64>().ok())
+                    {
+                        if let Some(v) = dom::by_id_video("video-player") {
+                            v.set_playback_rate(rate);
+                        }
+                        if let Some(sel) = dom::by_id_select("sel-speed") {
+                            sel.set_value(&format!("{rate}"));
+                        }
+                        show_player_hud(&format!("Speed: {}", format_playback_rate(rate)));
+                        open_player_settings_menu(SettingsMenuPage::Root);
+                    }
+                });
+            }
+        }
+        SettingsMenuPage::Resolution => {
+            let (cur_val, opts) = read_select_options("sel-format");
+            let mut items_html = String::new();
+            for (val, text) in &opts {
+                let active = *val == cur_val;
+                let check = if active {
+                    ICON_CHECK
+                } else {
+                    r#"<span class="ps-check-spacer"></span>"#
+                };
+                let cls = if active {
+                    "ps-option active"
+                } else {
+                    "ps-option"
+                };
+
+                let (display_text, badge_html) = if val == "auto" {
+                    let active_h = if active {
+                        tauri_ipc::bridge_get_active_dash_height()
+                    } else {
+                        0
+                    };
+                    if active_h > 0 {
+                        (
+                            format!("Auto ({active_h}p)"),
+                            render_quality_badge_html(quality_badge_for_height(active_h)),
+                        )
+                    } else {
+                        ("Auto".to_string(), String::new())
+                    }
+                } else {
+                    let badge = parse_resolution_height(val, text).and_then(quality_badge_for_height);
+                    (text.clone(), render_quality_badge_html(badge))
+                };
+
+                items_html.push_str(&format!(
+                    r#"<button type="button" class="{cls}" data-ps-quality="{val}" role="menuitemradio" aria-checked="{active}">{check}<span class="ps-option-label">{lbl}{badge_html}</span></button>"#,
+                    val = escape_html(val),
+                    lbl = escape_html(&display_text),
+                ));
+            }
+            if opts.is_empty() {
+                items_html.push_str(r#"<div class="ps-empty-note">No stream qualities available</div>"#);
+            }
+
+            menu.set_inner_html(&format!(
+                r#"<button type="button" class="ps-header" data-ps-back="root">{ICON_CHEVRON_LEFT}<span>Resolution</span></button>
+<div class="ps-options-scroll">{items_html}</div>"#
+            ));
+
+            bind_settings_back_button(&menu);
+            for btn in dom::query_all(&menu, "[data-ps-quality]") {
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    let val = btn_c.get_attribute("data-ps-quality").unwrap_or_default();
+                    if let Some(sel) = dom::by_id_select("sel-format") {
+                        sel.set_value(&val);
+                    }
+                    apply_format_selection(&val, true);
+                    open_player_settings_menu(SettingsMenuPage::Root);
+                });
+            }
+        }
+    }
+}
+
+fn bind_settings_back_button(menu: &web_sys::Element) {
+    for btn in dom::query_all(menu, "[data-ps-back='root']") {
+        dom::on_click(&btn, move |ev| {
+            ev.stop_propagation();
+            open_player_settings_menu(SettingsMenuPage::Root);
         });
     }
 }

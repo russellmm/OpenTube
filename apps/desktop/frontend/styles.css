@@ -542,6 +542,7 @@ html, body {
 }
 
 .player-stage.controls-visible .player-controls,
+.player-stage.settings-open .player-controls,
 .player-controls:hover,
 .player-controls:focus-within {
   opacity: 1;
@@ -717,6 +718,237 @@ html, body {
   font-variant-numeric: tabular-nums;
   margin-left: 4px;
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
+}
+
+/* FreeTube-style Overlay Settings Gear & Popup Menu */
+.ctrl-settings-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 8px;
+}
+
+.ctrl-gear-icon {
+  display: block;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.85));
+  transition: transform 0.2s ease;
+}
+
+.ctrl-settings-btn.menu-open .ctrl-gear-icon {
+  transform: rotate(30deg);
+}
+
+.ctrl-quality-badge {
+  position: absolute;
+  top: 0;
+  right: 0;
+  background: #e11d48;
+  color: #fff;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  padding: 1.5px 3px;
+  border-radius: 3px;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+}
+
+@keyframes ps-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.player-settings-menu {
+  position: absolute;
+  right: 14px;
+  bottom: calc(100% + 4px);
+  min-width: 248px;
+  max-width: 310px;
+  background: rgba(24, 24, 27, 0.92);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 12px;
+  padding: 6px 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+  color: #f9fafb;
+  z-index: 9;
+  overflow: hidden;
+  animation: ps-fade-in 0.12s ease-out;
+}
+
+.ps-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ps-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: #f9fafb;
+  padding: 10px 14px;
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.ps-row:hover,
+.ps-row:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+}
+
+.ps-row-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ps-icon {
+  flex-shrink: 0;
+  opacity: 0.95;
+}
+
+.ps-label {
+  white-space: nowrap;
+}
+
+.ps-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 13px;
+  min-width: 0;
+}
+
+.ps-value {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 124px;
+}
+
+.ps-value-on {
+  color: #fff;
+  font-weight: 600;
+}
+
+.ps-chevron,
+.ps-back-icon {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.ps-quality-tag {
+  color: #ef4444;
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+  margin-left: 3px;
+  vertical-align: super;
+  letter-spacing: 0.02em;
+}
+
+.ps-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  color: #fff;
+  padding: 8px 14px 10px;
+  margin-bottom: 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.ps-header:hover,
+.ps-header:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+
+.ps-options-scroll {
+  display: flex;
+  flex-direction: column;
+  max-height: 240px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.28) transparent;
+}
+
+.ps-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  color: rgba(255, 255, 255, 0.88);
+  padding: 8px 14px;
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.ps-option:hover,
+.ps-option:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+  outline: none;
+}
+
+.ps-option.active {
+  color: #fff;
+  font-weight: 600;
+}
+
+.ps-check-icon,
+.ps-check-spacer {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.ps-option-label {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ps-empty-note {
+  padding: 8px 14px 8px 40px;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
 }
 
 .fallback-placeholder {
