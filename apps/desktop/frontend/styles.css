@@ -534,8 +534,8 @@ html, body {
   left: 0;
   right: 0;
   bottom: 0;
-  padding: 28px 14px 10px;
-  background: linear-gradient(transparent, rgba(0, 0, 0, 0.78) 55%, rgba(0, 0, 0, 0.92));
+  padding: 8px 14px 10px;
+  background: transparent;
   opacity: 0;
   transition: opacity 0.18s ease;
   z-index: 4;
@@ -612,6 +612,7 @@ html, body {
   border-radius: 999px;
   overflow: hidden;
   transition: height 0.12s ease;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
 }
 
 .seek-bar:hover .seek-track,
@@ -697,6 +698,7 @@ html, body {
   padding: 5px 8px;
   border-radius: 6px;
   cursor: pointer;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
 
 .ctrl-btn:hover {
@@ -714,6 +716,7 @@ html, body {
   font-size: 12.5px;
   font-variant-numeric: tabular-nums;
   margin-left: 4px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.85);
 }
 
 .fallback-placeholder {
