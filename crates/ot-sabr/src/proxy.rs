@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
@@ -16,7 +17,7 @@ use axum::routing::get;
 use axum::Router;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use ot_domain::{CaptionTrack, StreamFormat};
@@ -45,7 +46,7 @@ pub struct RegisteredSession {
 
 struct StoredSession {
     meta: RegisteredSession,
-    sabr_state: Option<Arc<Mutex<SabrSessionState>>>,
+    sabr_state: Option<Arc<SabrSessionState>>,
 }
 
 struct ProxyState {
@@ -75,7 +76,12 @@ impl MediaProxyServer {
         let addr = listener.local_addr()?;
         let token = Uuid::new_v4().to_string();
 
-        let http = reqwest::Client::builder().build()?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(20))
+            .tcp_keepalive(Some(Duration::from_secs(15)))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()?;
         let state = Arc::new(ProxyState {
             addr,
             token: token.clone(),
@@ -126,7 +132,7 @@ impl MediaProxyServer {
         let sabr_state = session
             .sabr
             .clone()
-            .map(|cfg| Arc::new(Mutex::new(SabrSessionState::new(cfg))));
+            .map(|cfg| Arc::new(SabrSessionState::new(cfg)));
         {
             let mut guard = self.state.sessions.write().await;
             // Keep memory bounded by retaining only the latest few active sessions.
@@ -307,8 +313,7 @@ async fn handle_stream(
             .get(header::RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_http_range);
-        let mut sabr = sabr_arc.lock().await;
-        let slice = match sabr
+        let slice = match sabr_arc
             .fetch_byte_range(
                 &state.http,
                 fmt,
@@ -354,28 +359,35 @@ async fn handle_stream(
         return (status, headers, slice.bytes).into_response();
     }
 
-    let mut upstream_req = state
-        .http
-        .get(&fmt.url)
-        .header(header::USER_AGENT, &session.user_agent);
+    let build_upstream = || {
+        let mut req = state
+            .http
+            .get(&fmt.url)
+            .header(header::USER_AGENT, &session.user_agent);
 
-    if session.send_browser_headers {
-        upstream_req = upstream_req
-            .header(header::REFERER, "https://www.youtube.com/")
-            .header(header::ORIGIN, "https://www.youtube.com");
-    }
+        if session.send_browser_headers {
+            req = req
+                .header(header::REFERER, "https://www.youtube.com/")
+                .header(header::ORIGIN, "https://www.youtube.com");
+        }
 
-    if let Some(range) = req_headers.get(header::RANGE) {
-        upstream_req = upstream_req.header(header::RANGE, range);
-    }
+        if let Some(range) = req_headers.get(header::RANGE) {
+            req = req.header(header::RANGE, range);
+        }
 
-    if let Some(cookie) = &session.cookie_header {
-        upstream_req = upstream_req.header(header::COOKIE, cookie);
-    }
+        if let Some(cookie) = &session.cookie_header {
+            req = req.header(header::COOKIE, cookie);
+        }
 
-    let upstream = match upstream_req.send().await {
+        req
+    };
+
+    let upstream = match build_upstream().send().await {
         Ok(resp) => resp,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err(_) => match build_upstream().send().await {
+            Ok(resp) => resp,
+            Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        },
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16())

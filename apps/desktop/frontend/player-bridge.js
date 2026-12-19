@@ -28,6 +28,29 @@
       shaka.polyfill.installAll();
       const player = new shaka.Player();
       await player.attach(videoEl);
+      player.configure({
+        manifest: {
+          retryParameters: {
+            maxAttempts: 4,
+            baseDelay: 500,
+            backoffFactor: 1.5,
+            fuzzFactor: 0.3,
+            timeout: 45000,
+          },
+        },
+        streaming: {
+          bufferingGoal: 20,
+          rebufferingGoal: 2,
+          bufferBehind: 30,
+          retryParameters: {
+            maxAttempts: 5,
+            baseDelay: 500,
+            backoffFactor: 1.5,
+            fuzzFactor: 0.3,
+            timeout: 60000,
+          },
+        },
+      });
       activeShaka = player;
       activeVideoEl = videoEl;
 
