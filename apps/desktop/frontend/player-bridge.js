@@ -19,21 +19,34 @@
   let captionVideoEl = null;
   let captionTimeHandler = null;
 
-  function matchesAudioTrack(tr, lang, role) {
+  function matchesAudioTrack(tr, lang, role, allowLangPrefix = false) {
     if (!lang && !role) return true;
-    const trLang = (tr.language || "").toLowerCase();
+    const trLang = (tr.audioLanguage || tr.language || "").toLowerCase();
     const wantLang = (lang || "").toLowerCase();
-    const trRoles = Array.isArray(tr.audioRoles) ? tr.audioRoles : [];
-    const langOk = !wantLang || trLang === wantLang;
+    const trRoles = Array.isArray(tr.audioRoles)
+      ? tr.audioRoles
+      : Array.isArray(tr.roles)
+        ? tr.roles
+        : [];
+    const langOk =
+      !wantLang ||
+      trLang === wantLang ||
+      (allowLangPrefix && trLang.split("-")[0] === wantLang.split("-")[0]);
     const roleOk = !role || trRoles.length === 0 || trRoles.includes(role);
     return langOk && roleOk;
   }
 
   function rebuildVariantMap(player) {
     const tracks = player.getVariantTracks();
-    let pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, currentAudioRole));
+    let pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, currentAudioRole, false));
     if (pool.length === 0 && currentAudioLang) {
-      pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, ""));
+      pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, currentAudioRole, true));
+    }
+    if (pool.length === 0 && currentAudioLang) {
+      pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, "", true));
+    }
+    if (pool.length === 0 && currentAudioRole) {
+      pool = tracks.filter((tr) => matchesAudioTrack(tr, "", currentAudioRole, false));
     }
     if (pool.length === 0) {
       pool = tracks;
@@ -54,6 +67,8 @@
     if (captionVideoEl && captionTimeHandler) {
       captionVideoEl.removeEventListener("timeupdate", captionTimeHandler);
       captionVideoEl.removeEventListener("seeked", captionTimeHandler);
+      captionVideoEl.removeEventListener("loadeddata", captionTimeHandler);
+      captionVideoEl.removeEventListener("playing", captionTimeHandler);
     }
     captionVideoEl = null;
     captionTimeHandler = null;
@@ -191,6 +206,17 @@
           },
         },
       };
+      if (preferredAudioLang || preferredAudioRole) {
+        cfg.preferredAudio = [
+          {
+            language: preferredAudioLang || "",
+            role: preferredAudioRole || "",
+            label: "",
+            channelCount: 2,
+            codec: "",
+          },
+        ];
+      }
       if (preferredAudioLang) {
         cfg.preferredAudioLanguage = preferredAudioLang;
       }
@@ -346,6 +372,8 @@
       captionTimeHandler = () => renderActiveCaption(videoEl);
       videoEl.addEventListener("timeupdate", captionTimeHandler);
       videoEl.addEventListener("seeked", captionTimeHandler);
+      videoEl.addEventListener("loadeddata", captionTimeHandler);
+      videoEl.addEventListener("playing", captionTimeHandler);
     }
 
     const applyCues = (cues) => {

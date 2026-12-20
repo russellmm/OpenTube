@@ -550,33 +550,17 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
                     } else {
                         sel.set_selected_index(0);
                     }
-                    tauri_ipc::bridge_set_caption_track(&video, &sel.value());
-                    views::watch::sync_player_settings_ui();
-                    let cap_txt = if sel.value().is_empty() {
-                        "Captions: Off"
-                    } else {
-                        "Captions: On"
-                    };
-                    views::watch::show_player_hud(cap_txt);
+                    let val = sel.value();
+                    views::watch::apply_caption_selection(&val, true);
                 }
             }
             "<" | "," if ev.shift_key() => {
                 let next = (video.playback_rate() - 0.25).clamp(0.25, 2.0);
-                video.set_playback_rate(next);
-                if let Some(sel) = dom::by_id_select("sel-speed") {
-                    sel.set_value(&format!("{next}"));
-                }
-                views::watch::sync_player_settings_ui();
-                dom::toast(&format!("Speed: {next}x"));
+                views::watch::apply_speed_selection(next, true);
             }
             ">" | "." if ev.shift_key() => {
                 let next = (video.playback_rate() + 0.25).clamp(0.25, 2.0);
-                video.set_playback_rate(next);
-                if let Some(sel) = dom::by_id_select("sel-speed") {
-                    sel.set_value(&format!("{next}"));
-                }
-                views::watch::sync_player_settings_ui();
-                dom::toast(&format!("Speed: {next}x"));
+                views::watch::apply_speed_selection(next, true);
             }
             _ => {}
         }

@@ -54,8 +54,7 @@ fn navigate_internal(store: &AppStore, target: Route, push_history: bool) {
     watch::close_player_settings_menu();
     watch::clear_sabr_backoff_ui();
     if !matches!(target, Route::Watch { .. }) {
-        watch::clear_manual_quality_override();
-        watch::clear_manual_audio_override();
+        watch::clear_watch_overrides();
     }
     hide_context_menu();
     close_modal();

@@ -28,24 +28,13 @@ use crate::views::{navigate, navigate_replace};
 
 pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
     ACTIVE_VIDEO_ID.with(|id| *id.borrow_mut() = video_id.clone());
-    MANUAL_QUALITY_OVERRIDE.with(|ov| {
-        if ov
-            .borrow()
-            .as_ref()
-            .map(|(saved_vid, _)| saved_vid != &video_id)
-            .unwrap_or(false)
-        {
-            *ov.borrow_mut() = None;
-        }
-    });
-    MANUAL_AUDIO_OVERRIDE.with(|ov| {
-        if ov
-            .borrow()
-            .as_ref()
-            .map(|(saved_vid, _)| saved_vid != &video_id)
-            .unwrap_or(false)
-        {
-            *ov.borrow_mut() = None;
+    WATCH_OVERRIDES.with(|ov| {
+        let mut guard = ov.borrow_mut();
+        if guard.video_id != video_id {
+            *guard = WatchOverrides {
+                video_id: video_id.clone(),
+                ..Default::default()
+            };
         }
     });
 
@@ -53,8 +42,12 @@ pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
         let mut st = store.borrow_mut();
         st.skipped_segments.clear();
         st.last_progress_save = 0.0;
-        st.audio_only = st.settings.default_video_format == VideoFormatPreference::Audio;
-        st.theater_mode = st.settings.default_viewing_mode == DefaultViewingMode::Fullwindow;
+        let saved_ao = saved_manual_audio_only(&video_id);
+        let saved_th = saved_manual_theater_mode(&video_id);
+        st.audio_only = saved_ao
+            .unwrap_or(st.settings.default_video_format == VideoFormatPreference::Audio);
+        st.theater_mode = saved_th
+            .unwrap_or(st.settings.default_viewing_mode == DefaultViewingMode::Fullwindow);
     }
 
     let main = dom::main_el();
@@ -152,10 +145,12 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         (st.settings.clone(), subbed, st.theater_mode, st.audio_only)
     };
 
-    let speed_options: String = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
+    let initial_speed =
+        saved_manual_speed(&watch.details.video_id).unwrap_or(s.default_playback);
+    let speed_options: String = SPEED_RATES
         .iter()
         .map(|r| {
-            let sel = if (s.default_playback - r).abs() < 0.01 {
+            let sel = if (initial_speed - r).abs() < 0.01 {
                 "selected"
             } else {
                 ""
@@ -164,13 +159,24 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         })
         .collect();
 
-    let mut caption_options = String::from(r#"<option value="">Off</option>"#);
+    let initial_caption_idx =
+        resolve_initial_caption_index(watch, s.enable_subtitles_by_default);
+    let mut caption_options = format!(
+        r#"<option value="" {sel}>Off</option>"#,
+        sel = if initial_caption_idx.is_none() {
+            "selected"
+        } else {
+            ""
+        }
+    );
     for (idx, c) in watch.captions.iter().enumerate() {
-        let is_default = idx == 0 && s.enable_subtitles_by_default;
+        let is_selected = initial_caption_idx == Some(idx);
         caption_options.push_str(&format!(
-            "<option value=\"{url}\" {sel}>{name}</option>",
+            "<option value=\"{url}\" data-lang=\"{lang}\" data-auto=\"{is_auto}\" data-name=\"{name}\" {sel}>{name}</option>",
             url = escape_html(&c.proxy_url),
-            sel = if is_default { "selected" } else { "" },
+            lang = escape_html(&c.language_code),
+            is_auto = if c.is_auto_generated { "1" } else { "0" },
+            sel = if is_selected { "selected" } else { "" },
             name = escape_html(&c.name)
         ));
     }
@@ -271,7 +277,16 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     let is_upcoming_premiere =
         watch.details.is_upcoming || watch.playability_status == "LIVE_STREAM_OFFLINE";
 
-    let vol_pct = (s.default_volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let initial_volume = saved_manual_volume(&watch.details.video_id)
+        .unwrap_or(s.default_volume)
+        .clamp(0.0, 1.0);
+    let initial_muted = saved_manual_muted(&watch.details.video_id).unwrap_or(false);
+    let initial_loop = saved_manual_loop(&watch.details.video_id).unwrap_or(false);
+    let vol_pct = if initial_muted {
+        0
+    } else {
+        (initial_volume * 100.0).round() as u32
+    };
     let total_dur_str = format_time_clock(watch.details.length_seconds as f64);
     let preview_img_style = watch
         .details
@@ -486,8 +501,11 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             });
         });
     } else if let Some(video_el) = dom::by_id_video("video-player") {
-        video_el.set_volume(s.default_volume.clamp(0.0, 1.0));
-        video_el.set_playback_rate(s.default_playback);
+        video_el.set_volume(initial_volume);
+        video_el.set_muted(initial_muted);
+        video_el.set_default_playback_rate(initial_speed);
+        video_el.set_playback_rate(initial_speed);
+        video_el.set_loop(initial_loop);
 
         // Description clickable timestamps
         if let Some(desc_el) = dom::by_id("watch-desc") {
@@ -653,21 +671,16 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     });
 
     dom::on_change_id("sel-speed", |_| {
-        if let (Some(sel), Some(v)) = (dom::by_id_select("sel-speed"), dom::by_id_video("video-player")) {
+        if let Some(sel) = dom::by_id_select("sel-speed") {
             if let Ok(rate) = sel.value().parse::<f64>() {
-                v.set_playback_rate(rate);
-                sync_player_settings_ui();
+                apply_speed_selection(rate, false);
             }
         }
     });
 
     dom::on_change_id("sel-captions", |_| {
-        if let (Some(sel), Some(v)) = (
-            dom::by_id_select("sel-captions"),
-            dom::by_id_video("video-player"),
-        ) {
-            tauri_ipc::bridge_set_caption_track(&v, &sel.value());
-            sync_player_settings_ui();
+        if let Some(sel) = dom::by_id_select("sel-captions") {
+            apply_caption_selection(&sel.value(), false);
         }
     });
 
@@ -688,6 +701,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
             st.audio_only = !st.audio_only;
             st.audio_only
         };
+        remember_manual_audio_only(next_ao);
         if let Some(btn) = dom::by_id("btn-audio-only") {
             let _ = btn.class_list().toggle_with_force("btn-active", next_ao);
         }
@@ -777,6 +791,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     let st_rel = store.clone();
     let vid_rel = watch.details.video_id.clone();
     dom::on_click_id("btn-reload-watch", move |_| {
+        snapshot_watch_overrides_before_reload(&st_rel);
         let cur = dom::by_id_video("video-player")
             .map(|v| v.current_time().max(0.0))
             .unwrap_or(0.0);
@@ -993,6 +1008,10 @@ async fn mount_selected_stream(
             on_err.forget();
 
             if res.ok {
+                let target_rate =
+                    saved_manual_speed(&watch.details.video_id).unwrap_or(settings.default_playback);
+                video_el.set_default_playback_rate(target_rate);
+                video_el.set_playback_rate(target_rate);
                 format_sel.set_inner_html(r#"<option value="auto" selected>Audio Only</option>"#);
                 sync_player_settings_ui();
                 apply_selected_caption(&video_el);
@@ -1055,7 +1074,11 @@ async fn mount_selected_stream(
                 })
                 .collect();
             format_sel.set_inner_html(&opts);
+            let target_rate =
+                saved_manual_speed(&watch.details.video_id).unwrap_or(settings.default_playback);
+            video_el.set_default_playback_rate(target_rate);
             video_el.set_src(&chosen.proxy_url);
+            video_el.set_playback_rate(target_rate);
             if start_time > 0.0 {
                 video_el.set_current_time(start_time);
             }
@@ -1108,6 +1131,10 @@ async fn mount_selected_stream(
         on_err.forget();
 
         if res.ok {
+            let target_rate =
+                saved_manual_speed(&watch.details.video_id).unwrap_or(settings.default_playback);
+            video_el.set_default_playback_rate(target_rate);
+            video_el.set_playback_rate(target_rate);
             let mut opts = String::from(r#"<option value="auto">Auto (DASH)</option>"#);
             for h in &res.heights {
                 opts.push_str(&format!("<option value=\"h:{h}\">{h}p</option>"));
@@ -1169,7 +1196,11 @@ async fn mount_selected_stream(
     });
 
     if !initial_url.is_empty() {
+        let target_rate =
+            saved_manual_speed(&watch.details.video_id).unwrap_or(settings.default_playback);
+        video_el.set_default_playback_rate(target_rate);
         video_el.set_src(initial_url);
+        video_el.set_playback_rate(target_rate);
         if start_time > 0.0 {
             video_el.set_current_time(start_time);
         }
@@ -1187,6 +1218,7 @@ pub fn toggle_theater_mode(store: &AppStore) {
         st.theater_mode = !st.theater_mode;
         st.theater_mode
     };
+    remember_manual_theater_mode(next);
     if let Some(el) = dom::by_id("watch-container") {
         let _ = el.class_list().toggle_with_force("watch-theater", next);
     }
@@ -1457,6 +1489,12 @@ fn wire_player_controls(
     }
     for ev_name in ["ratechange", "ot-quality-change"] {
         dom::on_event(video_el, ev_name, |_| sync_player_settings_ui());
+    }
+    {
+        let vid_vol = video_el.clone();
+        dom::on_event(video_el, "volumechange", move |_| {
+            remember_manual_volume(vid_vol.volume(), vid_vol.muted());
+        });
     }
     for ev_name in ["play", "pause", "ended"] {
         let su = sync_ui.clone();
@@ -2207,45 +2245,277 @@ enum SettingsMenuPage {
     Resolution,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CaptionSelectionKey {
+    language_code: String,
+    is_auto_generated: bool,
+    name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WatchOverrides {
+    video_id: String,
+    quality: Option<String>,
+    audio_track_id: Option<String>,
+    speed: Option<f64>,
+    /// `None` = use user default; `Some(None)` = explicitly Off; `Some(Some(key))` = specific track.
+    caption: Option<Option<CaptionSelectionKey>>,
+    loop_enabled: Option<bool>,
+    audio_only: Option<bool>,
+    theater_mode: Option<bool>,
+    volume: Option<f64>,
+    muted: Option<bool>,
+}
+
 thread_local! {
     static SETTINGS_MENU_PAGE: Cell<SettingsMenuPage> = const { Cell::new(SettingsMenuPage::Closed) };
     static ACTIVE_VIDEO_ID: RefCell<String> = const { RefCell::new(String::new()) };
-    static MANUAL_QUALITY_OVERRIDE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
-    static MANUAL_AUDIO_OVERRIDE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    static WATCH_OVERRIDES: RefCell<WatchOverrides> = RefCell::new(WatchOverrides::default());
 }
 
-pub fn clear_manual_quality_override() {
-    MANUAL_QUALITY_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+pub fn clear_watch_overrides() {
+    WATCH_OVERRIDES.with(|ov| *ov.borrow_mut() = WatchOverrides::default());
 }
 
-pub fn clear_manual_audio_override() {
-    MANUAL_AUDIO_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+fn with_active_overrides_mut(f: impl FnOnce(&mut WatchOverrides)) {
+    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
+    if vid.is_empty() {
+        return;
+    }
+    WATCH_OVERRIDES.with(|ov| {
+        let mut guard = ov.borrow_mut();
+        if guard.video_id != vid {
+            *guard = WatchOverrides {
+                video_id: vid,
+                ..Default::default()
+            };
+        }
+        f(&mut guard);
+    });
 }
 
-fn saved_manual_audio(video_id: &str) -> Option<String> {
-    MANUAL_AUDIO_OVERRIDE.with(|ov| {
-        ov.borrow()
-            .as_ref()
-            .filter(|(vid, _)| vid == video_id)
-            .map(|(_, id)| id.clone())
+fn read_override<T>(video_id: &str, f: impl FnOnce(&WatchOverrides) -> Option<T>) -> Option<T> {
+    WATCH_OVERRIDES.with(|ov| {
+        let guard = ov.borrow();
+        if guard.video_id == video_id {
+            f(&guard)
+        } else {
+            None
+        }
     })
 }
 
+fn saved_manual_audio(video_id: &str) -> Option<String> {
+    read_override(video_id, |ov| ov.audio_track_id.clone())
+}
+
+fn saved_manual_speed(video_id: &str) -> Option<f64> {
+    read_override(video_id, |ov| ov.speed)
+}
+
+fn saved_manual_caption(video_id: &str) -> Option<Option<CaptionSelectionKey>> {
+    read_override(video_id, |ov| ov.caption.clone())
+}
+
+fn saved_manual_loop(video_id: &str) -> Option<bool> {
+    read_override(video_id, |ov| ov.loop_enabled)
+}
+
+fn saved_manual_audio_only(video_id: &str) -> Option<bool> {
+    read_override(video_id, |ov| ov.audio_only)
+}
+
+fn saved_manual_theater_mode(video_id: &str) -> Option<bool> {
+    read_override(video_id, |ov| ov.theater_mode)
+}
+
+fn saved_manual_volume(video_id: &str) -> Option<f64> {
+    read_override(video_id, |ov| ov.volume)
+}
+
+fn saved_manual_muted(video_id: &str) -> Option<bool> {
+    read_override(video_id, |ov| ov.muted)
+}
+
 fn remember_manual_audio(track_id: &str) {
-    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
-    if vid.is_empty() || track_id.is_empty() {
+    if track_id.is_empty() {
         return;
     }
-    MANUAL_AUDIO_OVERRIDE.with(|ov| {
-        *ov.borrow_mut() = Some((vid, track_id.to_string()));
+    with_active_overrides_mut(|ov| ov.audio_track_id = Some(track_id.to_string()));
+}
+
+fn remember_manual_speed(rate: f64) {
+    if rate.is_finite() && rate > 0.0 {
+        with_active_overrides_mut(|ov| ov.speed = Some(rate));
+    }
+}
+
+fn remember_manual_caption(selection: Option<CaptionSelectionKey>) {
+    with_active_overrides_mut(|ov| ov.caption = Some(selection));
+}
+
+fn remember_manual_loop(enabled: bool) {
+    with_active_overrides_mut(|ov| ov.loop_enabled = Some(enabled));
+}
+
+fn remember_manual_audio_only(enabled: bool) {
+    with_active_overrides_mut(|ov| ov.audio_only = Some(enabled));
+}
+
+fn remember_manual_theater_mode(enabled: bool) {
+    with_active_overrides_mut(|ov| ov.theater_mode = Some(enabled));
+}
+
+fn remember_manual_volume(volume: f64, muted: bool) {
+    with_active_overrides_mut(|ov| {
+        if volume.is_finite() {
+            ov.volume = Some(volume.clamp(0.0, 1.0));
+        }
+        ov.muted = Some(muted);
     });
+}
+
+fn read_caption_key_for_value(val: &str) -> Option<CaptionSelectionKey> {
+    if val.is_empty() {
+        return None;
+    }
+    let sel = dom::by_id_select("sel-captions")?;
+    for opt in dom::query_all(&sel, "option") {
+        if opt.get_attribute("value").as_deref() == Some(val) {
+            let language_code = opt.get_attribute("data-lang").unwrap_or_default();
+            let is_auto_generated = opt.get_attribute("data-auto").as_deref() == Some("1");
+            let name = opt
+                .get_attribute("data-name")
+                .or_else(|| opt.text_content())
+                .unwrap_or_default();
+            if !language_code.is_empty() || !name.is_empty() {
+                return Some(CaptionSelectionKey {
+                    language_code,
+                    is_auto_generated,
+                    name,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn resolve_initial_caption_index(
+    watch: &WatchSessionResponse,
+    enable_by_default: bool,
+) -> Option<usize> {
+    if let Some(saved) = saved_manual_caption(&watch.details.video_id) {
+        let key = saved?;
+        return watch
+            .captions
+            .iter()
+            .position(|c| {
+                c.language_code.eq_ignore_ascii_case(&key.language_code)
+                    && c.is_auto_generated == key.is_auto_generated
+                    && c.name == key.name
+            })
+            .or_else(|| {
+                watch.captions.iter().position(|c| {
+                    c.language_code.eq_ignore_ascii_case(&key.language_code)
+                        && c.is_auto_generated == key.is_auto_generated
+                })
+            })
+            .or_else(|| {
+                watch
+                    .captions
+                    .iter()
+                    .position(|c| c.language_code.eq_ignore_ascii_case(&key.language_code))
+            });
+    }
+    if enable_by_default && !watch.captions.is_empty() {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+fn snapshot_watch_overrides_before_reload(store: &AppStore) {
+    let (audio_only, theater_mode) = {
+        let st = store.borrow();
+        (st.audio_only, st.theater_mode)
+    };
+    remember_manual_audio_only(audio_only);
+    remember_manual_theater_mode(theater_mode);
+
+    if let Some(v) = dom::by_id_video("video-player") {
+        remember_manual_speed(v.playback_rate());
+        remember_manual_loop(v.loop_());
+        remember_manual_volume(v.volume(), v.muted());
+    }
+    if let Some(sel) = dom::by_id_select("sel-captions") {
+        remember_manual_caption(read_caption_key_for_value(&sel.value()));
+    }
+    if let Some(sel) = dom::by_id_select("sel-audio-track") {
+        let val = sel.value();
+        if !val.is_empty() {
+            remember_manual_audio(&val);
+        }
+    }
+    if !audio_only {
+        if let Some(sel) = dom::by_id_select("sel-format") {
+            let val = sel.value();
+            if !val.is_empty() {
+                remember_manual_quality(&val);
+            }
+        }
+    }
+}
+
+pub fn apply_speed_selection(rate: f64, show_hud: bool) {
+    let clamped = rate.clamp(0.25, 2.0);
+    remember_manual_speed(clamped);
+    if let Some(v) = dom::by_id_video("video-player") {
+        v.set_default_playback_rate(clamped);
+        v.set_playback_rate(clamped);
+    }
+    if let Some(sel) = dom::by_id_select("sel-speed") {
+        sel.set_value(&format!("{clamped}"));
+    }
+    if show_hud {
+        show_player_hud(&format!("Speed: {}", format_playback_rate(clamped)));
+    }
+    sync_player_settings_ui();
+}
+
+pub fn apply_caption_selection(proxy_url: &str, show_hud: bool) {
+    if let Some(sel) = dom::by_id_select("sel-captions") {
+        if sel.value() != proxy_url {
+            sel.set_value(proxy_url);
+        }
+    }
+    remember_manual_caption(read_caption_key_for_value(proxy_url));
+    if let Some(v) = dom::by_id_video("video-player") {
+        tauri_ipc::bridge_set_caption_track(&v, proxy_url);
+    }
+    if show_hud {
+        let lbl = current_caption_label();
+        show_player_hud(&format!("Captions: {lbl}"));
+    }
+    sync_player_settings_ui();
 }
 
 fn selected_audio_track_info(watch: &WatchSessionResponse) -> (String, String, String) {
     let saved = saved_manual_audio(&watch.details.video_id);
     let chosen = saved
         .as_deref()
-        .and_then(|id| watch.audio_tracks.iter().find(|t| t.id == id))
+        .and_then(|id| {
+            watch
+                .audio_tracks
+                .iter()
+                .find(|t| t.id == id)
+                .or_else(|| {
+                    let lang_prefix = id.split('.').next().unwrap_or(id);
+                    watch
+                        .audio_tracks
+                        .iter()
+                        .find(|t| t.language_code.eq_ignore_ascii_case(lang_prefix))
+                })
+        })
         .or_else(|| watch.audio_tracks.first());
     match chosen {
         Some(t) => (t.id.clone(), t.language_code.clone(), t.role.clone()),
@@ -2301,17 +2571,11 @@ fn current_audio_track_label() -> Option<String> {
 }
 
 fn saved_manual_quality(video_id: &str) -> Option<String> {
-    MANUAL_QUALITY_OVERRIDE.with(|ov| {
-        ov.borrow()
-            .as_ref()
-            .filter(|(vid, _)| vid == video_id)
-            .map(|(_, q)| q.clone())
-    })
+    read_override(video_id, |ov| ov.quality.clone())
 }
 
 fn remember_manual_quality(val: &str) {
-    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
-    if vid.is_empty() || val.is_empty() {
+    if val.is_empty() {
         return;
     }
     let token = if val == "auto" || val.starts_with("h:") {
@@ -2328,9 +2592,7 @@ fn remember_manual_quality(val: &str) {
         }
         format!("lbl:{lbl}")
     };
-    MANUAL_QUALITY_OVERRIDE.with(|ov| {
-        *ov.borrow_mut() = Some((vid, token));
-    });
+    with_active_overrides_mut(|ov| ov.quality = Some(token));
 }
 
 const ICON_CAPTIONS: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg>"#;
@@ -2610,6 +2872,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                     if let Some(v) = dom::by_id_video("video-player") {
                         let next = !v.loop_();
                         v.set_loop(next);
+                        remember_manual_loop(next);
                         show_player_hud(if next { "🔁 Loop: On" } else { "🔁 Loop: Off" });
                         render_player_settings_menu(SettingsMenuPage::Root);
                     }
@@ -2654,14 +2917,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                 dom::on_click(&btn, move |ev| {
                     ev.stop_propagation();
                     let code = btn_c.get_attribute("data-ps-caption").unwrap_or_default();
-                    if let Some(sel) = dom::by_id_select("sel-captions") {
-                        sel.set_value(&code);
-                    }
-                    if let Some(v) = dom::by_id_video("video-player") {
-                        tauri_ipc::bridge_set_caption_track(&v, &code);
-                    }
-                    let lbl = current_caption_label();
-                    show_player_hud(&format!("Captions: {lbl}"));
+                    apply_caption_selection(&code, true);
                     open_player_settings_menu(SettingsMenuPage::Root);
                 });
             }
@@ -2747,13 +3003,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                         .get_attribute("data-ps-speed")
                         .and_then(|s| s.parse::<f64>().ok())
                     {
-                        if let Some(v) = dom::by_id_video("video-player") {
-                            v.set_playback_rate(rate);
-                        }
-                        if let Some(sel) = dom::by_id_select("sel-speed") {
-                            sel.set_value(&format!("{rate}"));
-                        }
-                        show_player_hud(&format!("Speed: {}", format_playback_rate(rate)));
+                        apply_speed_selection(rate, true);
                         open_player_settings_menu(SettingsMenuPage::Root);
                     }
                 });

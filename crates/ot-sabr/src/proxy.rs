@@ -55,6 +55,7 @@ pub struct RegisteredSession {
 struct StoredSession {
     meta: RegisteredSession,
     sabr_state: Option<Arc<SabrSessionState>>,
+    caption_cache: Arc<RwLock<HashMap<usize, String>>>,
 }
 
 struct ProxyState {
@@ -189,6 +190,7 @@ impl MediaProxyServer {
                 StoredSession {
                     meta: session,
                     sabr_state,
+                    caption_cache: Arc::new(RwLock::new(HashMap::new())),
                 },
             );
         }
@@ -501,6 +503,7 @@ fn build_caption_fetch_url(
     base_url: &str,
     fmt: &str,
     po_token: Option<&str>,
+    client_version: Option<&str>,
     strip_variant: bool,
 ) -> String {
     let Ok(mut parsed) = url::Url::parse(base_url) else {
@@ -509,15 +512,37 @@ fn build_caption_fetch_url(
     let mut pairs: Vec<(String, String)> = parsed
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .filter(|(k, _)| k != "fmt" && (!strip_variant || k != "variant"))
+        .filter(|(k, _)| {
+            k != "fmt"
+                && (!strip_variant || k != "variant")
+                && k != "xorb"
+                && k != "xobt"
+                && k != "xovt"
+        })
         .collect();
     if !fmt.is_empty() {
         pairs.push(("fmt".to_string(), fmt.to_string()));
+    }
+    if fmt == "json3" || fmt == "srv3" {
+        pairs.push(("xorb".to_string(), "2".to_string()));
+        pairs.push(("xobt".to_string(), "3".to_string()));
+        pairs.push(("xovt".to_string(), "3".to_string()));
     }
     if let Some(pot) = po_token.filter(|p| !p.trim().is_empty()) {
         if !pairs.iter().any(|(k, _)| k == "pot") {
             pairs.push(("potc".to_string(), "1".to_string()));
             pairs.push(("pot".to_string(), pot.to_string()));
+        }
+        if !pairs.iter().any(|(k, _)| k == "c") {
+            pairs.push(("c".to_string(), "WEB".to_string()));
+        }
+        if !pairs.iter().any(|(k, _)| k == "cplayer") {
+            pairs.push(("cplayer".to_string(), "UNIPLAYER".to_string()));
+        }
+        if let Some(cver) = client_version.filter(|v| !v.trim().is_empty()) {
+            if !pairs.iter().any(|(k, _)| k == "cver") {
+                pairs.push(("cver".to_string(), cver.to_string()));
+            }
         }
     }
     {
@@ -528,6 +553,156 @@ fn build_caption_fetch_url(
         }
     }
     parsed.to_string()
+}
+
+fn extract_query_param(raw_url: &str, key: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn pick_matching_caption_base_url(
+    player_json: &serde_json::Value,
+    language_code: &str,
+    is_auto_generated: bool,
+    tlang: Option<&str>,
+) -> Option<String> {
+    let tracks = player_json
+        .pointer("/captions/playerCaptionsTracklistRenderer/captionTracks")
+        .and_then(serde_json::Value::as_array)?;
+
+    let target_lang = language_code.trim().to_ascii_lowercase();
+    let extract = |item: &serde_json::Value| -> Option<(String, String, bool)> {
+        let base_url = item.get("baseUrl")?.as_str()?.trim();
+        if base_url.is_empty() {
+            return None;
+        }
+        let lang = item
+            .get("languageCode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let is_asr = item.get("kind").and_then(serde_json::Value::as_str) == Some("asr");
+        Some((base_url.to_string(), lang, is_asr))
+    };
+
+    let parsed: Vec<(String, String, bool)> = tracks.iter().filter_map(extract).collect();
+    let chosen = parsed
+        .iter()
+        .find(|(_, lang, is_asr)| *lang == target_lang && *is_asr == is_auto_generated)
+        .or_else(|| parsed.iter().find(|(_, lang, _)| *lang == target_lang))
+        .or_else(|| {
+            let base_lang = target_lang.split('-').next().unwrap_or(&target_lang);
+            parsed.iter().find(|(_, lang, _)| {
+                lang.split('-').next().unwrap_or(lang.as_str()) == base_lang
+            })
+        })?;
+
+    let mut base_url = chosen.0.clone();
+    if let Some(tl) = tlang.filter(|t| !t.trim().is_empty()) {
+        if let Ok(mut parsed_url) = url::Url::parse(&base_url) {
+            if !parsed_url.query_pairs().any(|(k, _)| k == "tlang") {
+                parsed_url.query_pairs_mut().append_pair("tlang", tl);
+                base_url = parsed_url.to_string();
+            }
+        }
+    }
+    Some(base_url)
+}
+
+async fn fetch_mobile_innertube_caption_vtt(
+    http: &reqwest::Client,
+    video_id: &str,
+    track: &CaptionTrack,
+) -> Option<String> {
+    let tlang = extract_query_param(&track.url, "tlang");
+
+    let clients = [
+        (
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "IOS",
+                        "clientVersion": "20.10.4",
+                        "deviceModel": "iPhone16,2",
+                        "osName": "iPhone",
+                        "osVersion": "18.3.1.22D72",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+        (
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+            serde_json::json!({
+                "videoId": video_id,
+                "context": {
+                    "client": {
+                        "clientName": "ANDROID",
+                        "clientVersion": "20.10.38",
+                        "androidSdkVersion": 34,
+                        "osName": "Android",
+                        "osVersion": "14",
+                        "hl": "en",
+                        "gl": "US"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (ua, payload) in clients {
+        let resp = match http
+            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header(header::USER_AGENT, ua)
+            .header(header::CONTENT_TYPE, "application/json")
+            .json(&payload)
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r,
+            _ => continue,
+        };
+        let Ok(json) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        let Some(base_url) = pick_matching_caption_base_url(
+            &json,
+            &track.language_code,
+            track.is_auto_generated,
+            tlang.as_deref(),
+        ) else {
+            continue;
+        };
+
+        for fmt in ["json3", "vtt", ""] {
+            let fetch_url = build_caption_fetch_url(&base_url, fmt, None, None, false);
+            let Ok(cap_resp) = http
+                .get(&fetch_url)
+                .header(header::USER_AGENT, ua)
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !cap_resp.status().is_success() {
+                continue;
+            }
+            let body = cap_resp.text().await.unwrap_or_default();
+            if let Some(vtt) = normalize_caption_to_vtt(&body) {
+                return Some(vtt);
+            }
+        }
+    }
+
+    None
 }
 
 fn format_vtt_timestamp(ms: i64) -> String {
@@ -721,18 +896,26 @@ async fn handle_caption(
         return cors_error(StatusCode::FORBIDDEN);
     }
 
-    let session = {
+    let (session, caption_cache) = {
         let guard = state.sessions.read().await;
-        guard.get(&session_id).map(|s| s.meta.clone())
-    };
-
-    let Some(session) = session else {
-        return cors_error(StatusCode::NOT_FOUND);
+        match guard.get(&session_id) {
+            Some(s) => (s.meta.clone(), Arc::clone(&s.caption_cache)),
+            None => return cors_error(StatusCode::NOT_FOUND),
+        }
     };
 
     let Some(track) = session.captions.get(index) else {
         return cors_error(StatusCode::NOT_FOUND);
     };
+
+    if let Some(cached) = caption_cache.read().await.get(&index).cloned() {
+        let mut headers = cors_headers();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/vtt; charset=utf-8"),
+        );
+        return (StatusCode::OK, headers, cached).into_response();
+    }
 
     let referer = format!("https://www.youtube.com/watch?v={}", session.video_id);
     let cookie = session
@@ -740,19 +923,26 @@ async fn handle_caption(
         .as_deref()
         .unwrap_or("SOCS=CAI; CONSENT=YES+");
     let po_token = session.po_token.as_deref();
+    let client_version = session.sabr.as_ref().map(|s| s.client_version.as_str());
 
-    // Try WebVTT with content-bound PO token first (required for `exp=xpe` caption URLs),
-    // then JSON3 (converted to clean WebVTT), and finally without `variant=` if needed.
+    // 1) Try YouTube's WEB timedtext URL first (with `c=WEB`, `xorb/xobt/xovt`, and `potc=1&pot=...`),
+    //    preferring `json3` for clean non-overlapping cues before falling back to `vtt`.
     let attempts = [
-        ("vtt", false),
         ("json3", false),
-        ("vtt", true),
+        ("vtt", false),
         ("json3", true),
+        ("vtt", true),
     ];
 
     let mut last_status = StatusCode::BAD_GATEWAY;
     for (fmt, strip_variant) in attempts {
-        let caption_url = build_caption_fetch_url(&track.url, fmt, po_token, strip_variant);
+        let caption_url = build_caption_fetch_url(
+            &track.url,
+            fmt,
+            po_token,
+            client_version,
+            strip_variant,
+        );
         let upstream = match state
             .http
             .get(&caption_url)
@@ -775,6 +965,7 @@ async fn handle_caption(
         }
         let body = upstream.text().await.unwrap_or_default();
         if let Some(vtt) = normalize_caption_to_vtt(&body) {
+            caption_cache.write().await.insert(index, vtt.clone());
             let mut headers = cors_headers();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -782,6 +973,18 @@ async fn handle_caption(
             );
             return (StatusCode::OK, headers, vtt).into_response();
         }
+    }
+
+    // 2) Fallback: fetch clean non-`exp=xpe` captionTracks via InnerTube IOS/ANDROID player API.
+    if let Some(vtt) = fetch_mobile_innertube_caption_vtt(&state.http, &session.video_id, track).await
+    {
+        caption_cache.write().await.insert(index, vtt.clone());
+        let mut headers = cors_headers();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/vtt; charset=utf-8"),
+        );
+        return (StatusCode::OK, headers, vtt).into_response();
     }
 
     eprintln!(
@@ -879,23 +1082,31 @@ mod tests {
     fn builds_timedtext_url_with_po_token_and_converts_json3_and_xml_to_vtt() {
         let url = build_caption_fetch_url(
             "https://www.youtube.com/api/timedtext?v=XdKl2HGeP0o&exp=xpe&lang=en&variant=timing-optimized",
-            "vtt",
+            "json3",
             Some("MnABC+123/=="),
+            Some("2.20261220.00.00"),
             false,
         );
-        assert!(url.contains("fmt=vtt"));
+        assert!(url.contains("fmt=json3"));
+        assert!(url.contains("xorb=2"));
+        assert!(url.contains("xobt=3"));
+        assert!(url.contains("xovt=3"));
         assert!(url.contains("potc=1"));
         assert!(url.contains("pot=MnABC%2B123%2F%3D%3D"));
+        assert!(url.contains("c=WEB"));
+        assert!(url.contains("cver=2.20261220.00.00"));
         assert!(url.contains("variant=timing-optimized"));
 
         let stripped = build_caption_fetch_url(
             "https://www.youtube.com/api/timedtext?v=XdKl2HGeP0o&lang=en&variant=timing-optimized",
-            "json3",
+            "vtt",
             Some("tok"),
+            None,
             true,
         );
         assert!(!stripped.contains("variant="));
-        assert!(stripped.contains("fmt=json3"));
+        assert!(stripped.contains("fmt=vtt"));
+        assert!(!stripped.contains("xorb="));
 
         let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":3000,"segs":[{"utf8":"Hello "},{"utf8":"world"}]},{"tStartMs":2500,"dDurationMs":2000,"segs":[{"utf8":"Second line"}]}]}"#;
         let vtt = normalize_caption_to_vtt(json3).expect("json3 -> vtt");
@@ -906,5 +1117,21 @@ mod tests {
         let xml = r#"<transcript><text start="1.5" dur="2.0">Hi &amp; welcome</text></transcript>"#;
         let xml_vtt = normalize_caption_to_vtt(xml).expect("xml -> vtt");
         assert!(xml_vtt.contains("00:00:01.500 --> 00:00:03.500\nHi & welcome"));
+
+        let player_json = serde_json::json!({
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        {"baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en&kind=asr", "languageCode": "en", "kind": "asr"},
+                        {"baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=ja&kind=asr", "languageCode": "ja", "kind": "asr"}
+                    ]
+                }
+            }
+        });
+        let matched = pick_matching_caption_base_url(&player_json, "en", true, None).unwrap();
+        assert!(matched.contains("lang=en"));
+        let matched_ja = pick_matching_caption_base_url(&player_json, "ja", true, Some("fr")).unwrap();
+        assert!(matched_ja.contains("lang=ja"));
+        assert!(matched_ja.contains("tlang=fr"));
     }
 }
