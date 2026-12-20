@@ -2572,3 +2572,30 @@ kbd {
 .player-stage.settings-open .player-captions {
   bottom: 74px;
 }
+
+/* Dropdowns: WebKitGTK (Linux) paints <select> as a native GTK widget with the
+   GTK theme's light background, ignoring CSS backgrounds while still applying the
+   CSS text colour, so values were invisible in dark themes. Draw selects ourselves
+   (themed background + CSS chevron) so Linux and Windows render identically.
+   `select:not([multiple])` out-specifies `.sort-select` and ties the scoped
+   `.player-toolbar select` / `.setting-row select` rules, which it follows. */
+:root { color-scheme: dark; }
+html[data-theme="light"] { color-scheme: light; }
+
+select:not([multiple]) {
+  -webkit-appearance: none;
+  appearance: none;
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--text-muted) 50%),
+    linear-gradient(135deg, var(--text-muted) 50%, transparent 50%);
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 28px;
+  cursor: pointer;
+}
+
+select option {
+  background-color: var(--bg-elev);
+  color: var(--text);
+}
