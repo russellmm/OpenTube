@@ -1,13 +1,143 @@
 // Minimal browser-API bridge for OpenTube's Rust WASM frontend (ot-ui-wasm).
-// Handles only Shaka Player adaptive DASH, offscreen canvas screenshot capture,
-// fallback ResizeObserver syncing, clipboard copy, and fullscreen/PiP.
+// Handles Shaka Player adaptive DASH (video+audio, audio-only, multi-language audio),
+// WebVTT caption rendering, offscreen canvas screenshot capture, fallback ResizeObserver
+// syncing, clipboard copy, and fullscreen/PiP.
 (() => {
   let activeShaka = null;
   let activeVideoEl = null;
   let variantByHeight = new Map();
+  let currentAudioLang = "";
+  let currentAudioRole = "";
   let fallbackObserver = null;
   let fallbackScrollEl = null;
   let fallbackScrollHandler = null;
+
+  // In-memory caption cache and active renderer state
+  const captionCache = new Map();
+  let activeCaptionUrl = "";
+  let activeCaptionCues = [];
+  let captionVideoEl = null;
+  let captionTimeHandler = null;
+
+  function matchesAudioTrack(tr, lang, role) {
+    if (!lang && !role) return true;
+    const trLang = (tr.language || "").toLowerCase();
+    const wantLang = (lang || "").toLowerCase();
+    const trRoles = Array.isArray(tr.audioRoles) ? tr.audioRoles : [];
+    const langOk = !wantLang || trLang === wantLang;
+    const roleOk = !role || trRoles.length === 0 || trRoles.includes(role);
+    return langOk && roleOk;
+  }
+
+  function rebuildVariantMap(player) {
+    const tracks = player.getVariantTracks();
+    let pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, currentAudioRole));
+    if (pool.length === 0 && currentAudioLang) {
+      pool = tracks.filter((tr) => matchesAudioTrack(tr, currentAudioLang, ""));
+    }
+    if (pool.length === 0) {
+      pool = tracks;
+    }
+
+    variantByHeight = new Map();
+    for (const tr of pool) {
+      if (!tr.height) continue;
+      const prev = variantByHeight.get(tr.height);
+      if (!prev || (tr.bandwidth || 0) > (prev.bandwidth || 0)) {
+        variantByHeight.set(tr.height, tr);
+      }
+    }
+    return pool;
+  }
+
+  function detachCaptionListener() {
+    if (captionVideoEl && captionTimeHandler) {
+      captionVideoEl.removeEventListener("timeupdate", captionTimeHandler);
+      captionVideoEl.removeEventListener("seeked", captionTimeHandler);
+    }
+    captionVideoEl = null;
+    captionTimeHandler = null;
+  }
+
+  function renderActiveCaption(videoEl) {
+    const box = document.getElementById("player-captions");
+    if (!box) return;
+    if (!videoEl || !activeCaptionUrl || activeCaptionCues.length === 0) {
+      box.textContent = "";
+      box.classList.add("hidden");
+      return;
+    }
+    const t = videoEl.currentTime || 0;
+    const lines = [];
+    for (let i = 0; i < activeCaptionCues.length; i++) {
+      const cue = activeCaptionCues[i];
+      if (t >= cue.start && t < cue.end) {
+        const cueLines = cue.text.split("\n");
+        for (const ln of cueLines) {
+          const trimmed = ln.trim();
+          if (trimmed && lines[lines.length - 1] !== trimmed) {
+            lines.push(trimmed);
+          }
+        }
+      }
+    }
+    if (lines.length === 0) {
+      box.textContent = "";
+      box.classList.add("hidden");
+    } else {
+      box.textContent = lines.join("\n");
+      box.classList.remove("hidden");
+    }
+  }
+
+  function parseVttTimestamp(raw) {
+    const clean = raw.trim().replace(",", ".");
+    const parts = clean.split(":");
+    if (parts.length === 3) {
+      return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
+    }
+    if (parts.length === 2) {
+      return Number(parts[0]) * 60 + Number(parts[1]);
+    }
+    return NaN;
+  }
+
+  function decodeHtmlEntities(str) {
+    return str
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, "\"")
+      .replace(/&#39;/g, "'")
+      .replace(/&apos;/g, "'")
+      .replace(/&nbsp;/g, " ");
+  }
+
+  function parseWebVtt(rawText) {
+    const text = (rawText || "").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const blocks = text.split(/\n{2,}/);
+    const cues = [];
+    for (const block of blocks) {
+      const lines = block.split("\n").map((l) => l.trimEnd());
+      const arrowIdx = lines.findIndex((l) => l.includes("-->"));
+      if (arrowIdx < 0) continue;
+      const timing = lines[arrowIdx];
+      const [startPart, rest] = timing.split("-->");
+      if (!startPart || !rest) continue;
+      const endPart = rest.trim().split(/\s+/)[0];
+      const start = parseVttTimestamp(startPart);
+      const end = parseVttTimestamp(endPart);
+      if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+
+      const bodyLines = lines
+        .slice(arrowIdx + 1)
+        .map((l) => decodeHtmlEntities(l.replace(/<[^>]+>/g, "")).trim())
+        .filter((l) => l.length > 0);
+      if (bodyLines.length === 0) continue;
+      cues.push({ start, end, text: bodyLines.join("\n") });
+    }
+    return cues;
+  }
 
   async function destroyPlayer() {
     if (activeShaka) {
@@ -15,11 +145,21 @@
       activeShaka = null;
       activeVideoEl = null;
       variantByHeight = new Map();
+      currentAudioLang = "";
+      currentAudioRole = "";
       await p.destroy().catch(() => {});
     }
   }
 
-  async function mountDash(videoEl, manifestUrl, defaultQuality, startTime, onErrorCb) {
+  async function mountDash(
+    videoEl,
+    manifestUrl,
+    defaultQuality,
+    preferredAudioLang,
+    preferredAudioRole,
+    startTime,
+    onErrorCb
+  ) {
     await destroyPlayer();
     if (!window.shaka || !shaka.Player.isBrowserSupported()) {
       return { ok: false, heights: [], selectedHeight: null };
@@ -28,7 +168,7 @@
       shaka.polyfill.installAll();
       const player = new shaka.Player();
       await player.attach(videoEl);
-      player.configure({
+      const cfg = {
         manifest: {
           retryParameters: {
             maxAttempts: 4,
@@ -50,9 +190,18 @@
             timeout: 60000,
           },
         },
-      });
+      };
+      if (preferredAudioLang) {
+        cfg.preferredAudioLanguage = preferredAudioLang;
+      }
+      if (preferredAudioRole) {
+        cfg.preferredAudioRole = preferredAudioRole;
+      }
+      player.configure(cfg);
       activeShaka = player;
       activeVideoEl = videoEl;
+      currentAudioLang = preferredAudioLang || "";
+      currentAudioRole = preferredAudioRole || "";
 
       const notifyQuality = () => {
         if (activeVideoEl) {
@@ -69,30 +218,40 @@
         }
       });
 
-      const resumeAt = typeof startTime === "number" && Number.isFinite(startTime) && startTime > 0 ? startTime : null;
+      const resumeAt =
+        typeof startTime === "number" && Number.isFinite(startTime) && startTime > 0 ? startTime : null;
       await player.load(manifestUrl, resumeAt);
 
-      const tracks = player.getVariantTracks();
-      variantByHeight = new Map();
-      for (const tr of tracks) {
-        if (!tr.height) continue;
-        const prev = variantByHeight.get(tr.height);
-        if (!prev || (tr.bandwidth || 0) > (prev.bandwidth || 0)) {
-          variantByHeight.set(tr.height, tr);
+      if (currentAudioLang) {
+        try {
+          player.selectAudioLanguage(currentAudioLang, currentAudioRole || undefined);
+        } catch (err) {
+          console.warn("selectAudioLanguage warning:", err);
         }
       }
 
+      const pool = rebuildVariantMap(player);
       const heights = Array.from(variantByHeight.keys()).sort((a, b) => b - a);
       let selectedHeight = null;
-      const targetH = parseInt(defaultQuality || "720", 10);
-      if (!Number.isNaN(targetH) && heights.length > 0) {
-        const bestMatch = heights.find((h) => h <= targetH) ?? heights[heights.length - 1];
-        const chosen = variantByHeight.get(bestMatch);
-        if (chosen) {
-          player.configure({ abr: { enabled: false } });
-          player.selectVariantTrack(chosen, true);
-          selectedHeight = bestMatch;
+
+      if (heights.length > 0) {
+        const targetH = parseInt(defaultQuality || "720", 10);
+        if (!Number.isNaN(targetH)) {
+          const bestMatch = heights.find((h) => h <= targetH) ?? heights[heights.length - 1];
+          const chosen = variantByHeight.get(bestMatch);
+          if (chosen) {
+            player.configure({ abr: { enabled: false } });
+            player.selectVariantTrack(chosen, true);
+            selectedHeight = bestMatch;
+          }
         }
+      } else if (pool.length > 0) {
+        // Audio-only DASH MPD: select the highest-bitrate variant for the preferred language.
+        const bestAudio = pool.reduce((a, b) =>
+          (b.audioBandwidth || b.bandwidth || 0) > (a.audioBandwidth || a.bandwidth || 0) ? b : a
+        );
+        player.configure({ abr: { enabled: false } });
+        player.selectVariantTrack(bestAudio, true);
       }
 
       return { ok: true, heights, selectedHeight };
@@ -124,6 +283,45 @@
     return changed;
   }
 
+  function selectDashAudioTrack(language, role) {
+    if (!activeShaka) return false;
+    const prevTracks = activeShaka.getVariantTracks();
+    const curActive = prevTracks.find((t) => t.active);
+    const abrEnabled = Boolean(activeShaka.getConfiguration()?.abr?.enabled);
+    const lockedHeight = !abrEnabled && curActive && curActive.height ? curActive.height : null;
+
+    currentAudioLang = language || "";
+    currentAudioRole = role || "";
+
+    try {
+      activeShaka.selectAudioLanguage(currentAudioLang, currentAudioRole || undefined);
+    } catch (err) {
+      console.warn("selectAudioLanguage failed:", err);
+    }
+
+    const pool = rebuildVariantMap(activeShaka);
+    if (lockedHeight && variantByHeight.has(lockedHeight)) {
+      activeShaka.selectVariantTrack(variantByHeight.get(lockedHeight), true);
+    } else if (variantByHeight.size === 0 && pool.length > 0) {
+      const bestAudio = pool.reduce((a, b) =>
+        (b.audioBandwidth || b.bandwidth || 0) > (a.audioBandwidth || a.bandwidth || 0) ? b : a
+      );
+      activeShaka.selectVariantTrack(bestAudio, true);
+    } else if (!abrEnabled && variantByHeight.size > 0 && curActive?.height) {
+      const heights = Array.from(variantByHeight.keys()).sort((a, b) => b - a);
+      const nearest = heights.find((h) => h <= curActive.height) ?? heights[heights.length - 1];
+      const chosen = variantByHeight.get(nearest);
+      if (chosen) {
+        activeShaka.selectVariantTrack(chosen, true);
+      }
+    }
+
+    if (activeVideoEl) {
+      activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
+    }
+    return true;
+  }
+
   function getActiveDashHeight() {
     if (!activeShaka) return 0;
     const tracks = activeShaka.getVariantTracks();
@@ -131,12 +329,51 @@
     return active ? Number(active.height) || 0 : 0;
   }
 
-  function setCaptionTrack(videoEl, langCode) {
-    if (!videoEl || !videoEl.textTracks) return;
-    for (let i = 0; i < videoEl.textTracks.length; i++) {
-      const tt = videoEl.textTracks[i];
-      tt.mode = langCode && tt.language === langCode ? "showing" : "disabled";
+  function setCaptionTrack(videoEl, trackUrl) {
+    const url = (trackUrl || "").trim();
+    activeCaptionUrl = url;
+
+    if (!videoEl || !url) {
+      activeCaptionCues = [];
+      detachCaptionListener();
+      renderActiveCaption(videoEl);
+      return;
     }
+
+    if (captionVideoEl !== videoEl) {
+      detachCaptionListener();
+      captionVideoEl = videoEl;
+      captionTimeHandler = () => renderActiveCaption(videoEl);
+      videoEl.addEventListener("timeupdate", captionTimeHandler);
+      videoEl.addEventListener("seeked", captionTimeHandler);
+    }
+
+    const applyCues = (cues) => {
+      if (activeCaptionUrl !== url) return;
+      activeCaptionCues = cues;
+      renderActiveCaption(videoEl);
+    };
+
+    if (captionCache.has(url)) {
+      applyCues(captionCache.get(url));
+      return;
+    }
+
+    activeCaptionCues = [];
+    renderActiveCaption(videoEl);
+
+    fetch(url)
+      .then((resp) => (resp.ok ? resp.text() : ""))
+      .then((vttText) => {
+        const cues = parseWebVtt(vttText);
+        if (cues.length > 0) {
+          captionCache.set(url, cues);
+        }
+        applyCues(cues);
+      })
+      .catch((err) => {
+        console.warn("Caption fetch failed:", err);
+      });
   }
 
   async function captureScreenshot(videoEl, format, qualityPct, toClipboard) {
@@ -256,6 +493,7 @@
     mountDash,
     destroyPlayer,
     selectDashQuality,
+    selectDashAudioTrack,
     getActiveDashHeight,
     setCaptionTrack,
     captureScreenshot,

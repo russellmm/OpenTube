@@ -1346,6 +1346,7 @@ mod tests {
             last_modified: Some(1),
             xtags: None,
             content_length: Some(30),
+            ..Default::default()
         };
         let mut writer = DiskTrackWriter::create(fmt, &path).expect("writer");
 
@@ -1442,6 +1443,7 @@ mod tests {
             last_modified: Some(1),
             xtags: None,
             content_length: Some(500_000),
+            ..Default::default()
         };
         let mut spool = ClipTrackSpooler::create(fmt, &dest, 20_000, 30_000, 120_000).expect("spool");
 
@@ -1519,6 +1521,7 @@ mod tests {
             last_modified: Some(1),
             xtags: None,
             content_length: Some(500_000),
+            ..Default::default()
         };
         let mut spool =
             ClipTrackSpooler::create(fmt, &dest, 138_000, 155_000, 300_000).expect("spool");

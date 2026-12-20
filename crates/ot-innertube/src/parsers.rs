@@ -1364,36 +1364,44 @@ pub fn parse_watch_payload(player: &Value, next: Option<&Value>) -> Result<Watch
 
     let streaming = player.get("streamingData");
     let mut formats = Vec::new();
-    let mut seen_itags = std::collections::HashSet::new();
+    let mut seen_non_audio_itags = std::collections::HashSet::new();
+    // Deduplicate adaptive audio streams by `(itag, audio_track_id)` so multi-language videos
+    // retain all languages (original + dubs) while preferring clean standard variants over
+    // DRC (`isDrc`/`drc=1`) or voice-boost (`vb=1`) duplicates.
+    let mut audio_by_key: std::collections::HashMap<(u32, String), (u8, usize, StreamFormat)> =
+        std::collections::HashMap::new();
+    let mut next_order = 0usize;
     if let Some(sd) = streaming {
         for key in ["formats", "adaptiveFormats"] {
             if let Some(arr) = sd.get(key).and_then(Value::as_array) {
-                // First pass: non-dubbed / default audio tracks and all video tracks.
                 for raw in arr {
-                    let is_non_default_dub = raw
-                        .pointer("/audioTrack/audioIsDefault")
-                        .and_then(Value::as_bool)
-                        == Some(false);
-                    if is_non_default_dub {
+                    let Some((fmt, variant_penalty)) = parse_stream_format(raw) else {
                         continue;
-                    }
-                    if let Some(fmt) = parse_stream_format(raw) {
-                        if seen_itags.insert(fmt.itag) {
-                            formats.push(fmt);
+                    };
+                    if fmt.has_audio && !fmt.has_video {
+                        let track_key = fmt
+                            .audio_track_id
+                            .clone()
+                            .unwrap_or_else(|| "default".to_string());
+                        let map_key = (fmt.itag, track_key);
+                        let order = next_order;
+                        next_order += 1;
+                        match audio_by_key.get(&map_key) {
+                            Some((prev_pen, _, _)) if *prev_pen <= variant_penalty => {}
+                            _ => {
+                                audio_by_key.insert(map_key, (variant_penalty, order, fmt));
+                            }
                         }
-                    }
-                }
-                // Second pass: include any remaining itags if no default audio track existed.
-                for raw in arr {
-                    if let Some(fmt) = parse_stream_format(raw) {
-                        if seen_itags.insert(fmt.itag) {
-                            formats.push(fmt);
-                        }
+                    } else if seen_non_audio_itags.insert(fmt.itag) {
+                        formats.push(fmt);
                     }
                 }
             }
         }
     }
+    let mut audio_entries: Vec<(u8, usize, StreamFormat)> = audio_by_key.into_values().collect();
+    audio_entries.sort_by_key(|(_, order, fmt)| (fmt.audio_track_priority(), *order));
+    formats.extend(audio_entries.into_iter().map(|(_, _, fmt)| fmt));
 
     let hls_manifest_url = streaming
         .and_then(|s| s.get("hlsManifestUrl"))
@@ -1572,7 +1580,125 @@ pub fn parse_storyboard_spec(spec: &str, recommended_level: Option<usize>) -> Op
         .map(|c| c.spec.clone())
 }
 
-fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
+/// Decodes YouTube `xtags` (either colon-delimited `k=v:k2=v2` or base64-encoded protobuf
+/// repeated `{ 1: key, 2: value }` messages) into key-value pairs.
+fn parse_xtags_kv(raw: &str) -> Vec<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.contains('=') && !trimmed.ends_with('=') {
+        return trimmed
+            .split(':')
+            .filter_map(|part| {
+                let (k, v) = part.split_once('=')?;
+                Some((k.trim().to_string(), v.trim().to_string()))
+            })
+            .collect();
+    }
+    let Some(bytes) = decode_base64_flex_bytes(trimmed) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some((tag, next)) = read_proto_varint(&bytes, pos) else {
+            break;
+        };
+        pos = next;
+        let wire = tag & 0x07;
+        if wire == 2 {
+            let Some((len, after_len)) = read_proto_varint(&bytes, pos) else {
+                break;
+            };
+            let len = len as usize;
+            if after_len + len > bytes.len() {
+                break;
+            }
+            let sub = &bytes[after_len..after_len + len];
+            pos = after_len + len;
+            // Parse inner `{ 1: key (string), 2: value (string) }`
+            let mut sp = 0usize;
+            let mut k: Option<String> = None;
+            let mut v: Option<String> = None;
+            while sp < sub.len() {
+                let Some((stag, snext)) = read_proto_varint(sub, sp) else {
+                    break;
+                };
+                sp = snext;
+                let sfield = stag >> 3;
+                let swire = stag & 0x07;
+                if swire == 2 {
+                    let Some((slen, safter)) = read_proto_varint(sub, sp) else {
+                        break;
+                    };
+                    let slen = slen as usize;
+                    if safter + slen > sub.len() {
+                        break;
+                    }
+                    let slice = &sub[safter..safter + slen];
+                    sp = safter + slen;
+                    if let Ok(text) = std::str::from_utf8(slice) {
+                        if sfield == 1 {
+                            k = Some(text.to_string());
+                        } else if sfield == 2 {
+                            v = Some(text.to_string());
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let (Some(key), Some(val)) = (k, v) {
+                out.push((key, val));
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn read_proto_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while pos < data.len() && shift < 64 {
+        let b = data[pos];
+        pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn decode_base64_flex_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b' ' | b'\n' | b'\r' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn parse_stream_format(raw: &Value) -> Option<(StreamFormat, u8)> {
     let itag = raw.get("itag")?.as_u64()? as u32;
     let url = raw.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
     let mime_type = raw
@@ -1613,23 +1739,74 @@ fn parse_stream_format(raw: &Value) -> Option<StreamFormat> {
                 .or_else(|| v.as_u64())
         });
 
-    Some(StreamFormat {
-        itag,
-        url,
-        mime_type,
-        quality_label,
-        width,
-        height,
-        fps,
-        bitrate,
-        has_video,
-        has_audio,
-        init_range,
-        index_range,
-        last_modified,
-        xtags,
-        content_length,
-    })
+    let parsed_xtags = xtags.as_deref().map(parse_xtags_kv).unwrap_or_default();
+    let xtag_val = |key: &str| -> Option<&str> {
+        parsed_xtags
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+
+    let audio_track = raw.get("audioTrack");
+    let audio_track_id = audio_track
+        .and_then(|at| at.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| xtag_val("lang").map(ToString::to_string));
+    let audio_track_name = audio_track
+        .and_then(|at| at.get("displayName"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let audio_is_default = audio_track
+        .and_then(|at| at.get("audioIsDefault"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let acont = xtag_val("acont").unwrap_or_default();
+    let audio_is_auto_dubbed = audio_track
+        .and_then(|at| at.get("isAutoDubbed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || acont == "dubbed-auto";
+    let audio_is_original = acont == "original"
+        || audio_track_id
+            .as_deref()
+            .is_some_and(|id| id.ends_with(".4"))
+        || audio_track_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("original"));
+
+    let is_drc = raw.get("isDrc").and_then(Value::as_bool).unwrap_or(false)
+        || xtag_val("drc") == Some("1");
+    let is_vb = xtag_val("vb") == Some("1");
+    let variant_penalty = u8::from(is_drc) * 2 + u8::from(is_vb);
+
+    Some((
+        StreamFormat {
+            itag,
+            url,
+            mime_type,
+            quality_label,
+            width,
+            height,
+            fps,
+            bitrate,
+            has_video,
+            has_audio,
+            init_range,
+            index_range,
+            last_modified,
+            xtags,
+            content_length,
+            audio_track_id,
+            audio_track_name,
+            audio_is_default,
+            audio_is_original,
+            audio_is_auto_dubbed,
+        },
+        variant_penalty,
+    ))
 }
 
 fn parse_byte_range(v: Option<&Value>) -> Option<(u64, u64)> {
@@ -2153,5 +2330,93 @@ mod tests {
             sb.sheet_url_template,
             "https://i.ytimg.com/sb/hvOp8MFwaik/storyboard3_L3/M$M.jpg?sqp=abc&sigh=rs$3"
         );
+    }
+
+    #[test]
+    fn retains_all_audio_languages_prefers_original_over_auto_dub_and_dedups_drc() {
+        let player = json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": "XdKl2HGeP0o",
+                "title": "YouTubeおすすめのstretch",
+                "author": "Channel",
+                "channelId": "UC123",
+                "lengthSeconds": "300"
+            },
+            "streamingData": {
+                "adaptiveFormats": [
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 126584,
+                        "xtags": "ChQKBWFjb250EgtkdWJiZWQtYXV0bwoNCgRsYW5nEgVlbi1VUw",
+                        "audioTrack": {
+                            "id": "en-US.10",
+                            "displayName": "English (US)",
+                            "audioIsDefault": true,
+                            "isAutoDubbed": true
+                        }
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 150860,
+                        "xtags": "ChEKBWFjb250EghvcmlnaW5hbAoICgNkcmMSATEKCgoEbGFuZxICamE",
+                        "audioTrack": {
+                            "id": "ja.4",
+                            "displayName": "Japanese original",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 149865,
+                        "xtags": "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJqYQ",
+                        "audioTrack": {
+                            "id": "ja.4",
+                            "displayName": "Japanese original",
+                            "audioIsDefault": false
+                        }
+                    },
+                    {
+                        "itag": 251,
+                        "mimeType": "audio/webm; codecs=\"opus\"",
+                        "bitrate": 145823,
+                        "xtags": "ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJqYQoHCgJ2YhIBMQ",
+                        "audioTrack": {
+                            "id": "ja.4",
+                            "displayName": "Japanese original",
+                            "audioIsDefault": false
+                        }
+                    }
+                ]
+            }
+        });
+
+        let wp = parse_watch_payload(&player, None).expect("watch payload");
+        let audios: Vec<&StreamFormat> = wp
+            .details
+            .formats
+            .iter()
+            .filter(|f| f.has_audio && !f.has_video)
+            .collect();
+        assert_eq!(audios.len(), 2, "must retain both ja.4 and en-US.10");
+
+        // Japanese original must come FIRST ahead of English AI auto-dub, and select the clean non-DRC/non-VB variant.
+        assert_eq!(audios[0].audio_track_id.as_deref(), Some("ja.4"));
+        assert!(audios[0].audio_is_original);
+        assert!(!audios[0].audio_is_auto_dubbed);
+        assert_eq!(
+            audios[0].xtags.as_deref(),
+            Some("ChEKBWFjb250EghvcmlnaW5hbAoKCgRsYW5nEgJqYQ")
+        );
+        assert_eq!(audios[0].audio_display_label(), "Japanese (Original)");
+
+        // Auto-dubbed English track is retained second so user can still switch to it.
+        assert_eq!(audios[1].audio_track_id.as_deref(), Some("en-US.10"));
+        assert!(!audios[1].audio_is_original);
+        assert!(audios[1].audio_is_auto_dubbed);
+        assert_eq!(audios[1].audio_display_label(), "English (US) (Auto-dubbed)");
     }
 }

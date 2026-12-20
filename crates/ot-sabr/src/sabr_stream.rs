@@ -371,6 +371,13 @@ impl TrackBuffer {
     }
 }
 
+/// Maximum byte span returned for an open-ended HTTP Range request (`Range: bytes=start-`)
+/// when served through SABR so native `<video>` / `<audio>` tags stream incrementally instead of
+/// attempting to buffer the entire file in one round-trip.
+const OPEN_ENDED_RANGE_WINDOW_BYTES: u64 = 512 * 1024;
+
+type FormatTrackKey = (u32, Option<String>);
+
 /// Mutable network/protocol state serialized across upstream SABR POSTs.
 #[derive(Debug)]
 struct SabrNetworkState {
@@ -383,8 +390,8 @@ struct SabrNetworkState {
     playback_cookie: Option<Vec<u8>>,
     sabr_contexts: HashMap<i32, Vec<u8>>,
     active_sabr_context_types: HashSet<i32>,
-    active_video_itag: Option<u32>,
-    active_audio_itag: Option<u32>,
+    active_video_key: Option<FormatTrackKey>,
+    active_audio_key: Option<FormatTrackKey>,
     request_number: u32,
     /// Exponentially smoothed download rate in **bytes/sec** (matching `ClientAbrState` tag 23).
     measured_bandwidth_bytes_per_sec: i64,
@@ -401,14 +408,23 @@ impl SabrNetworkState {
         }
     }
 
+    fn find_by_key(&self, key: &FormatTrackKey) -> Option<&StreamFormat> {
+        self.formats
+            .iter()
+            .find(|f| f.track_cache_key() == *key)
+            .or_else(|| self.formats.iter().find(|f| f.itag == key.0))
+    }
+
     fn companion_format(&self, fmt: &StreamFormat) -> Option<&StreamFormat> {
         if fmt.has_video && !fmt.has_audio {
-            self.active_audio_itag
-                .and_then(|id| self.formats.iter().find(|f| f.itag == id))
+            self.active_audio_key
+                .as_ref()
+                .and_then(|k| self.find_by_key(k))
                 .or_else(|| self.formats.iter().find(|f| f.has_audio && !f.has_video))
         } else {
-            self.active_video_itag
-                .and_then(|id| self.formats.iter().find(|f| f.itag == id))
+            self.active_video_key
+                .as_ref()
+                .and_then(|k| self.find_by_key(k))
                 .or_else(|| self.formats.iter().find(|f| f.has_video && !f.has_audio))
         }
     }
@@ -581,7 +597,7 @@ impl SabrNetworkState {
 /// Track cache reads use a fast `RwLock` so cached audio/video ranges return immediately even
 /// while a large 4K segment download is in flight under the network fetch `Mutex`.
 pub struct SabrSessionState {
-    tracks: RwLock<HashMap<u32, TrackBuffer>>,
+    tracks: RwLock<HashMap<FormatTrackKey, TrackBuffer>>,
     net: Mutex<SabrNetworkState>,
     on_backoff: Option<SabrBackoffCallback>,
 }
@@ -610,13 +626,13 @@ impl SabrSessionState {
             .iter()
             .filter(|f| f.has_video && !f.has_audio)
             .max_by_key(|f| (f.height.unwrap_or(0), f.bitrate.unwrap_or(0)))
-            .map(|f| f.itag);
+            .map(StreamFormat::track_cache_key);
         let default_audio = config
             .formats
             .iter()
             .filter(|f| f.has_audio && !f.has_video)
-            .max_by_key(|f| f.bitrate.unwrap_or(0))
-            .map(|f| f.itag);
+            .min_by_key(|f| (f.audio_track_priority(), std::cmp::Reverse(f.bitrate.unwrap_or(0))))
+            .map(StreamFormat::track_cache_key);
 
         Self {
             tracks: RwLock::new(HashMap::new()),
@@ -634,8 +650,8 @@ impl SabrSessionState {
                 playback_cookie: None,
                 sabr_contexts: HashMap::new(),
                 active_sabr_context_types: HashSet::new(),
-                active_video_itag: default_video,
-                active_audio_itag: default_audio,
+                active_video_key: default_video,
+                active_audio_key: default_audio,
                 request_number: 0,
                 measured_bandwidth_bytes_per_sec: 0,
                 backoff_until: None,
@@ -646,12 +662,12 @@ impl SabrSessionState {
 
     async fn read_cached_range(
         &self,
-        itag: u32,
+        track_key: &FormatTrackKey,
         req_start: u64,
         clamped_end: u64,
     ) -> Option<Bytes> {
         let guard = self.tracks.read().await;
-        guard.get(&itag)?.read_range(req_start, clamped_end)
+        guard.get(track_key)?.read_range(req_start, clamped_end)
     }
 
     async fn collect_buffered_ranges(
@@ -668,8 +684,9 @@ impl SabrSessionState {
         // On seeks or retry refinements (`include_target_range == false`), omit the target range
         // so YouTube cleanly honors `player_time_ms`.
         if include_target_range {
+            let target_key = target_fmt.track_cache_key();
             let guard = self.tracks.read().await;
-            if let Some(track) = guard.get(&target_fmt.itag) {
+            if let Some(track) = guard.get(&target_key) {
                 if let Some(br) = track.buffered_range_before(
                     SabrNetworkState::format_id_for(target_fmt),
                     missing_start,
@@ -739,41 +756,51 @@ impl SabrSessionState {
         user_agent: &str,
         cookie_header: Option<&str>,
     ) -> Result<SabrByteSlice> {
+        let target_key = fmt.track_cache_key();
         let total_len = fmt.content_length;
         let req_start = range.map(|(s, _)| s).unwrap_or(0);
+        // For open-ended requests (`Range: bytes=start-` or no Range header), return a bounded
+        // 512 KiB partial window instead of attempting to fetch the entire file in one call.
         let req_end = range
             .and_then(|(_, e)| e)
-            .or_else(|| total_len.map(|len| len.saturating_sub(1)))
-            .unwrap_or(req_start.saturating_add(512 * 1024 - 1));
+            .unwrap_or_else(|| req_start.saturating_add(OPEN_ENDED_RANGE_WINDOW_BYTES - 1));
         let clamped_end = total_len
             .map(|len| req_end.min(len.saturating_sub(1)))
             .unwrap_or(req_end);
+        let is_partial = range.is_some()
+            || total_len.is_some_and(|len| clamped_end.saturating_add(1) < len);
 
         // Fast path: serve directly from track cache without waiting on any in-flight network POST.
-        if let Some(hit) = self.read_cached_range(fmt.itag, req_start, clamped_end).await {
+        if let Some(hit) = self
+            .read_cached_range(&target_key, req_start, clamped_end)
+            .await
+        {
             return Ok(SabrByteSlice {
                 bytes: hit,
                 start: req_start,
                 total_length: total_len,
-                is_partial: range.is_some(),
+                is_partial,
             });
         }
 
         let mut net = self.net.lock().await;
         if fmt.has_video && !fmt.has_audio {
-            net.active_video_itag = Some(fmt.itag);
+            net.active_video_key = Some(target_key.clone());
         } else if fmt.has_audio && !fmt.has_video {
-            net.active_audio_itag = Some(fmt.itag);
+            net.active_audio_key = Some(target_key.clone());
         }
 
         // Re-check cache after acquiring the network lock: an immediately preceding SABR response
         // often already populated the requested segment.
-        if let Some(hit) = self.read_cached_range(fmt.itag, req_start, clamped_end).await {
+        if let Some(hit) = self
+            .read_cached_range(&target_key, req_start, clamped_end)
+            .await
+        {
             return Ok(SabrByteSlice {
                 bytes: hit,
                 start: req_start,
                 total_length: total_len,
-                is_partial: range.is_some(),
+                is_partial,
             });
         }
 
@@ -786,7 +813,7 @@ impl SabrSessionState {
         let initial_missing = {
             let guard = self.tracks.read().await;
             guard
-                .get(&fmt.itag)
+                .get(&target_key)
                 .and_then(|t| t.first_missing_offset(req_start, clamped_end))
                 .unwrap_or(req_start)
         };
@@ -795,7 +822,7 @@ impl SabrSessionState {
         let mut target_ms = {
             let guard = self.tracks.read().await;
             guard
-                .get(&fmt.itag)
+                .get(&target_key)
                 .map(|t| t.estimate_time_ms(initial_missing, fmt, net.duration_seconds))
                 .unwrap_or_else(|| {
                     if need_init {
@@ -821,7 +848,7 @@ impl SabrSessionState {
             let missing_start = {
                 let guard = self.tracks.read().await;
                 guard
-                    .get(&fmt.itag)
+                    .get(&target_key)
                     .and_then(|t| t.first_missing_offset(req_start, clamped_end))
                     .unwrap_or(req_start)
             };
@@ -982,7 +1009,22 @@ impl SabrSessionState {
                         .itag
                         .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.itag))
                         .unwrap_or(fmt.itag as i32) as u32;
-                    if itag == fmt.itag && seg.header.is_init_seg != Some(true) {
+                    let seg_xtags = seg
+                        .header
+                        .xtags
+                        .as_deref()
+                        .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.xtags.as_deref()))
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .or_else(|| {
+                            if itag == fmt.itag {
+                                target_key.1.clone()
+                            } else {
+                                None
+                            }
+                        });
+                    let seg_key = (itag, seg_xtags);
+                    if seg_key == target_key && seg.header.is_init_seg != Some(true) {
                         if let Some(s_range) = seg.header.start_range.filter(|&r| r >= 0) {
                             let s_byte = s_range as u64;
                             let len = seg.data.len() as u64;
@@ -1001,14 +1043,14 @@ impl SabrSessionState {
                             }
                         }
                     }
-                    guard.entry(itag).or_default().insert_segment(seg);
+                    guard.entry(seg_key).or_default().insert_segment(seg);
                 }
 
                 // Read requested slice FIRST, then evict excess chunks outside `[req_start..=clamped_end]`.
                 let read_hit = guard
-                    .get(&fmt.itag)
+                    .get(&target_key)
                     .and_then(|track| track.read_range(req_start, clamped_end));
-                if let Some(track) = guard.get_mut(&fmt.itag) {
+                if let Some(track) = guard.get_mut(&target_key) {
                     track.evict_to_cap(MAX_TRACK_CACHE_BYTES, req_start, clamped_end);
                 }
                 read_hit
@@ -1019,7 +1061,7 @@ impl SabrSessionState {
                     bytes: hit,
                     start: req_start,
                     total_length: total_len,
-                    is_partial: range.is_some(),
+                    is_partial,
                 });
             }
 
@@ -1326,6 +1368,7 @@ mod tests {
             last_modified: Some(1_700_000_000),
             xtags: None,
             content_length: Some(50_000_000),
+            ..Default::default()
         }
     }
 
@@ -1479,7 +1522,7 @@ mod tests {
             .tracks
             .write()
             .await
-            .entry(315)
+            .entry(fmt.track_cache_key())
             .or_default()
             .insert_segment(SabrMediaSegment {
                 header: MediaHeader {

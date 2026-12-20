@@ -43,6 +43,21 @@ pub struct ProxiedFormat {
     pub has_audio: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub audio_track_id: Option<String>,
+    pub audio_track_label: Option<String>,
+}
+
+/// Selectable audio language/track exposed to the video player UI.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxiedAudioTrack {
+    pub id: String,
+    pub language_code: String,
+    pub label: String,
+    pub role: String,
+    pub is_original: bool,
+    pub is_auto_dubbed: bool,
+    pub is_default: bool,
 }
 
 /// Proxied caption track exposed to the video player UI.
@@ -64,8 +79,10 @@ pub struct WatchSessionResponse {
     pub playability_status: String,
     pub playability_reason: Option<String>,
     pub manifest_url: String,
+    pub audio_manifest_url: String,
     pub muxed_stream_url: Option<String>,
     pub formats: Vec<ProxiedFormat>,
+    pub audio_tracks: Vec<ProxiedAudioTrack>,
     pub captions: Vec<ProxiedCaption>,
     pub sponsor_segments: Vec<SponsorSegment>,
     pub should_fallback: bool,
@@ -620,6 +637,7 @@ pub async fn prepare_watch(
     // Engine 1 (Primary): WEB SABR UMP with watch-page `ytAtN` BotGuard content-bound PO token
     // and `player_es6` `n`-sig deciphering — full-length, ad-free up to 4K.
     let mut sabr_config: Option<SabrSessionConfig> = None;
+    let mut po_token_str: Option<String> = None;
     let payload = match state
         .botguard
         .prepare_web_sabr_session(
@@ -638,6 +656,7 @@ pub async fn prepare_watch(
                 .as_ref()
                 .and_then(|s| s.ustreamer_config.as_deref())
                 .and_then(decode_base64_flex);
+            po_token_str = Some(resolved.po_token.clone());
             sabr_config = Some(SabrSessionConfig {
                 server_abr_streaming_url: resolved.deciphered_sabr_url,
                 ustreamer_config: ust_bytes,
@@ -685,26 +704,70 @@ pub async fn prepare_watch(
             user_agent: stream_ua,
             send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
+            po_token: po_token_str,
             sabr: sabr_config,
         })
         .await;
+    let audio_manifest_url = state.proxy.audio_manifest_url(&session_id);
 
     let formats: Vec<ProxiedFormat> = payload
         .details
         .formats
         .iter()
-        .filter(|f| !f.url.is_empty() || allow_sabr)
-        .map(|f| ProxiedFormat {
+        .enumerate()
+        .filter(|(_, f)| !f.url.is_empty() || allow_sabr)
+        .map(|(idx, f)| ProxiedFormat {
             itag: f.itag,
             label: format_label(f),
             mime_type: f.mime_type.clone(),
-            proxy_url: state.proxy.stream_url(&session_id, f.itag),
+            proxy_url: state.proxy.stream_url_with_index(&session_id, f.itag, idx),
             has_video: f.has_video,
             has_audio: f.has_audio,
             width: f.width,
             height: f.height,
+            audio_track_id: f.audio_track_id.clone(),
+            audio_track_label: if f.has_audio && !f.has_video && (f.audio_track_id.is_some() || f.audio_track_name.is_some()) {
+                Some(f.audio_display_label())
+            } else {
+                None
+            },
         })
         .collect();
+
+    // Collect distinct audio tracks ordered by priority (Original language first).
+    let mut audio_tracks: Vec<ProxiedAudioTrack> = Vec::new();
+    let mut seen_audio_track_ids = std::collections::HashSet::new();
+    for f in payload
+        .details
+        .formats
+        .iter()
+        .filter(|f| f.has_audio && !f.has_video && (!f.url.is_empty() || allow_sabr))
+    {
+        let tid = f
+            .audio_track_id
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        if !seen_audio_track_ids.insert(tid.clone()) {
+            continue;
+        }
+        let is_primary = audio_tracks.is_empty();
+        let lang = f
+            .audio_language_code()
+            .unwrap_or_else(|| "und".to_string());
+        audio_tracks.push(ProxiedAudioTrack {
+            id: tid,
+            language_code: lang,
+            label: f.audio_display_label(),
+            role: if is_primary {
+                "main".to_string()
+            } else {
+                "dub".to_string()
+            },
+            is_original: f.audio_is_original,
+            is_auto_dubbed: f.audio_is_auto_dubbed,
+            is_default: is_primary,
+        });
+    }
 
     let muxed_stream_url = formats
         .iter()
@@ -738,8 +801,10 @@ pub async fn prepare_watch(
         playability_status: payload.playability_status,
         playability_reason: payload.playability_reason,
         manifest_url,
+        audio_manifest_url,
         muxed_stream_url,
         formats,
+        audio_tracks,
         captions,
         sponsor_segments,
         should_fallback,
@@ -1411,6 +1476,7 @@ async fn resolve_or_register_download_session(
         user_agent: stream_ua,
         send_browser_headers: payload.send_browser_headers,
         cookie_header: creds.cookie_header,
+        po_token: None,
         sabr: sabr_config,
     };
     let (session_id, _manifest_url) = state.proxy.register_session(session.clone()).await;

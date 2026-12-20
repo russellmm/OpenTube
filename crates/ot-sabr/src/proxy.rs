@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use ot_domain::{CaptionTrack, StreamFormat};
 
-use crate::dash::build_dash_mpd_with_options;
+use crate::dash::{build_dash_mpd_for_session, DashMpdOptions};
 use crate::error::Result;
 use crate::sabr_stream::{
     parse_http_range, SabrBackoffCallback, SabrSessionConfig, SabrSessionState,
@@ -47,6 +47,8 @@ pub struct RegisteredSession {
     pub user_agent: String,
     pub send_browser_headers: bool,
     pub cookie_header: Option<String>,
+    /// Content-bound WebPo PO token string (required by YouTube `/api/timedtext` when `exp=xpe`).
+    pub po_token: Option<String>,
     pub sabr: Option<SabrSessionConfig>,
 }
 
@@ -66,6 +68,18 @@ struct ProxyState {
 #[derive(Deserialize)]
 struct TokenQuery {
     token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestQuery {
+    token: Option<String>,
+    audio_only: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StreamQuery {
+    token: Option<String>,
+    idx: Option<usize>,
 }
 
 /// Running loopback media proxy server bound strictly to `127.0.0.1`.
@@ -207,6 +221,22 @@ impl MediaProxyServer {
         )
     }
 
+    pub fn stream_url_with_index(&self, session_id: &str, itag: u32, idx: usize) -> String {
+        format!(
+            "{}/stream/{session_id}/{itag}?token={}&idx={idx}",
+            self.base_url(),
+            self.token
+        )
+    }
+
+    pub fn audio_manifest_url(&self, session_id: &str) -> String {
+        format!(
+            "{}/manifest/{session_id}?token={}&audio_only=1",
+            self.base_url(),
+            self.token
+        )
+    }
+
     pub fn caption_url(&self, session_id: &str, index: usize) -> String {
         format!(
             "{}/caption/{session_id}/{index}?token={}",
@@ -235,10 +265,12 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn authorize_token(state: &ProxyState, token: Option<&str>) -> bool {
+    token.is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.token.as_bytes()))
+}
+
 fn authorize(state: &ProxyState, q: &TokenQuery) -> bool {
-    q.token
-        .as_deref()
-        .is_some_and(|tok| constant_time_eq(tok.as_bytes(), state.token.as_bytes()))
+    authorize_token(state, q.token.as_deref())
 }
 
 fn cors_headers() -> HeaderMap {
@@ -277,9 +309,9 @@ async fn handle_health(
 async fn handle_manifest(
     State(state): State<Arc<ProxyState>>,
     Path(session_id): Path<String>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<ManifestQuery>,
 ) -> Response {
-    if !authorize(&state, &q) {
+    if !authorize_token(&state, q.token.as_deref()) {
         return cors_error(StatusCode::FORBIDDEN);
     }
 
@@ -295,14 +327,21 @@ async fn handle_manifest(
     // Always anchor manifest URLs strictly to our bound loopback address (ignore untrusted Host headers).
     let bind_addr = state.addr;
     let allow_sabr = session.sabr.is_some();
-    let mpd = build_dash_mpd_with_options(
+    let audio_only = q
+        .audio_only
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let mpd = build_dash_mpd_for_session(
         session.duration_seconds,
         &session.formats,
-        allow_sabr,
-        |itag| {
+        DashMpdOptions {
+            allow_sabr_without_url: allow_sabr,
+            audio_only,
+        },
+        |idx, fmt| {
             format!(
-                "http://{bind_addr}/stream/{session_id}/{itag}?token={}",
-                state.token
+                "http://{bind_addr}/stream/{session_id}/{}?token={}&idx={idx}",
+                fmt.itag, state.token
             )
         },
     );
@@ -318,10 +357,10 @@ async fn handle_manifest(
 async fn handle_stream(
     State(state): State<Arc<ProxyState>>,
     Path((session_id, itag)): Path<(String, u32)>,
-    Query(q): Query<TokenQuery>,
+    Query(q): Query<StreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
-    if !authorize(&state, &q) {
+    if !authorize_token(&state, q.token.as_deref()) {
         return cors_error(StatusCode::FORBIDDEN);
     }
 
@@ -333,7 +372,12 @@ async fn handle_stream(
         }
     };
 
-    let Some(fmt) = session.formats.iter().find(|f| f.itag == itag) else {
+    let fmt = q
+        .idx
+        .and_then(|idx| session.formats.get(idx))
+        .filter(|f| f.itag == itag)
+        .or_else(|| session.formats.iter().find(|f| f.itag == itag));
+    let Some(fmt) = fmt else {
         return cors_error(StatusCode::NOT_FOUND);
     };
 
@@ -453,6 +497,221 @@ async fn handle_stream(
     (status, headers, Body::from_stream(stream)).into_response()
 }
 
+fn build_caption_fetch_url(
+    base_url: &str,
+    fmt: &str,
+    po_token: Option<&str>,
+    strip_variant: bool,
+) -> String {
+    let Ok(mut parsed) = url::Url::parse(base_url) else {
+        return base_url.to_string();
+    };
+    let mut pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .filter(|(k, _)| k != "fmt" && (!strip_variant || k != "variant"))
+        .collect();
+    if !fmt.is_empty() {
+        pairs.push(("fmt".to_string(), fmt.to_string()));
+    }
+    if let Some(pot) = po_token.filter(|p| !p.trim().is_empty()) {
+        if !pairs.iter().any(|(k, _)| k == "pot") {
+            pairs.push(("potc".to_string(), "1".to_string()));
+            pairs.push(("pot".to_string(), pot.to_string()));
+        }
+    }
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+fn format_vtt_timestamp(ms: i64) -> String {
+    let clamped = ms.max(0) as u64;
+    let hours = clamped / 3_600_000;
+    let mins = (clamped % 3_600_000) / 60_000;
+    let secs = (clamped % 60_000) / 1_000;
+    let millis = clamped % 1_000;
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
+}
+
+fn json3_to_webvtt(raw: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let events = root.get("events")?.as_array()?;
+    let mut vtt = String::from("WEBVTT\n\n");
+    let mut cues = 0usize;
+
+    for (idx, ev) in events.iter().enumerate() {
+        let Some(start_ms) = ev.get("tStartMs").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        let Some(segs) = ev.get("segs").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let text: String = segs
+            .iter()
+            .filter_map(|s| s.get("utf8").and_then(serde_json::Value::as_str))
+            .collect();
+        let cleaned = text.replace('\r', "").trim().to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let mut dur_ms = ev
+            .get("dDurationMs")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(2_500)
+            .max(200);
+        // Cap overlapping auto-generated rolling cues at the next non-empty event start
+        // so cues stay crisp and readable instead of stacking multiple lines.
+        if let Some(next_start) = events[idx + 1..].iter().find_map(|nev| {
+            let has_text = nev
+                .get("segs")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|s| {
+                    s.iter()
+                        .filter_map(|x| x.get("utf8").and_then(serde_json::Value::as_str))
+                        .any(|t| !t.trim().is_empty())
+                });
+            if has_text {
+                nev.get("tStartMs").and_then(serde_json::Value::as_i64)
+            } else {
+                None
+            }
+        }) {
+            if next_start > start_ms && start_ms + dur_ms > next_start {
+                dur_ms = (next_start - start_ms).max(200);
+            }
+        }
+        let end_ms = start_ms + dur_ms;
+        vtt.push_str(&format!(
+            "{} --> {}\n{}\n\n",
+            format_vtt_timestamp(start_ms),
+            format_vtt_timestamp(end_ms),
+            cleaned
+        ));
+        cues += 1;
+    }
+
+    if cues > 0 {
+        Some(vtt)
+    } else {
+        None
+    }
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&#10;", "\n")
+}
+
+fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    let needle = format!("{name}=\"");
+    let start = tag.find(&needle)? + needle.len();
+    let end = tag[start..].find('"')?;
+    Some(&tag[start..start + end])
+}
+
+fn xml_to_webvtt(raw: &str) -> Option<String> {
+    let mut vtt = String::from("WEBVTT\n\n");
+    let mut cues = 0usize;
+    let mut rest = raw;
+
+    // Support both legacy `<text start="1.2" dur="3.4">...</text>` and srv3 `<p t="1200" d="3400">...</p>`.
+    for (open_pat, close_pat, millis_mode) in [("<text ", "</text>", false), ("<p ", "</p>", true)]
+    {
+        let mut cursor = rest;
+        while let Some(open_idx) = cursor.find(open_pat) {
+            let after_open = &cursor[open_idx..];
+            let Some(gt_idx) = after_open.find('>') else {
+                break;
+            };
+            let tag = &after_open[..gt_idx];
+            let body_start = &after_open[gt_idx + 1..];
+            let Some(close_idx) = body_start.find(close_pat) else {
+                break;
+            };
+            let inner = &body_start[..close_idx];
+            cursor = &body_start[close_idx + close_pat.len()..];
+
+            let (start_ms, dur_ms) = if millis_mode {
+                let s = extract_xml_attr(tag, "t").and_then(|v| v.parse::<i64>().ok());
+                let d = extract_xml_attr(tag, "d")
+                    .and_then(|v| v.parse::<i64>().ok())
+                    .unwrap_or(2_500);
+                (s, d)
+            } else {
+                let s = extract_xml_attr(tag, "start")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(|sec| (sec * 1000.0).round() as i64);
+                let d = extract_xml_attr(tag, "dur")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(|sec| (sec * 1000.0).round() as i64)
+                    .unwrap_or(2_500);
+                (s, d)
+            };
+
+            let Some(start_ms) = start_ms else {
+                continue;
+            };
+            // Strip nested tags like `<s>word</s>` inside srv3 `<p>` elements.
+            let mut stripped = String::with_capacity(inner.len());
+            let mut in_tag = false;
+            for ch in inner.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => stripped.push(ch),
+                    _ => {}
+                }
+            }
+            let text = decode_xml_entities(&stripped).trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            vtt.push_str(&format!(
+                "{} --> {}\n{}\n\n",
+                format_vtt_timestamp(start_ms),
+                format_vtt_timestamp(start_ms + dur_ms.max(200)),
+                text
+            ));
+            cues += 1;
+        }
+        if cues > 0 {
+            return Some(vtt);
+        }
+        rest = raw;
+    }
+
+    None
+}
+
+fn normalize_caption_to_vtt(body: &str) -> Option<String> {
+    let trimmed = body.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("WEBVTT") {
+        return Some(format!("{trimmed}\n"));
+    }
+    if trimmed.starts_with('{') {
+        return json3_to_webvtt(trimmed);
+    }
+    if trimmed.starts_with('<') {
+        return xml_to_webvtt(trimmed);
+    }
+    None
+}
+
 async fn handle_caption(
     State(state): State<Arc<ProxyState>>,
     Path((session_id, index)): Path<(String, usize)>,
@@ -475,35 +734,69 @@ async fn handle_caption(
         return cors_error(StatusCode::NOT_FOUND);
     };
 
-    let caption_url = if track.url.contains("fmt=") {
-        track.url.clone()
-    } else if track.url.contains('?') {
-        format!("{}&fmt=vtt", track.url)
-    } else {
-        format!("{}?fmt=vtt", track.url)
-    };
+    let referer = format!("https://www.youtube.com/watch?v={}", session.video_id);
+    let cookie = session
+        .cookie_header
+        .as_deref()
+        .unwrap_or("SOCS=CAI; CONSENT=YES+");
+    let po_token = session.po_token.as_deref();
 
-    let upstream = match state
-        .http
-        .get(&caption_url)
-        .header(header::USER_AGENT, &session.user_agent)
-        .header(header::REFERER, "https://www.youtube.com/sw.js")
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return cors_error(StatusCode::BAD_GATEWAY),
-    };
+    // Try WebVTT with content-bound PO token first (required for `exp=xpe` caption URLs),
+    // then JSON3 (converted to clean WebVTT), and finally without `variant=` if needed.
+    let attempts = [
+        ("vtt", false),
+        ("json3", false),
+        ("vtt", true),
+        ("json3", true),
+    ];
 
-    let status = StatusCode::from_u16(upstream.status().as_u16())
-        .unwrap_or(StatusCode::BAD_GATEWAY);
-    let body = upstream.text().await.unwrap_or_default();
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    for (fmt, strip_variant) in attempts {
+        let caption_url = build_caption_fetch_url(&track.url, fmt, po_token, strip_variant);
+        let upstream = match state
+            .http
+            .get(&caption_url)
+            .header(header::USER_AGENT, &session.user_agent)
+            .header(header::REFERER, &referer)
+            .header(header::ORIGIN, "https://www.youtube.com")
+            .header(header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(header::COOKIE, cookie)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        last_status = StatusCode::from_u16(upstream.status().as_u16())
+            .unwrap_or(StatusCode::BAD_GATEWAY);
+        if !upstream.status().is_success() {
+            continue;
+        }
+        let body = upstream.text().await.unwrap_or_default();
+        if let Some(vtt) = normalize_caption_to_vtt(&body) {
+            let mut headers = cors_headers();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/vtt; charset=utf-8"),
+            );
+            return (StatusCode::OK, headers, vtt).into_response();
+        }
+    }
+
+    eprintln!(
+        "[OpenTube Caption] video={} lang={} returned empty/unparseable timedtext (status={}, has_pot={})",
+        session.video_id,
+        track.language_code,
+        last_status,
+        po_token.is_some()
+    );
     let mut headers = cors_headers();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/vtt; charset=utf-8"),
     );
-    (status, headers, body).into_response()
+    (StatusCode::OK, headers, "WEBVTT\n\n").into_response()
 }
 
 #[cfg(test)]
@@ -557,11 +850,13 @@ mod tests {
                     last_modified: None,
                     xtags: None,
                     content_length: None,
+                    ..Default::default()
                 }],
                 captions: vec![],
                 user_agent: "OpenTube/0.1".into(),
                 send_browser_headers: false,
                 cookie_header: None,
+                po_token: None,
                 sabr: None,
             })
             .await;
@@ -578,5 +873,38 @@ mod tests {
         assert!(xml.contains("<MPD"));
         assert!(xml.contains(&format!("http://{}/stream/", server.addr())));
         assert!(xml.contains("248"));
+    }
+
+    #[test]
+    fn builds_timedtext_url_with_po_token_and_converts_json3_and_xml_to_vtt() {
+        let url = build_caption_fetch_url(
+            "https://www.youtube.com/api/timedtext?v=XdKl2HGeP0o&exp=xpe&lang=en&variant=timing-optimized",
+            "vtt",
+            Some("MnABC+123/=="),
+            false,
+        );
+        assert!(url.contains("fmt=vtt"));
+        assert!(url.contains("potc=1"));
+        assert!(url.contains("pot=MnABC%2B123%2F%3D%3D"));
+        assert!(url.contains("variant=timing-optimized"));
+
+        let stripped = build_caption_fetch_url(
+            "https://www.youtube.com/api/timedtext?v=XdKl2HGeP0o&lang=en&variant=timing-optimized",
+            "json3",
+            Some("tok"),
+            true,
+        );
+        assert!(!stripped.contains("variant="));
+        assert!(stripped.contains("fmt=json3"));
+
+        let json3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":3000,"segs":[{"utf8":"Hello "},{"utf8":"world"}]},{"tStartMs":2500,"dDurationMs":2000,"segs":[{"utf8":"Second line"}]}]}"#;
+        let vtt = normalize_caption_to_vtt(json3).expect("json3 -> vtt");
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:01.000 --> 00:00:02.500\nHello world"));
+        assert!(vtt.contains("00:00:02.500 --> 00:00:04.500\nSecond line"));
+
+        let xml = r#"<transcript><text start="1.5" dur="2.0">Hi &amp; welcome</text></transcript>"#;
+        let xml_vtt = normalize_caption_to_vtt(xml).expect("xml -> vtt");
+        assert!(xml_vtt.contains("00:00:01.500 --> 00:00:03.500\nHi & welcome"));
     }
 }

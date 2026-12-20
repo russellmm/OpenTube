@@ -101,10 +101,22 @@ pub fn build_download_options(
     formats: &[StreamFormat],
     duration_seconds: i64,
 ) -> (Vec<DownloadVideoOption>, Option<DownloadAudioOption>) {
-    let audio_tracks: Vec<&StreamFormat> = formats
+    let all_audio_tracks: Vec<&StreamFormat> = formats
         .iter()
         .filter(|f| f.has_audio && !f.has_video)
         .collect();
+    // Prefer the highest-priority audio language tier (Original language over AI auto-dubs).
+    let best_audio_prio = all_audio_tracks
+        .iter()
+        .map(|f| f.audio_track_priority())
+        .min();
+    let audio_tracks: Vec<&StreamFormat> = match best_audio_prio {
+        Some(p) => all_audio_tracks
+            .into_iter()
+            .filter(|f| f.audio_track_priority() == p)
+            .collect(),
+        None => Vec::new(),
+    };
 
     let best_aac = audio_tracks
         .iter()
@@ -274,6 +286,7 @@ mod tests {
             last_modified: None,
             xtags: None,
             content_length: Some(cl),
+            ..Default::default()
         }
     }
 

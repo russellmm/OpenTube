@@ -9,7 +9,9 @@ pub mod proxy;
 pub mod sabr_stream;
 pub mod ump;
 
-pub use dash::{build_dash_mpd, build_dash_mpd_with_options};
+pub use dash::{
+    build_dash_mpd, build_dash_mpd_for_session, build_dash_mpd_with_options, DashMpdOptions,
+};
 pub use downloader::{
     download_direct_url_to_file, download_sabr_tracks, DownloadProgressTick, SabrDownloadSpec,
 };

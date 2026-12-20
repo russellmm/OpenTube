@@ -38,6 +38,16 @@ pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
             *ov.borrow_mut() = None;
         }
     });
+    MANUAL_AUDIO_OVERRIDE.with(|ov| {
+        if ov
+            .borrow()
+            .as_ref()
+            .map(|(saved_vid, _)| saved_vid != &video_id)
+            .unwrap_or(false)
+        {
+            *ov.borrow_mut() = None;
+        }
+    });
 
     {
         let mut st = store.borrow_mut();
@@ -155,23 +165,37 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         .collect();
 
     let mut caption_options = String::from(r#"<option value="">Off</option>"#);
-    let mut caption_tracks = String::new();
     for (idx, c) in watch.captions.iter().enumerate() {
         let is_default = idx == 0 && s.enable_subtitles_by_default;
         caption_options.push_str(&format!(
-            "<option value=\"{code}\" {sel}>{name}</option>",
-            code = escape_html(&c.language_code),
+            "<option value=\"{url}\" {sel}>{name}</option>",
+            url = escape_html(&c.proxy_url),
             sel = if is_default { "selected" } else { "" },
             name = escape_html(&c.name)
         ));
-        caption_tracks.push_str(&format!(
-            "<track kind=\"subtitles\" srclang=\"{code}\" label=\"{name}\" src=\"{url}\" {def} />",
-            code = escape_html(&c.language_code),
-            name = escape_html(&c.name),
-            url = escape_html(&c.proxy_url),
-            def = if is_default { "default" } else { "" },
-        ));
     }
+
+    let (initial_audio_id, _, _) = selected_audio_track_info(watch);
+    let audio_track_control = if watch.audio_tracks.len() > 1 {
+        let mut opts = String::new();
+        for at in &watch.audio_tracks {
+            let sel = if at.id == initial_audio_id {
+                "selected"
+            } else {
+                ""
+            };
+            opts.push_str(&format!(
+                "<option value=\"{id}\" data-lang=\"{lang}\" data-role=\"{role}\" {sel}>{label}</option>",
+                id = escape_html(&at.id),
+                lang = escape_html(&at.language_code),
+                role = escape_html(&at.role),
+                label = escape_html(&at.label),
+            ));
+        }
+        format!(r#"<label>Audio Track: <select id="sel-audio-track">{opts}</select></label>"#)
+    } else {
+        String::new()
+    };
 
     let sb_segments_inner = if s.use_sponsor_block
         && watch.details.length_seconds > 0
@@ -264,17 +288,18 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         })
         .unwrap_or_else(|| "display:none".to_string());
 
+    let thumb_url = watch
+        .details
+        .thumbnail_url
+        .clone()
+        .unwrap_or_else(|| {
+            format!(
+                "https://i.ytimg.com/vi/{}/hqdefault.jpg",
+                watch.details.video_id
+            )
+        });
+
     let player_stage_html = if is_upcoming_premiere {
-        let thumb = watch
-            .details
-            .thumbnail_url
-            .clone()
-            .unwrap_or_else(|| {
-                format!(
-                    "https://i.ytimg.com/vi/{}/hqdefault.jpg",
-                    watch.details.video_id
-                )
-            });
         let reason = watch
             .playability_reason
             .as_deref()
@@ -289,14 +314,23 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         <button type="button" id="btn-premiere-open-yt" class="btn-primary">Open Premiere on YouTube</button>
       </div>
     </div>"#,
-            thumb = escape_html(&thumb),
+            thumb = escape_html(&thumb_url),
             reason = escape_html(reason),
         )
     } else {
+        let ao_backdrop_cls = if audio_only { "" } else { " hidden" };
         format!(
-            r#"<video id="video-player" playsinline crossorigin="anonymous">
-      {caption_tracks}
-    </video>
+            r#"<video id="video-player" playsinline crossorigin="anonymous"></video>
+    <div id="audio-only-backdrop" class="audio-only-backdrop{ao_backdrop_cls}">
+      <img class="audio-only-bg" src="{thumb}" alt="" />
+      <div class="audio-only-card">
+        <img class="audio-only-thumb" src="{thumb}" alt="" />
+        <span class="audio-only-pill">🎧 Audio-Only Mode</span>
+        <div class="audio-only-title">{ao_title}</div>
+        <div class="audio-only-author">{ao_author}</div>
+      </div>
+    </div>
+    <div id="player-captions" class="player-captions hidden" aria-live="polite"></div>
     <div id="player-hud" class="player-hud"></div>
     <div id="sabr-backoff-pill" class="sabr-backoff-pill hidden" role="status" aria-live="polite"></div>
     <div id="player-controls" class="player-controls">
@@ -333,7 +367,10 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
           <button type="button" id="ctrl-fullscreen" class="ctrl-btn" title="Fullscreen (F)">⛶</button>
         </div>
       </div>
-    </div>"#
+    </div>"#,
+            thumb = escape_html(&thumb_url),
+            ao_title = escape_html(&watch.details.title),
+            ao_author = escape_html(&watch.details.author),
         )
     };
 
@@ -360,6 +397,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
       <label>Quality: <select id="sel-format"><option value="auto">Auto (DASH)</option></select></label>
       <label>Speed: <select id="sel-speed">{speed_options}</select></label>
       <label>Captions: <select id="sel-captions">{caption_options}</select></label>
+      {audio_track_control}
       <button type="button" id="btn-audio-only" class="btn{ao_cls}" title="Switch between video+audio and audio-only">🎧 Audio</button>
       <button type="button" id="btn-theater" class="btn{th_cls}" title="Toggle Theater Mode (T)">▭ Theater</button>
       <button type="button" id="btn-pip" class="btn">PiP</button>
@@ -631,12 +669,18 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         }
     });
 
+    dom::on_change_id("sel-audio-track", |_| {
+        if let Some(sel) = dom::by_id_select("sel-audio-track") {
+            apply_audio_track_selection(&sel.value(), false);
+        }
+    });
+
     let st_ao = store.clone();
     let watch_ao = watch.clone();
     dom::on_click_id("btn-audio-only", move |_| {
-        let cur_time = dom::by_id_video("video-player")
-            .map(|v| v.current_time())
-            .unwrap_or(0.0);
+        let (cur_time, was_playing) = dom::by_id_video("video-player")
+            .map(|v| (v.current_time(), !v.paused()))
+            .unwrap_or((0.0, false));
         let next_ao = {
             let mut st = st_ao.borrow_mut();
             st.audio_only = !st.audio_only;
@@ -645,10 +689,18 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         if let Some(btn) = dom::by_id("btn-audio-only") {
             let _ = btn.class_list().toggle_with_force("btn-active", next_ao);
         }
+        if let Some(bd) = dom::by_id("audio-only-backdrop") {
+            let _ = bd.class_list().toggle_with_force("hidden", !next_ao);
+        }
         let st = st_ao.clone();
         let w = watch_ao.clone();
         spawn_local(async move {
             mount_selected_stream(&st, &w, cur_time, next_ao).await;
+            if was_playing {
+                if let Some(v) = dom::by_id_video("video-player") {
+                    let _ = v.play();
+                }
+            }
             dom::toast(if next_ao {
                 "Switched to Audio-Only mode."
             } else {
@@ -902,22 +954,83 @@ async fn mount_selected_stream(
     };
     let settings = store.borrow().settings.clone();
     let manual_override = saved_manual_quality(&watch.details.video_id);
+    let (pref_audio_id, pref_audio_lang, pref_audio_role) = selected_audio_track_info(watch);
+
+    if let Some(bd) = dom::by_id("audio-only-backdrop") {
+        let _ = bd.class_list().toggle_with_force("hidden", !audio_only);
+    }
 
     tauri_ipc::destroy_player().await;
 
+    let prefer_dash = settings.default_video_format != VideoFormatPreference::Legacy;
+    let has_adaptive_audio = watch.formats.iter().any(|f| f.has_audio && !f.has_video);
+    let has_adaptive_video = watch.formats.iter().any(|f| f.has_video && !f.has_audio);
+
     if audio_only {
+        if prefer_dash && has_adaptive_audio && !watch.audio_manifest_url.is_empty() {
+            let st_err = store.clone();
+            let on_err = Closure::<dyn FnMut(String)>::new(move |msg: String| {
+                let st = st_err.clone();
+                spawn_local(async move {
+                    if !st.borrow().using_fallback {
+                        dom::toast(&format!("Audio player error ({msg}). Try Reload."));
+                    }
+                });
+            });
+
+            let res = tauri_ipc::mount_dash(
+                &video_el,
+                &watch.audio_manifest_url,
+                "auto",
+                &pref_audio_lang,
+                &pref_audio_role,
+                start_time,
+                &on_err,
+            )
+            .await;
+            on_err.forget();
+
+            if res.ok {
+                format_sel.set_inner_html(r#"<option value="auto" selected>Audio Only</option>"#);
+                sync_player_settings_ui();
+                apply_selected_caption(&video_el);
+
+                if start_time > 0.0 && (video_el.current_time() - start_time).abs() > 2.0 {
+                    video_el.set_current_time(start_time);
+                }
+                if settings.autoplay_videos {
+                    let _ = video_el.play();
+                }
+                return;
+            }
+        }
+
         let audio_formats: Vec<_> = watch
             .formats
             .iter()
             .filter(|f| f.has_audio && !f.has_video)
             .collect();
         if !audio_formats.is_empty() {
+            let preferred_pool: Vec<_> = if !pref_audio_id.is_empty() {
+                let filtered: Vec<_> = audio_formats
+                    .iter()
+                    .copied()
+                    .filter(|f| f.audio_track_id.as_deref() == Some(pref_audio_id.as_str()))
+                    .collect();
+                if filtered.is_empty() {
+                    audio_formats.clone()
+                } else {
+                    filtered
+                }
+            } else {
+                audio_formats.clone()
+            };
             let wanted_lbl = manual_override
                 .as_deref()
                 .and_then(|s| s.strip_prefix("lbl:"));
             let chosen = wanted_lbl
                 .and_then(|lbl| {
-                    audio_formats.iter().copied().find(|f| {
+                    preferred_pool.iter().copied().find(|f| {
                         format!(
                             "{} ({})",
                             f.label,
@@ -925,8 +1038,8 @@ async fn mount_selected_stream(
                         ) == lbl
                     })
                 })
-                .unwrap_or(audio_formats[0]);
-            let opts: String = audio_formats
+                .unwrap_or(preferred_pool[0]);
+            let opts: String = preferred_pool
                 .iter()
                 .map(|f| {
                     let selected = f.proxy_url == chosen.proxy_url;
@@ -948,13 +1061,12 @@ async fn mount_selected_stream(
                 let _ = video_el.play();
             }
             sync_player_settings_ui();
+            apply_selected_caption(&video_el);
             return;
         }
     }
 
-    let has_adaptive = watch.formats.iter().any(|f| f.has_video && !f.has_audio)
-        && watch.formats.iter().any(|f| f.has_audio && !f.has_video);
-    let prefer_dash = settings.default_video_format != VideoFormatPreference::Legacy;
+    let has_adaptive = has_adaptive_video && has_adaptive_audio;
 
     if prefer_dash && has_adaptive {
         let st_err = store.clone();
@@ -985,6 +1097,8 @@ async fn mount_selected_stream(
             &video_el,
             &watch.manifest_url,
             target_quality,
+            &pref_audio_lang,
+            &pref_audio_role,
             start_time,
             &on_err,
         )
@@ -1001,6 +1115,7 @@ async fn mount_selected_stream(
                 format_sel.set_value(&format!("h:{sel_h}"));
             }
             sync_player_settings_ui();
+            apply_selected_caption(&video_el);
 
             if start_time > 0.0 && (video_el.current_time() - start_time).abs() > 2.0 {
                 video_el.set_current_time(start_time);
@@ -1061,6 +1176,7 @@ async fn mount_selected_stream(
         }
     }
     sync_player_settings_ui();
+    apply_selected_caption(&video_el);
 }
 
 pub fn toggle_theater_mode(store: &AppStore) {
@@ -2084,6 +2200,7 @@ enum SettingsMenuPage {
     Closed,
     Root,
     Captions,
+    AudioTrack,
     Speed,
     Resolution,
 }
@@ -2092,10 +2209,93 @@ thread_local! {
     static SETTINGS_MENU_PAGE: Cell<SettingsMenuPage> = const { Cell::new(SettingsMenuPage::Closed) };
     static ACTIVE_VIDEO_ID: RefCell<String> = const { RefCell::new(String::new()) };
     static MANUAL_QUALITY_OVERRIDE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    static MANUAL_AUDIO_OVERRIDE: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
 }
 
 pub fn clear_manual_quality_override() {
     MANUAL_QUALITY_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+}
+
+pub fn clear_manual_audio_override() {
+    MANUAL_AUDIO_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+}
+
+fn saved_manual_audio(video_id: &str) -> Option<String> {
+    MANUAL_AUDIO_OVERRIDE.with(|ov| {
+        ov.borrow()
+            .as_ref()
+            .filter(|(vid, _)| vid == video_id)
+            .map(|(_, id)| id.clone())
+    })
+}
+
+fn remember_manual_audio(track_id: &str) {
+    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
+    if vid.is_empty() || track_id.is_empty() {
+        return;
+    }
+    MANUAL_AUDIO_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some((vid, track_id.to_string()));
+    });
+}
+
+fn selected_audio_track_info(watch: &WatchSessionResponse) -> (String, String, String) {
+    let saved = saved_manual_audio(&watch.details.video_id);
+    let chosen = saved
+        .as_deref()
+        .and_then(|id| watch.audio_tracks.iter().find(|t| t.id == id))
+        .or_else(|| watch.audio_tracks.first());
+    match chosen {
+        Some(t) => (t.id.clone(), t.language_code.clone(), t.role.clone()),
+        None => (String::new(), String::new(), String::new()),
+    }
+}
+
+fn apply_selected_caption(video_el: &web_sys::HtmlVideoElement) {
+    if let Some(sel) = dom::by_id_select("sel-captions") {
+        tauri_ipc::bridge_set_caption_track(video_el, &sel.value());
+    } else {
+        tauri_ipc::bridge_set_caption_track(video_el, "");
+    }
+}
+
+fn apply_audio_track_selection(track_id: &str, show_hud: bool) {
+    if track_id.is_empty() {
+        return;
+    }
+    remember_manual_audio(track_id);
+    let Some(sel) = dom::by_id_select("sel-audio-track") else {
+        return;
+    };
+    let mut lang = String::new();
+    let mut role = String::new();
+    let mut label = String::new();
+    for opt in dom::query_all(&sel, "option") {
+        if opt.get_attribute("value").as_deref() == Some(track_id) {
+            lang = opt.get_attribute("data-lang").unwrap_or_default();
+            role = opt.get_attribute("data-role").unwrap_or_default();
+            label = opt.text_content().unwrap_or_default();
+            break;
+        }
+    }
+    if !lang.is_empty() {
+        tauri_ipc::bridge_select_dash_audio_track(&lang, &role);
+    }
+    if show_hud && !label.is_empty() {
+        show_player_hud(&format!("Audio: {label}"));
+    }
+    sync_player_settings_ui();
+}
+
+fn current_audio_track_label() -> Option<String> {
+    let (cur_val, opts) = read_select_options("sel-audio-track");
+    if opts.len() <= 1 {
+        return None;
+    }
+    opts.into_iter()
+        .find(|(v, _)| v == &cur_val)
+        .map(|(_, t)| t)
+        .filter(|t| !t.is_empty())
 }
 
 fn saved_manual_quality(video_id: &str) -> Option<String> {
@@ -2132,6 +2332,7 @@ fn remember_manual_quality(val: &str) {
 }
 
 const ICON_CAPTIONS: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2zm-8 7H9.5v-.5h-2v3h2V13H11v1a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1zm7 0h-1.5v-.5h-2v3h2V13H18v1a1 1 0 0 1-1 1h-3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1z"/></svg>"#;
+const ICON_AUDIO_TRACK: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>"#;
 const ICON_SPEED: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M13.05 9.79 10 7.5v9l3.05-2.29L16 12l-2.95-2.21zM11 4.07V2.05c-2.01.2-3.84 1-5.32 2.21L7.1 5.69A7.94 7.94 0 0 1 11 4.07zM5.69 7.1 4.26 5.68A9.95 9.95 0 0 0 2.05 11h2.02c.18-1.46.76-2.79 1.62-3.9zM4.07 13H2.05c.2 2.01 1 3.84 2.21 5.32l1.43-1.43A7.94 7.94 0 0 1 4.07 13zm1.61 6.74A9.98 9.98 0 0 0 11 21.95v-2.02a7.94 7.94 0 0 1-3.9-1.62l-1.42 1.43zM22 12c0 5.16-3.92 9.42-8.95 9.95v-2.02C16.97 19.41 20 16.07 20 12s-3.03-7.41-6.95-7.93V2.05C18.08 2.58 22 6.84 22 12z"/></svg>"#;
 const ICON_RESOLUTION: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>"#;
 const ICON_LOOP: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>"#;
@@ -2350,13 +2551,26 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                 "ps-value"
             };
 
+            let audio_track_row = if let Some(aud_lbl) = current_audio_track_label() {
+                format!(
+                    r#"  <button type="button" class="ps-row" data-ps-nav="audio" role="menuitem">
+    <span class="ps-row-left">{ICON_AUDIO_TRACK}<span class="ps-label">Audio track</span></span>
+    <span class="ps-row-right"><span class="ps-value">{aud}</span>{ICON_CHEVRON_RIGHT}</span>
+  </button>
+"#,
+                    aud = escape_html(&aud_lbl),
+                )
+            } else {
+                String::new()
+            };
+
             menu.set_inner_html(&format!(
                 r#"<div class="ps-list">
   <button type="button" class="ps-row" data-ps-nav="captions" role="menuitem">
     <span class="ps-row-left">{ICON_CAPTIONS}<span class="ps-label">Captions (c)</span></span>
     <span class="ps-row-right"><span class="ps-value">{cap}</span>{ICON_CHEVRON_RIGHT}</span>
   </button>
-  <button type="button" class="ps-row" data-ps-nav="speed" role="menuitem">
+{audio_track_row}  <button type="button" class="ps-row" data-ps-nav="speed" role="menuitem">
     <span class="ps-row-left">{ICON_SPEED}<span class="ps-label">Playback speed</span></span>
     <span class="ps-row-right"><span class="ps-value">{speed}</span>{ICON_CHEVRON_RIGHT}</span>
   </button>
@@ -2377,6 +2591,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
             for btn in dom::query_all(&menu, "[data-ps-nav]") {
                 let target_page = match btn.get_attribute("data-ps-nav").as_deref() {
                     Some("captions") => SettingsMenuPage::Captions,
+                    Some("audio") => SettingsMenuPage::AudioTrack,
                     Some("speed") => SettingsMenuPage::Speed,
                     Some("resolution") => SettingsMenuPage::Resolution,
                     _ => SettingsMenuPage::Root,
@@ -2445,6 +2660,50 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                     }
                     let lbl = current_caption_label();
                     show_player_hud(&format!("Captions: {lbl}"));
+                    open_player_settings_menu(SettingsMenuPage::Root);
+                });
+            }
+        }
+        SettingsMenuPage::AudioTrack => {
+            let (cur_val, opts) = read_select_options("sel-audio-track");
+            let mut items_html = String::new();
+            for (val, text) in &opts {
+                let active = *val == cur_val;
+                let check = if active {
+                    ICON_CHECK
+                } else {
+                    r#"<span class="ps-check-spacer"></span>"#
+                };
+                let cls = if active {
+                    "ps-option active"
+                } else {
+                    "ps-option"
+                };
+                items_html.push_str(&format!(
+                    r#"<button type="button" class="{cls}" data-ps-audio="{val}" role="menuitemradio" aria-checked="{active}">{check}<span class="ps-option-label">{lbl}</span></button>"#,
+                    val = escape_html(val),
+                    lbl = escape_html(text),
+                ));
+            }
+            if opts.is_empty() {
+                items_html.push_str(r#"<div class="ps-empty-note">Default audio track only</div>"#);
+            }
+
+            menu.set_inner_html(&format!(
+                r#"<button type="button" class="ps-header" data-ps-back="root">{ICON_CHEVRON_LEFT}<span>Audio track</span></button>
+<div class="ps-options-scroll">{items_html}</div>"#
+            ));
+
+            bind_settings_back_button(&menu);
+            for btn in dom::query_all(&menu, "[data-ps-audio]") {
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    let track_id = btn_c.get_attribute("data-ps-audio").unwrap_or_default();
+                    if let Some(sel) = dom::by_id_select("sel-audio-track") {
+                        sel.set_value(&track_id);
+                    }
+                    apply_audio_track_selection(&track_id, true);
                     open_player_settings_menu(SettingsMenuPage::Root);
                 });
             }

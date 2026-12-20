@@ -75,7 +75,7 @@ pub struct StoryboardSpec {
 }
 
 /// A single playable audio/video stream format.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamFormat {
     pub itag: u32,
@@ -105,6 +105,89 @@ pub struct StreamFormat {
     pub xtags: Option<String>,
     #[serde(default)]
     pub content_length: Option<u64>,
+    /// Multi-language audio track identifier from YouTube (e.g. `"ja.4"`, `"en-US.10"`).
+    #[serde(default)]
+    pub audio_track_id: Option<String>,
+    /// Human-readable audio track name from YouTube (e.g. `"Japanese original"`, `"English (US)"`).
+    #[serde(default)]
+    pub audio_track_name: Option<String>,
+    /// Whether YouTube marked `audioTrack.audioIsDefault = true` for the current locale.
+    #[serde(default)]
+    pub audio_is_default: bool,
+    /// Whether this audio stream is the video's original language track (`acont=original` / `.4`).
+    #[serde(default)]
+    pub audio_is_original: bool,
+    /// Whether this audio stream is AI auto-dubbed (`isAutoDubbed=true` / `acont=dubbed-auto`).
+    #[serde(default)]
+    pub audio_is_auto_dubbed: bool,
+}
+
+impl StreamFormat {
+    /// Extracts the BCP-47 language code for an audio format (e.g. `"ja.4"` -> `"ja"`, `"en-US.10"` -> `"en-US"`).
+    pub fn audio_language_code(&self) -> Option<String> {
+        let id = self.audio_track_id.as_deref()?.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let code = id.split('.').next().unwrap_or(id).trim();
+        if code.is_empty() {
+            None
+        } else {
+            Some(code.to_string())
+        }
+    }
+
+    /// Clean user-facing label for an audio language track (e.g. `"Japanese (Original)"`, `"English (US) (Auto-dubbed)"`).
+    pub fn audio_display_label(&self) -> String {
+        let base = self
+            .audio_track_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| self.audio_language_code())
+            .unwrap_or_else(|| "Original".to_string());
+
+        let lower = base.to_ascii_lowercase();
+        if self.audio_is_original {
+            if let Some(stripped) = base
+                .strip_suffix(" original")
+                .or_else(|| base.strip_suffix(" Original"))
+            {
+                return format!("{} (Original)", stripped.trim());
+            }
+            if lower.contains("original") {
+                return base;
+            }
+            return format!("{base} (Original)");
+        }
+        if self.audio_is_auto_dubbed && !lower.contains("dub") {
+            return format!("{base} (Auto-dubbed)");
+        }
+        base
+    }
+
+    /// Priority rank for selecting the default audio track (lower is preferred):
+    /// `0` = Original language, `1` = Non-auto-dubbed default, `2` = Other human dub/track, `3` = AI auto-dub.
+    pub fn audio_track_priority(&self) -> u8 {
+        if self.audio_is_original {
+            0
+        } else if !self.audio_is_auto_dubbed && self.audio_is_default {
+            1
+        } else if !self.audio_is_auto_dubbed {
+            2
+        } else {
+            3
+        }
+    }
+
+    /// Unique cache key distinguishing multi-language tracks that share the same `itag`.
+    pub fn track_cache_key(&self) -> (u32, Option<String>) {
+        (
+            self.itag,
+            self.xtags.as_deref().filter(|s| !s.is_empty()).map(ToString::to_string),
+        )
+    }
 }
 
 /// Subtitle / closed-caption track metadata.

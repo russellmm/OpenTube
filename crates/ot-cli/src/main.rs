@@ -522,6 +522,7 @@ async fn handle_watch(args: &[String]) -> Result<(), String> {
             },
             send_browser_headers: payload.send_browser_headers,
             cookie_header: creds.cookie_header,
+            po_token: None,
             sabr: None,
         })
         .await;

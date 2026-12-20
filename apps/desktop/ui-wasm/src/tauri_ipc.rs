@@ -28,6 +28,8 @@ extern "C" {
         video_el: &HtmlVideoElement,
         manifest_url: &str,
         default_quality: &str,
+        preferred_audio_lang: &str,
+        preferred_audio_role: &str,
         start_time: f64,
         on_error: &Closure<dyn FnMut(String)>,
     ) -> js_sys::Promise;
@@ -38,11 +40,14 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = selectDashQuality)]
     pub fn bridge_select_dash_quality(value: &str) -> bool;
 
+    #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = selectDashAudioTrack)]
+    pub fn bridge_select_dash_audio_track(language: &str, role: &str) -> bool;
+
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = getActiveDashHeight)]
     pub fn bridge_get_active_dash_height() -> u32;
 
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = setCaptionTrack)]
-    pub fn bridge_set_caption_track(video_el: &HtmlVideoElement, lang_code: &str);
+    pub fn bridge_set_caption_track(video_el: &HtmlVideoElement, track_url: &str);
 
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = captureScreenshot)]
     fn js_capture_screenshot(
@@ -84,6 +89,26 @@ pub struct ProxiedFormat {
     pub has_audio: bool,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    #[serde(default)]
+    pub audio_track_id: Option<String>,
+    #[serde(default)]
+    pub audio_track_label: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct ProxiedAudioTrack {
+    pub id: String,
+    pub language_code: String,
+    pub label: String,
+    pub role: String,
+    #[serde(default)]
+    pub is_original: bool,
+    #[serde(default)]
+    pub is_auto_dubbed: bool,
+    #[serde(default)]
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,8 +130,12 @@ pub struct WatchSessionResponse {
     pub playability_status: String,
     pub playability_reason: Option<String>,
     pub manifest_url: String,
+    #[serde(default)]
+    pub audio_manifest_url: String,
     pub muxed_stream_url: Option<String>,
     pub formats: Vec<ProxiedFormat>,
+    #[serde(default)]
+    pub audio_tracks: Vec<ProxiedAudioTrack>,
     pub captions: Vec<ProxiedCaption>,
     pub sponsor_segments: Vec<SponsorSegment>,
     pub should_fallback: bool,
@@ -189,6 +218,8 @@ pub async fn mount_dash(
     video_el: &HtmlVideoElement,
     manifest_url: &str,
     default_quality: &str,
+    preferred_audio_lang: &str,
+    preferred_audio_role: &str,
     start_time: f64,
     on_error: &Closure<dyn FnMut(String)>,
 ) -> DashMountResult {
@@ -196,6 +227,8 @@ pub async fn mount_dash(
         video_el,
         manifest_url,
         default_quality,
+        preferred_audio_lang,
+        preferred_audio_role,
         start_time,
         on_error,
     ))

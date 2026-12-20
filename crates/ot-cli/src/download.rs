@@ -507,6 +507,7 @@ async fn resolve_headless_sabr_session(
         },
         send_browser_headers: payload.send_browser_headers,
         cookie_header: creds.cookie_header.clone(),
+        po_token: Some(po_token),
         sabr: Some(sabr_config),
     })
 }
