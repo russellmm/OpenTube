@@ -74,30 +74,40 @@ fn position_is_visible_on_any_monitor(
 }
 
 fn restore_window_bounds(app: &tauri::App, state: &AppState) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
     let bounds = state
         .store
         .lock()
         .ok()
         .and_then(|s| s.load_settings().ok())
         .and_then(|s| s.window_bounds);
-    let Some(b) = bounds else {
-        return;
-    };
-    if let Some(win) = app.get_webview_window("main") {
+    if let Some(b) = bounds {
         let width = b.width.max(900);
         let height = b.height.max(600);
-        let _ = win.set_size(PhysicalSize::new(width, height));
         if position_is_visible_on_any_monitor(app, b.x, b.y, width, height) {
+            // Position first so multi-monitor DPI settles on the target display before sizing,
+            // then re-apply exact position while the window is still hidden.
             let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+            let _ = win.set_size(PhysicalSize::new(width, height));
+            let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+        } else {
+            let _ = win.set_size(PhysicalSize::new(width, height));
         }
         if b.maximized {
             let _ = win.maximize();
         }
     }
+    let _ = win.show();
+    let _ = win.set_focus();
 }
 
 fn track_normal_bounds(window: &tauri::Window) {
-    if window.is_minimized().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
+    if !window.is_visible().unwrap_or(true)
+        || window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+    {
         return;
     }
     let Ok(size) = window.inner_size() else {

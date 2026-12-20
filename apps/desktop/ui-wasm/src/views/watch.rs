@@ -192,7 +192,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
                 label = escape_html(&at.label),
             ));
         }
-        format!(r#"<label>Audio Track: <select id="sel-audio-track">{opts}</select></label>"#)
+        format!(r#"<label>Audio: <select id="sel-audio-track">{opts}</select></label>"#)
     } else {
         String::new()
     };
@@ -393,19 +393,21 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
   </div>
 
   <div class="player-toolbar">
-    <div class="toolbar-group">
+    <div class="toolbar-group toolbar-row-playback">
       <label>Quality: <select id="sel-format"><option value="auto">Auto (DASH)</option></select></label>
       <label>Speed: <select id="sel-speed">{speed_options}</select></label>
       <label>Captions: <select id="sel-captions">{caption_options}</select></label>
       {audio_track_control}
-      <button type="button" id="btn-audio-only" class="btn{ao_cls}" title="Switch between video+audio and audio-only">🎧 Audio</button>
-      <button type="button" id="btn-theater" class="btn{th_cls}" title="Toggle Theater Mode (T)">▭ Theater</button>
-      <button type="button" id="btn-pip" class="btn">PiP</button>
-      {screenshot_btn}
-      <button type="button" id="btn-reload-watch" class="btn">Reload</button>
+      <div class="toolbar-toggles">
+        <button type="button" id="btn-audio-only" class="btn{ao_cls}" title="Switch between video+audio and audio-only">🎧 Audio</button>
+        <button type="button" id="btn-theater" class="btn{th_cls}" title="Toggle Theater Mode (T)">▭ Theater</button>
+        <button type="button" id="btn-pip" class="btn">PiP</button>
+      </div>
     </div>
-    <div class="toolbar-group">
+    <div class="toolbar-group toolbar-row-actions">
+      <button type="button" id="btn-reload-watch" class="btn">↻ Reload</button>
       <button type="button" id="btn-yt-fallback" class="btn" title="Switch between OpenTube player and YouTube's own player">YouTube Player</button>
+      {screenshot_btn}
       <button type="button" id="btn-download-video" class="btn"{download_disabled}>⬇ Download</button>
       <button type="button" id="btn-toggle-clip" class="btn"{clip_disabled}>✂ Clip</button>
       <button type="button" id="btn-add-playlist" class="btn">📑 Save</button>
