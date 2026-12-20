@@ -8,7 +8,11 @@ mod state;
 mod tray;
 mod youtube_fallback;
 
-use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
+#[cfg(target_os = "linux")]
+use tauri::{LogicalPosition, LogicalSize};
+#[cfg(not(target_os = "linux"))]
+use tauri::{PhysicalPosition, PhysicalSize};
 
 use ot_domain::WindowBounds;
 use ot_storage::OpenTubeStore;
@@ -46,29 +50,50 @@ fn apply_startup_gpu_setting(data_dir: &std::path::Path) {
     }
 }
 
+/// Monitor rectangles `(x, y, width, height)` in the unit window bounds are stored in:
+/// physical pixels on Windows, logical (scale-independent) pixels on Linux, where GTK
+/// positions and sizes windows in logical units.
+fn monitor_rects(app: &tauri::App) -> Vec<(i32, i32, u32, u32)> {
+    let Ok(monitors) = app.available_monitors() else {
+        return Vec::new();
+    };
+    monitors
+        .iter()
+        .map(|m| {
+            #[cfg(target_os = "linux")]
+            {
+                let sf = m.scale_factor();
+                let p = m.position().to_logical::<i32>(sf);
+                let s = m.size().to_logical::<u32>(sf);
+                (p.x, p.y, s.width, s.height)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let (p, s) = (m.position(), m.size());
+                (p.x, p.y, s.width, s.height)
+            }
+        })
+        .collect()
+}
+
 fn position_is_visible_on_any_monitor(
-    app: &tauri::App,
+    monitors: &[(i32, i32, u32, u32)],
     x: i32,
     y: i32,
     width: u32,
     height: u32,
 ) -> bool {
-    let Ok(monitors) = app.available_monitors() else {
-        return true;
-    };
     if monitors.is_empty() {
         return true;
     }
     let win_right = x.saturating_add(width as i32);
     let win_bottom = y.saturating_add(height as i32);
-    monitors.iter().any(|m| {
-        let mp = m.position();
-        let ms = m.size();
-        let m_right = mp.x.saturating_add(ms.width as i32);
-        let m_bottom = mp.y.saturating_add(ms.height as i32);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        let m_right = mx.saturating_add(mw as i32);
+        let m_bottom = my.saturating_add(mh as i32);
         // Require at least a 100x60 overlap so the titlebar/window is reachable.
-        let overlap_w = win_right.min(m_right) - x.max(mp.x);
-        let overlap_h = win_bottom.min(m_bottom) - y.max(mp.y);
+        let overlap_w = win_right.min(m_right) - x.max(mx);
+        let overlap_h = win_bottom.min(m_bottom) - y.max(my);
         overlap_w >= 100 && overlap_h >= 60
     })
 }
@@ -84,16 +109,38 @@ fn restore_window_bounds(app: &tauri::App, state: &AppState) {
         .and_then(|s| s.load_settings().ok())
         .and_then(|s| s.window_bounds);
     if let Some(b) = bounds {
-        let width = b.width.max(900);
-        let height = b.height.max(600);
-        if position_is_visible_on_any_monitor(app, b.x, b.y, width, height) {
-            // Position first so multi-monitor DPI settles on the target display before sizing,
-            // then re-apply exact position while the window is still hidden.
-            let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
-            let _ = win.set_size(PhysicalSize::new(width, height));
-            let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
-        } else {
-            let _ = win.set_size(PhysicalSize::new(width, height));
+        let monitors = monitor_rects(app);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let width = b.width.max(900);
+            let height = b.height.max(600);
+            if position_is_visible_on_any_monitor(&monitors, b.x, b.y, width, height) {
+                // Position first so multi-monitor DPI settles on the target display before sizing,
+                // then re-apply exact position while the window is still hidden.
+                let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+                let _ = win.set_size(PhysicalSize::new(width, height));
+                let _ = win.set_position(PhysicalPosition::new(b.x, b.y));
+            } else {
+                let _ = win.set_size(PhysicalSize::new(width, height));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Bounds are logical on Linux. The window is not mapped yet, so GTK would treat a
+            // PhysicalSize as scale 1 and HiDPI windows grew by the scale factor every launch.
+            // Clamp to the largest monitor so previously inflated sizes self-heal.
+            let max_w = monitors.iter().map(|m| m.2).max().unwrap_or(u32::MAX).max(900);
+            let max_h = monitors.iter().map(|m| m.3).max().unwrap_or(u32::MAX).max(600);
+            let width = b.width.clamp(900, max_w);
+            let height = b.height.clamp(600, max_h);
+            let _ = win.set_size(LogicalSize::new(width, height));
+            // Wayland gives clients no global position (always 0,0; the compositor places the
+            // window), so only restore a real position, which X11 sessions provide.
+            if (b.x, b.y) != (0, 0)
+                && position_is_visible_on_any_monitor(&monitors, b.x, b.y, width, height)
+            {
+                let _ = win.set_position(LogicalPosition::new(b.x, b.y));
+            }
         }
         if b.maximized {
             let _ = win.maximize();
@@ -115,6 +162,11 @@ fn track_normal_bounds(window: &tauri::Window) {
     };
     let Ok(pos) = window.outer_position() else {
         return;
+    };
+    #[cfg(target_os = "linux")]
+    let (size, pos) = {
+        let sf = window.scale_factor().unwrap_or(1.0);
+        (size.to_logical::<u32>(sf), pos.to_logical::<i32>(sf))
     };
     if size.width < 400 || size.height < 300 {
         return;
