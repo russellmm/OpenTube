@@ -42,23 +42,30 @@ pub async fn render_local_playlists(store: &AppStore) {
 
     let st_new = store.clone();
     dom::on_click_id("btn-new-playlist", move |_| {
-        if let Some(name) = dom::prompt("New playlist name:", "") {
-            let trimmed = name.trim().to_string();
-            if trimmed.is_empty() {
-                return;
-            }
-            let st = st_new.clone();
-            spawn_local(async move {
-                match tauri_ipc::create_playlist(&trimmed, "").await {
-                    Ok(pls) => {
-                        st.borrow_mut().playlists = pls;
-                        dom::toast(&format!("Created playlist \"{trimmed}\"."));
-                        paint_local_playlists(&st);
-                    }
-                    Err(e) => dom::toast(&format!("Failed to create playlist: {e}")),
+        let st = st_new.clone();
+        crate::components::show_prompt_modal(
+            "New Playlist",
+            "Enter a name for the new playlist:",
+            "",
+            "Playlist name...",
+            "Create",
+            move |name| {
+                let trimmed = name.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
                 }
-            });
-        }
+                spawn_local(async move {
+                    match tauri_ipc::create_playlist(&trimmed, "").await {
+                        Ok(pls) => {
+                            st.borrow_mut().playlists = pls;
+                            dom::toast(&format!("Created playlist \"{trimmed}\"."));
+                            paint_local_playlists(&st);
+                        }
+                        Err(e) => dom::toast(&format!("Failed to create playlist: {e}")),
+                    }
+                });
+            },
+        );
     });
 
     let st_sort = store.clone();
@@ -181,23 +188,30 @@ fn paint_local_playlists(store: &AppStore) {
                 .find(|p| p.id == pid)
                 .map(|p| p.name.clone())
                 .unwrap_or_default();
-            if let Some(new_name) = dom::prompt("Rename playlist:", &cur_name) {
-                let trimmed = new_name.trim().to_string();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let st_in = st.clone();
-                spawn_local(async move {
-                    match tauri_ipc::rename_playlist(&pid, &trimmed, "").await {
-                        Ok(pls) => {
-                            st_in.borrow_mut().playlists = pls;
-                            dom::toast("Playlist renamed.");
-                            paint_local_playlists(&st_in);
-                        }
-                        Err(e) => dom::toast(&format!("Rename failed: {e}")),
+            let st_in = st.clone();
+            crate::components::show_prompt_modal(
+                "Rename Playlist",
+                "Enter a new name for this playlist:",
+                &cur_name,
+                "Playlist name...",
+                "Rename",
+                move |new_name| {
+                    let trimmed = new_name.trim().to_string();
+                    if trimmed.is_empty() {
+                        return;
                     }
-                });
-            }
+                    spawn_local(async move {
+                        match tauri_ipc::rename_playlist(&pid, &trimmed, "").await {
+                            Ok(pls) => {
+                                st_in.borrow_mut().playlists = pls;
+                                dom::toast("Playlist renamed.");
+                                paint_local_playlists(&st_in);
+                            }
+                            Err(e) => dom::toast(&format!("Rename failed: {e}")),
+                        }
+                    });
+                },
+            );
         });
     }
 
@@ -208,20 +222,25 @@ fn paint_local_playlists(store: &AppStore) {
             let Some(pid) = btn_c.get_attribute("data-del-pl") else {
                 return;
             };
-            if !dom::confirm("Delete this playlist?") {
-                return;
-            }
             let st_in = st.clone();
-            spawn_local(async move {
-                match tauri_ipc::delete_playlist(&pid).await {
-                    Ok(pls) => {
-                        st_in.borrow_mut().playlists = pls;
-                        dom::toast("Playlist deleted.");
-                        paint_local_playlists(&st_in);
-                    }
-                    Err(e) => dom::toast(&format!("Delete failed: {e}")),
-                }
-            });
+            crate::components::show_confirm_modal(
+                "Delete Playlist",
+                "Are you sure you want to permanently delete this playlist?",
+                "Delete",
+                true,
+                move || {
+                    spawn_local(async move {
+                        match tauri_ipc::delete_playlist(&pid).await {
+                            Ok(pls) => {
+                                st_in.borrow_mut().playlists = pls;
+                                dom::toast("Playlist deleted.");
+                                paint_local_playlists(&st_in);
+                            }
+                            Err(e) => dom::toast(&format!("Delete failed: {e}")),
+                        }
+                    });
+                },
+            );
         });
     }
 

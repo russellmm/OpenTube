@@ -139,17 +139,6 @@ pub fn query_all(parent: &Element, selector: &str) -> Vec<Element> {
     out
 }
 
-pub fn confirm(msg: &str) -> bool {
-    window().confirm_with_message(msg).unwrap_or(false)
-}
-
-pub fn prompt(msg: &str, default: &str) -> Option<String> {
-    window()
-        .prompt_with_message_and_default(msg, default)
-        .ok()
-        .flatten()
-}
-
 pub fn toast(message: &str) {
     let Some(container) = by_id("toast-container") else {
         return;

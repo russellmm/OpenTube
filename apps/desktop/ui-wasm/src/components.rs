@@ -1,7 +1,9 @@
 //! Shared UI components: Video Grid/List cards, context menu, Keyboard Shortcuts modal,
 //! and Add-to-Playlist modal.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use wasm_bindgen_futures::spawn_local;
 use web_sys::Element;
@@ -425,6 +427,109 @@ pub fn close_modal() {
     if let Some(modal) = dom::by_id("modal-overlay") {
         let _ = modal.class_list().add_1("hidden");
         modal.set_inner_html("");
+    }
+}
+
+type ConfirmCallback = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
+type PromptCallback = Rc<RefCell<Option<Box<dyn FnOnce(String)>>>>;
+
+/// Shows an in-app confirmation modal (replacing `window.confirm`, which is blocked in Tauri WebViews).
+pub fn show_confirm_modal(
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    is_danger: bool,
+    on_confirm: impl FnOnce() + 'static,
+) {
+    let Some(modal) = dom::by_id("modal-overlay") else {
+        return;
+    };
+    let confirm_cls = if is_danger { "btn-danger" } else { "btn-primary" };
+    modal.set_inner_html(&format!(
+        r#"<div class="modal-card" style="max-width:440px">
+  <div class="modal-header">
+    <h2>{title}</h2>
+    <button type="button" id="btn-close-modal" class="icon-btn">✕</button>
+  </div>
+  <p style="margin:4px 0 18px;line-height:1.5;color:var(--text)">{message}</p>
+  <div class="btn-row" style="justify-content:flex-end;margin:0">
+    <button type="button" id="btn-modal-cancel" class="btn">Cancel</button>
+    <button type="button" id="btn-modal-confirm" class="{confirm_cls}">{confirm_label}</button>
+  </div>
+</div>"#,
+        title = escape_html(title),
+        message = escape_html(message),
+        confirm_label = escape_html(confirm_label),
+    ));
+    let _ = modal.class_list().remove_1("hidden");
+    dom::on_click_id("btn-close-modal", |_| close_modal());
+    dom::on_click_id("btn-modal-cancel", |_| close_modal());
+
+    let cb_slot: ConfirmCallback = Rc::new(RefCell::new(Some(Box::new(on_confirm))));
+    dom::on_click_id("btn-modal-confirm", move |_| {
+        close_modal();
+        if let Some(cb) = cb_slot.borrow_mut().take() {
+            cb();
+        }
+    });
+    if let Some(btn) = dom::by_id_html("btn-modal-confirm") {
+        let _ = btn.focus();
+    }
+}
+
+/// Shows an in-app text input modal (replacing `window.prompt`, which is blocked in Tauri WebViews).
+pub fn show_prompt_modal(
+    title: &str,
+    message: &str,
+    initial_value: &str,
+    placeholder: &str,
+    confirm_label: &str,
+    on_submit: impl FnOnce(String) + 'static,
+) {
+    let Some(modal) = dom::by_id("modal-overlay") else {
+        return;
+    };
+    modal.set_inner_html(&format!(
+        r#"<div class="modal-card" style="max-width:460px">
+  <div class="modal-header">
+    <h2>{title}</h2>
+    <button type="button" id="btn-close-modal" class="icon-btn">✕</button>
+  </div>
+  <form id="form-modal-prompt">
+    <p class="video-meta" style="margin:0 0 10px">{message}</p>
+    <input id="inp-modal-prompt" type="text" value="{val}" placeholder="{ph}" style="width:100%;box-sizing:border-box;margin-bottom:16px" />
+    <div class="btn-row" style="justify-content:flex-end;margin:0">
+      <button type="button" id="btn-modal-cancel" class="btn">Cancel</button>
+      <button type="submit" id="btn-modal-submit" class="btn-primary">{confirm_label}</button>
+    </div>
+  </form>
+</div>"#,
+        title = escape_html(title),
+        message = escape_html(message),
+        val = escape_html(initial_value),
+        ph = escape_html(placeholder),
+        confirm_label = escape_html(confirm_label),
+    ));
+    let _ = modal.class_list().remove_1("hidden");
+    dom::on_click_id("btn-close-modal", |_| close_modal());
+    dom::on_click_id("btn-modal-cancel", |_| close_modal());
+
+    let cb_slot: PromptCallback = Rc::new(RefCell::new(Some(Box::new(on_submit))));
+    if let Some(form) = dom::by_id("form-modal-prompt") {
+        dom::on_event(&form, "submit", move |ev| {
+            ev.prevent_default();
+            let val = dom::by_id_input("inp-modal-prompt")
+                .map(|i| i.value())
+                .unwrap_or_default();
+            close_modal();
+            if let Some(cb) = cb_slot.borrow_mut().take() {
+                cb(val);
+            }
+        });
+    }
+    if let Some(inp) = dom::by_id_input("inp-modal-prompt") {
+        let _ = inp.focus();
+        inp.select();
     }
 }
 

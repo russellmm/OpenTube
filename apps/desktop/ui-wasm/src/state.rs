@@ -266,14 +266,25 @@ pub fn update_nav_chrome(state: &AppState) {
     }
 }
 
-pub fn confirm_unsubscribe(store: &AppStore, channel_name: &str) -> bool {
+pub fn confirm_unsubscribe_then(
+    store: &AppStore,
+    channel_name: &str,
+    on_confirm: impl FnOnce() + 'static,
+) {
     if !store.borrow().settings.unsubscription_popup_status {
-        return true;
+        on_confirm();
+        return;
     }
     let name = if channel_name.is_empty() {
         "this channel"
     } else {
         channel_name
     };
-    dom::confirm(&format!("Unsubscribe from {name}?"))
+    crate::components::show_confirm_modal(
+        "Unsubscribe",
+        &format!("Are you sure you want to unsubscribe from {name}?"),
+        "Unsubscribe",
+        true,
+        on_confirm,
+    );
 }

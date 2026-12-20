@@ -919,25 +919,35 @@ fn bind_privacy_panel(store: &AppStore) {
     });
 
     dom::on_click_id("btn-priv-clear-search", |_| {
-        if !dom::confirm("Clear all local search history?") {
-            return;
-        }
-        spawn_local(async {
-            if tauri_ipc::clear_search_history().await.is_ok() {
-                dom::toast("Local search history cleared.");
-            }
-        });
+        crate::components::show_confirm_modal(
+            "Clear Search History",
+            "Clear all local search history?",
+            "Clear",
+            true,
+            || {
+                spawn_local(async {
+                    if tauri_ipc::clear_search_history().await.is_ok() {
+                        dom::toast("Local search history cleared.");
+                    }
+                });
+            },
+        );
     });
 
     dom::on_click_id("btn-priv-clear-watch", |_| {
-        if !dom::confirm("Clear all local watch history?") {
-            return;
-        }
-        spawn_local(async {
-            if tauri_ipc::clear_history().await.is_ok() {
-                dom::toast("Local watch history cleared.");
-            }
-        });
+        crate::components::show_confirm_modal(
+            "Clear Watch History",
+            "Clear all local watch history?",
+            "Clear",
+            true,
+            || {
+                spawn_local(async {
+                    if tauri_ipc::clear_history().await.is_ok() {
+                        dom::toast("Local watch history cleared.");
+                    }
+                });
+            },
+        );
     });
 }
 
@@ -1191,15 +1201,20 @@ fn bind_account_panel(store: &AppStore) {
     });
 
     dom::on_click_id("btn-acc-clear-hist", |_| {
-        if !dom::confirm("Permanently clear watch history stored on your YouTube account? Local OpenTube history will not be touched.") {
-            return;
-        }
-        spawn_local(async {
-            match tauri_ipc::account_clear_watch_history().await {
-                Ok(msg) => dom::toast(&msg),
-                Err(e) => dom::toast(&format!("Failed: {e}")),
-            }
-        });
+        crate::components::show_confirm_modal(
+            "Clear YouTube Watch History",
+            "Permanently clear watch history stored on your YouTube account? Local OpenTube history will not be touched.",
+            "Clear YouTube History",
+            true,
+            || {
+                spawn_local(async {
+                    match tauri_ipc::account_clear_watch_history().await {
+                        Ok(msg) => dom::toast(&msg),
+                        Err(e) => dom::toast(&format!("Failed: {e}")),
+                    }
+                });
+            },
+        );
     });
 
     let st = store.clone();

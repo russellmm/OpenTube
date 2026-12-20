@@ -85,17 +85,22 @@ pub async fn render(store: &AppStore) {
 
     let st_clr = store.clone();
     dom::on_click_id("btn-clear-history", move |_| {
-        if !dom::confirm("Clear all local OpenTube watch history?") {
-            return;
-        }
         let st = st_clr.clone();
-        spawn_local(async move {
-            if tauri_ipc::clear_history().await.is_ok() {
-                st.borrow_mut().watched_videos.clear();
-                dom::toast("Local watch history cleared.");
-                render(&st).await;
-            }
-        });
+        crate::components::show_confirm_modal(
+            "Clear Watch History",
+            "Clear all local OpenTube watch history?",
+            "Clear History",
+            true,
+            move || {
+                spawn_local(async move {
+                    if tauri_ipc::clear_history().await.is_ok() {
+                        st.borrow_mut().watched_videos.clear();
+                        dom::toast("Local watch history cleared.");
+                        render(&st).await;
+                    }
+                });
+            },
+        );
     });
 }
 

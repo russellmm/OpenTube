@@ -161,6 +161,10 @@ impl OpenTubeStore {
             "DELETE FROM subscriptions WHERE channel_id = ?1",
             params![channel_id],
         )?;
+        let _ = self.conn.execute(
+            "DELETE FROM subscription_cache WHERE channel_id = ?1",
+            params![channel_id],
+        );
         Ok(affected > 0)
     }
 

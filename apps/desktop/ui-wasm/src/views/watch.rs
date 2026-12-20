@@ -22,7 +22,7 @@ use crate::fmt::{
     format_views, now_millis, parse_description_chapters, parse_timestamp_seconds,
     render_description_with_timestamps, sponsor_category_setting, sponsor_color_hex,
 };
-use crate::state::{confirm_unsubscribe, mark_video_watched, AppStore, Route};
+use crate::state::{confirm_unsubscribe_then, mark_video_watched, AppStore, Route};
 use crate::tauri_ipc::{self, WatchSessionResponse};
 use crate::views::{navigate, navigate_replace};
 
@@ -916,35 +916,48 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     dom::on_click_id("btn-watch-sub", move |_| {
         let st = st_sub.clone();
         let d = d_sub.clone();
-        if is_subbed {
-            if !confirm_unsubscribe(&st, &d.author) {
-                return;
-            }
-            spawn_local(async move {
-                if let Ok(subs) = tauri_ipc::unsubscribe_channel(&d.author_id).await {
-                    st.borrow_mut().subscriptions = subs;
-                    dom::toast(&format!("Unsubscribed from {}", d.author));
-                    if let Some(btn) = dom::by_id("btn-watch-sub") {
-                        btn.set_class_name("btn-primary");
-                        btn.set_text_content(Some("Subscribe"));
+        let currently_subbed = st
+            .borrow()
+            .subscriptions
+            .iter()
+            .any(|c| c.channel_id == d.author_id);
+        if currently_subbed {
+            let st_unsub = st.clone();
+            let author_id = d.author_id.clone();
+            let author_name = d.author.clone();
+            confirm_unsubscribe_then(&st, &d.author, move || {
+                spawn_local(async move {
+                    match tauri_ipc::unsubscribe_channel(&author_id).await {
+                        Ok(subs) => {
+                            st_unsub.borrow_mut().subscriptions = subs;
+                            dom::toast(&format!("Unsubscribed from {author_name}"));
+                            if let Some(btn) = dom::by_id("btn-watch-sub") {
+                                btn.set_class_name("btn-primary");
+                                btn.set_text_content(Some("Subscribe"));
+                            }
+                        }
+                        Err(e) => dom::toast(&format!("Unsubscribe failed: {e}")),
                     }
-                }
+                });
             });
         } else {
             spawn_local(async move {
-                if let Ok(subs) = tauri_ipc::subscribe_channel(
+                match tauri_ipc::subscribe_channel(
                     &d.author_id,
                     &d.author,
                     d.author_thumbnail_url.as_deref(),
                 )
                 .await
                 {
-                    st.borrow_mut().subscriptions = subs;
-                    dom::toast(&format!("Subscribed to {}", d.author));
-                    if let Some(btn) = dom::by_id("btn-watch-sub") {
-                        btn.set_class_name("btn-danger");
-                        btn.set_text_content(Some("Unsubscribe"));
+                    Ok(subs) => {
+                        st.borrow_mut().subscriptions = subs;
+                        dom::toast(&format!("Subscribed to {}", d.author));
+                        if let Some(btn) = dom::by_id("btn-watch-sub") {
+                            btn.set_class_name("btn-danger");
+                            btn.set_text_content(Some("Unsubscribe"));
+                        }
                     }
+                    Err(e) => dom::toast(&format!("Subscribe failed: {e}")),
                 }
             });
         }

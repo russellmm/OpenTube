@@ -8,10 +8,12 @@ use wasm_bindgen_futures::spawn_local;
 
 use ot_domain::{ChannelTab, ChannelVideoSort};
 
-use crate::components::{bind_video_cards, render_video_collection, VideoCardOptions};
+use crate::components::{
+    bind_video_cards, render_video_collection, show_prompt_modal, VideoCardOptions,
+};
 use crate::dom;
 use crate::fmt::escape_html;
-use crate::state::{confirm_unsubscribe, AppStore, Route};
+use crate::state::{confirm_unsubscribe_then, AppStore, Route};
 use crate::tauri_ipc;
 use crate::views::navigate;
 use crate::views::subscriptions::handle_import_file;
@@ -342,25 +344,32 @@ fn paint_subscribed_channels_list(store: &AppStore) {
                 .find(|s| s.channel_id == cid)
                 .map(|s| s.tags.join(", "))
                 .unwrap_or_default();
-            if let Some(input) = dom::prompt("Comma-separated tags for this channel:", &current) {
-                let tags: Vec<String> = input
-                    .split(',')
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                let st_in = st.clone();
-                spawn_local(async move {
-                    match tauri_ipc::update_subscription_tags(&cid, &tags).await {
-                        Ok(subs) => {
-                            st_in.borrow_mut().subscriptions = subs;
-                            dom::toast("Updated channel tags.");
-                            paint_channel_tag_pills(&st_in);
-                            paint_subscribed_channels_list(&st_in);
+            let st_in = st.clone();
+            show_prompt_modal(
+                "Edit Channel Tags",
+                "Comma-separated tags for this channel:",
+                &current,
+                "e.g. Tech, Music, Tutorials",
+                "Save Tags",
+                move |input| {
+                    let tags: Vec<String> = input
+                        .split(',')
+                        .map(|t| t.trim().to_string())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    spawn_local(async move {
+                        match tauri_ipc::update_subscription_tags(&cid, &tags).await {
+                            Ok(subs) => {
+                                st_in.borrow_mut().subscriptions = subs;
+                                dom::toast("Updated channel tags.");
+                                paint_channel_tag_pills(&st_in);
+                                paint_subscribed_channels_list(&st_in);
+                            }
+                            Err(e) => dom::toast(&format!("Failed to update tags: {e}")),
                         }
-                        Err(e) => dom::toast(&format!("Failed to update tags: {e}")),
-                    }
-                });
-            }
+                    });
+                },
+            );
         });
     }
 
@@ -378,16 +387,23 @@ fn paint_subscribed_channels_list(store: &AppStore) {
                 .find(|s| s.channel_id == cid)
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
-            if !confirm_unsubscribe(&st, &name) {
-                return;
-            }
             let st_in = st.clone();
-            spawn_local(async move {
-                if let Ok(subs) = tauri_ipc::unsubscribe_channel(&cid).await {
-                    st_in.borrow_mut().subscriptions = subs;
-                    dom::toast("Unsubscribed.");
-                    render_subscribed_channels(&st_in).await;
-                }
+            let name_toast = name.clone();
+            confirm_unsubscribe_then(&st, &name, move || {
+                spawn_local(async move {
+                    match tauri_ipc::unsubscribe_channel(&cid).await {
+                        Ok(subs) => {
+                            st_in.borrow_mut().subscriptions = subs;
+                            if name_toast.is_empty() {
+                                dom::toast("Unsubscribed.");
+                            } else {
+                                dom::toast(&format!("Unsubscribed from {name_toast}"));
+                            }
+                            render_subscribed_channels(&st_in).await;
+                        }
+                        Err(e) => dom::toast(&format!("Unsubscribe failed: {e}")),
+                    }
+                });
             });
         });
     }
@@ -556,25 +572,35 @@ fn paint_channel_view(store: &AppStore) {
         let cid = cid.clone();
         let cname = cname.clone();
         let cavatar = cavatar.clone();
-        if is_subbed {
-            if !confirm_unsubscribe(&st, &cname) {
-                return;
-            }
-            spawn_local(async move {
-                if let Ok(subs) = tauri_ipc::unsubscribe_channel(&cid).await {
-                    st.borrow_mut().subscriptions = subs;
-                    dom::toast(&format!("Unsubscribed from {cname}"));
-                    paint_channel_view(&st);
-                }
+        let currently_subbed = st
+            .borrow()
+            .subscriptions
+            .iter()
+            .any(|s| s.channel_id == cid);
+        if currently_subbed {
+            let st_unsub = st.clone();
+            let cname_unsub = cname.clone();
+            confirm_unsubscribe_then(&st, &cname, move || {
+                spawn_local(async move {
+                    match tauri_ipc::unsubscribe_channel(&cid).await {
+                        Ok(subs) => {
+                            st_unsub.borrow_mut().subscriptions = subs;
+                            dom::toast(&format!("Unsubscribed from {cname_unsub}"));
+                            paint_channel_view(&st_unsub);
+                        }
+                        Err(e) => dom::toast(&format!("Unsubscribe failed: {e}")),
+                    }
+                });
             });
         } else {
             spawn_local(async move {
-                if let Ok(subs) =
-                    tauri_ipc::subscribe_channel(&cid, &cname, cavatar.as_deref()).await
-                {
-                    st.borrow_mut().subscriptions = subs;
-                    dom::toast(&format!("Subscribed to {cname}"));
-                    paint_channel_view(&st);
+                match tauri_ipc::subscribe_channel(&cid, &cname, cavatar.as_deref()).await {
+                    Ok(subs) => {
+                        st.borrow_mut().subscriptions = subs;
+                        dom::toast(&format!("Subscribed to {cname}"));
+                        paint_channel_view(&st);
+                    }
+                    Err(e) => dom::toast(&format!("Subscribe failed: {e}")),
                 }
             });
         }
