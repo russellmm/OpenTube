@@ -33,6 +33,13 @@ const MAX_TOTAL_BACKOFF_MS: u64 = 15_000;
 const MAX_TRANSIENT_HTTP_RETRIES: u32 = 2;
 /// Maximum SABR protocol round-trips per byte-range request (redirect + context + seek refine).
 const MAX_SABR_ATTEMPTS: usize = 10;
+/// Once the requested byte range is already satisfied by completed segments in an in-flight SABR
+/// UMP response, keep draining speculative follow-on segments for at most this grace window so
+/// fast connections still batch-cache multiple segments while slower connections return promptly.
+const EARLY_RETURN_DRAIN_GRACE: Duration = Duration::from_millis(1500);
+/// Maximum total elapsed time for a single SABR response once the requested byte range is already
+/// complete; beyond this point return immediately instead of waiting on extra speculative segments.
+const EARLY_RETURN_MAX_TOTAL_WAIT: Duration = Duration::from_secs(6);
 
 const ENABLED_TRACK_VIDEO_AND_AUDIO: i32 = 0;
 const ENABLED_TRACK_AUDIO_ONLY: i32 = 1;
@@ -535,9 +542,9 @@ impl SabrNetworkState {
             .and_then(|v| v.bitrate)
             .map(|bits| (bits / 8).min(i64::MAX as u64) as i64)
             .unwrap_or(0);
-        let min_bw_for_res = if target_res >= 2160 {
+        let min_bw_for_res = if target_res >= 2000 {
             12_000_000
-        } else if target_res >= 1440 {
+        } else if target_res >= 1300 {
             6_000_000
         } else {
             3_000_000
@@ -668,6 +675,65 @@ impl SabrSessionState {
     ) -> Option<Bytes> {
         let guard = self.tracks.read().await;
         guard.get(track_key)?.read_range(req_start, clamped_end)
+    }
+
+    async fn ingest_segments(
+        &self,
+        segments: Vec<SabrMediaSegment>,
+        fmt_itag: u32,
+        target_key: &FormatTrackKey,
+        target_ms: i64,
+        min_seg_start: &mut Option<(u64, i64, i64, u64)>,
+        max_seg_end: &mut Option<(u64, i64, i64, u64)>,
+    ) -> usize {
+        if segments.is_empty() {
+            return 0;
+        }
+        let count = segments.len();
+        let mut guard = self.tracks.write().await;
+        for seg in segments {
+            let itag = seg
+                .header
+                .itag
+                .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.itag))
+                .unwrap_or(fmt_itag as i32) as u32;
+            let seg_xtags = seg
+                .header
+                .xtags
+                .as_deref()
+                .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.xtags.as_deref()))
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .or_else(|| {
+                    if itag == fmt_itag {
+                        target_key.1.clone()
+                    } else {
+                        None
+                    }
+                });
+            let seg_key = (itag, seg_xtags);
+            if seg_key == *target_key && seg.header.is_init_seg != Some(true) {
+                if let Some(s_range) = seg.header.start_range.filter(|&r| r >= 0) {
+                    let s_byte = s_range as u64;
+                    let len = seg.data.len() as u64;
+                    let e_byte = s_byte.saturating_add(len);
+                    let s_ms = seg.header.effective_start_ms().unwrap_or(target_ms);
+                    let d_ms = seg
+                        .header
+                        .effective_duration_ms()
+                        .unwrap_or(5_000)
+                        .max(1);
+                    if min_seg_start.is_none_or(|(b, _, _, _)| s_byte < b) {
+                        *min_seg_start = Some((s_byte, s_ms, d_ms, len));
+                    }
+                    if max_seg_end.is_none_or(|(b, _, _, _)| e_byte > b) {
+                        *max_seg_end = Some((e_byte, s_ms + d_ms, d_ms, len));
+                    }
+                }
+            }
+            guard.entry(seg_key).or_default().insert_segment(seg);
+        }
+        count
     }
 
     async fn collect_buffered_ranges(
@@ -911,15 +977,41 @@ impl SabrSessionState {
                 )));
             }
 
-            // Stream the UMP response incrementally so completed segments are never lost if a
-            // huge 4K60 multi-cluster body stalls or resets mid-transfer.
+            // Stream the UMP response incrementally so completed segments are cached as soon as
+            // each `MediaEnd` arrives, and return promptly once `[req_start..=clamped_end]` is
+            // satisfied so slower connections never time out waiting for speculative future clusters.
             let mut parser = IncrementalUmpParser::new();
             let mut acc = SabrUmpAccumulator::default();
             let mut received_bytes = 0usize;
             let mut stream_err: Option<reqwest::Error> = None;
+            let mut ended_early = false;
+            let mut satisfied_at: Option<Instant> = None;
+            let mut got_any_segments = false;
+            // Track returned segments for the target itag to refine seek timestamp if needed.
+            let mut min_seg_start: Option<(u64, i64, i64, u64)> = None;
+            let mut max_seg_end: Option<(u64, i64, i64, u64)> = None;
 
             loop {
-                match resp.chunk().await {
+                let next_chunk = if let Some(sat) = satisfied_at {
+                    let grace_rem = EARLY_RETURN_DRAIN_GRACE.saturating_sub(sat.elapsed());
+                    let total_rem = EARLY_RETURN_MAX_TOTAL_WAIT.saturating_sub(started.elapsed());
+                    let wait_budget = grace_rem.min(total_rem);
+                    if wait_budget.is_zero() {
+                        ended_early = true;
+                        break;
+                    }
+                    match tokio::time::timeout(wait_budget, resp.chunk()).await {
+                        Ok(res) => res,
+                        Err(_) => {
+                            ended_early = true;
+                            break;
+                        }
+                    }
+                } else {
+                    resp.chunk().await
+                };
+
+                match next_chunk {
                     Ok(Some(chunk)) => {
                         received_bytes = received_bytes.saturating_add(chunk.len());
                         match parser.push(&chunk) {
@@ -929,10 +1021,38 @@ impl SabrSessionState {
                                 }
                             }
                             Err(err) => {
-                                if acc.batch.segments.is_empty() {
+                                if !got_any_segments && acc.batch.segments.is_empty() {
                                     return Err(err);
                                 }
                                 break;
+                            }
+                        }
+                        if !acc.batch.segments.is_empty() {
+                            let ready = std::mem::take(&mut acc.batch.segments);
+                            let ingested = self
+                                .ingest_segments(
+                                    ready,
+                                    fmt.itag,
+                                    &target_key,
+                                    target_ms,
+                                    &mut min_seg_start,
+                                    &mut max_seg_end,
+                                )
+                                .await;
+                            if ingested > 0 {
+                                got_any_segments = true;
+                                if satisfied_at.is_none()
+                                    && self
+                                        .read_cached_range(&target_key, req_start, clamped_end)
+                                        .await
+                                        .is_some()
+                                {
+                                    satisfied_at = Some(Instant::now());
+                                    if started.elapsed() >= EARLY_RETURN_MAX_TOTAL_WAIT {
+                                        ended_early = true;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -945,10 +1065,26 @@ impl SabrSessionState {
             }
 
             net.record_throughput(received_bytes, started.elapsed());
-            let batch = acc.finish(stream_err.is_none() && !parser.has_trailing_bytes());
+            let batch =
+                acc.finish(!ended_early && stream_err.is_none() && !parser.has_trailing_bytes());
+            if !batch.segments.is_empty() {
+                let ingested = self
+                    .ingest_segments(
+                        batch.segments,
+                        fmt.itag,
+                        &target_key,
+                        target_ms,
+                        &mut min_seg_start,
+                        &mut max_seg_end,
+                    )
+                    .await;
+                if ingested > 0 {
+                    got_any_segments = true;
+                }
+            }
 
             if let Some(err) = stream_err {
-                if batch.segments.is_empty() {
+                if !got_any_segments {
                     if transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES {
                         transient_http_retries += 1;
                         tokio::time::sleep(Duration::from_millis(350)).await;
@@ -975,7 +1111,7 @@ impl SabrSessionState {
             if let Some(redirect) = batch.redirect_url {
                 if !redirect.is_empty() {
                     net.current_url = redirect;
-                    if batch.segments.is_empty() {
+                    if !got_any_segments {
                         continue;
                     }
                 }
@@ -989,63 +1125,15 @@ impl SabrSessionState {
             }
 
             if let Some(sps) = &batch.protection_status {
-                if sps.status == Some(3) && batch.segments.is_empty() {
+                if sps.status == Some(3) && !got_any_segments {
                     return Err(SabrError::InvalidUmp(
                         "SABR StreamProtectionStatus=3 (PO token rejected)".into(),
                     ));
                 }
             }
 
-            // Track returned segments for the target itag to refine seek timestamp if needed.
-            let mut min_seg_start: Option<(u64, i64, i64, u64)> = None;
-            let mut max_seg_end: Option<(u64, i64, i64, u64)> = None;
-            let got_any_segments = !batch.segments.is_empty();
-
             let hit = {
                 let mut guard = self.tracks.write().await;
-                for seg in batch.segments {
-                    let itag = seg
-                        .header
-                        .itag
-                        .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.itag))
-                        .unwrap_or(fmt.itag as i32) as u32;
-                    let seg_xtags = seg
-                        .header
-                        .xtags
-                        .as_deref()
-                        .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.xtags.as_deref()))
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string)
-                        .or_else(|| {
-                            if itag == fmt.itag {
-                                target_key.1.clone()
-                            } else {
-                                None
-                            }
-                        });
-                    let seg_key = (itag, seg_xtags);
-                    if seg_key == target_key && seg.header.is_init_seg != Some(true) {
-                        if let Some(s_range) = seg.header.start_range.filter(|&r| r >= 0) {
-                            let s_byte = s_range as u64;
-                            let len = seg.data.len() as u64;
-                            let e_byte = s_byte.saturating_add(len);
-                            let s_ms = seg.header.effective_start_ms().unwrap_or(target_ms);
-                            let d_ms = seg
-                                .header
-                                .effective_duration_ms()
-                                .unwrap_or(5_000)
-                                .max(1);
-                            if min_seg_start.is_none_or(|(b, _, _, _)| s_byte < b) {
-                                min_seg_start = Some((s_byte, s_ms, d_ms, len));
-                            }
-                            if max_seg_end.is_none_or(|(b, _, _, _)| e_byte > b) {
-                                max_seg_end = Some((e_byte, s_ms + d_ms, d_ms, len));
-                            }
-                        }
-                    }
-                    guard.entry(seg_key).or_default().insert_segment(seg);
-                }
-
                 // Read requested slice FIRST, then evict excess chunks outside `[req_start..=clamped_end]`.
                 let read_hit = guard
                     .get(&target_key)
@@ -1551,5 +1639,90 @@ mod tests {
             .await
             .expect("cache hit must not block on network lock");
         assert_eq!(slice.bytes.as_ref(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn returns_promptly_once_requested_range_is_satisfied_on_slow_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let init_hdr = MediaHeader {
+            header_id: Some(1),
+            video_id: Some("vid12345678".into()),
+            itag: Some(401),
+            lmt: None,
+            xtags: None,
+            start_range: Some(0),
+            is_init_seg: Some(true),
+            sequence_number: Some(0),
+            start_ms: Some(0),
+            duration_ms: Some(0),
+            format_id: None,
+            content_length: Some(10),
+            time_range: None,
+        };
+        let mut init_media = BytesMut::new();
+        write_varint(1, &mut init_media);
+        init_media.extend_from_slice(b"0123456789");
+        let mut init_end = BytesMut::new();
+        write_varint(1, &mut init_end);
+
+        let first_chunk = encode_parts(&[
+            UmpPart {
+                part_type: UmpPartId::MediaHeader as u32,
+                data: Bytes::from(init_hdr.encode_to_vec()),
+            },
+            UmpPart {
+                part_type: UmpPartId::Media as u32,
+                data: init_media.freeze(),
+            },
+            UmpPart {
+                part_type: UmpPartId::MediaEnd as u32,
+                data: init_end.freeze(),
+            },
+        ]);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    first_chunk.len()
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let _ = sock.write_all(&first_chunk).await;
+                let _ = sock.write_all(b"\r\n").await;
+                let _ = sock.flush().await;
+                // Simulate a slow/stalled follow-on cluster that would otherwise time out Shaka.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        let fmt = sample_video_format(401, 3840, 2158, 12_000_000);
+        let state = SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 93,
+            formats: vec![fmt.clone()],
+        });
+
+        let http = reqwest::Client::new();
+        let t0 = Instant::now();
+        let slice = state
+            .fetch_byte_range(&http, &fmt, Some((0, Some(9))), "OpenTube", None)
+            .await
+            .expect("should return early once init range is satisfied");
+        let elapsed = t0.elapsed();
+        assert_eq!(slice.bytes.as_ref(), b"0123456789");
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "expected early return within grace window, took {elapsed:?}"
+        );
+        server.abort();
     }
 }

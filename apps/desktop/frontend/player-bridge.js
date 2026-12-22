@@ -202,7 +202,7 @@
             baseDelay: 500,
             backoffFactor: 1.5,
             fuzzFactor: 0.3,
-            timeout: 60000,
+            timeout: 90000,
           },
         },
       };
