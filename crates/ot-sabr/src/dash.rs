@@ -196,7 +196,7 @@ where
 
     let mut xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT{dur}S\" minBufferTime=\"PT1.5S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\">\n\
+         <MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" type=\"static\" mediaPresentationDuration=\"PT{dur}S\" minBufferTime=\"PT0.5S\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\">\n\
          \x20\x20<Period>\n"
     );
 

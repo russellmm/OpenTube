@@ -155,6 +155,11 @@
   }
 
   async function destroyPlayer() {
+    if (activeVideoEl) {
+      activeVideoEl.dispatchEvent(
+        new CustomEvent("ot-buffering", { detail: { buffering: false } })
+      );
+    }
     if (activeShaka) {
       const p = activeShaka;
       activeShaka = null;
@@ -183,23 +188,52 @@
       shaka.polyfill.installAll();
       const player = new shaka.Player();
       await player.attach(videoEl);
+      const parsedTargetH = parseInt(defaultQuality || "720", 10);
+      const hasNumericTarget = !Number.isNaN(parsedTargetH) && parsedTargetH > 0;
+      const initialBwEstimate = !hasNumericTarget
+        ? 8_000_000
+        : parsedTargetH >= 2000
+          ? 30_000_000
+          : parsedTargetH >= 1300
+            ? 15_000_000
+            : parsedTargetH >= 1000
+              ? 8_000_000
+              : parsedTargetH >= 700
+                ? 4_000_000
+                : 2_000_000;
+
       const cfg = {
+        abr: {
+          defaultBandwidthEstimate: initialBwEstimate,
+          restrictions: hasNumericTarget ? { maxHeight: parsedTargetH } : {},
+        },
         manifest: {
           retryParameters: {
             maxAttempts: 4,
-            baseDelay: 500,
+            baseDelay: 400,
             backoffFactor: 1.5,
             fuzzFactor: 0.3,
             timeout: 45000,
           },
         },
         streaming: {
-          bufferingGoal: 20,
-          rebufferingGoal: 2,
+          // Allow playback to start/resume as soon as frames at currentTime are buffered
+          // (avoids Shaka v5 forcing playbackRate=0 until 2s+ is fetched on seeks).
+          rebufferingGoal: 0,
+          // Maintain a deeper 30s forward buffer cushion for high-bitrate 1440p/4K streams.
+          bufferingGoal: 30,
           bufferBehind: 30,
+          // Pipeline up to 2 upcoming segments ahead so sequential playback stays ahead of stalls.
+          segmentPrefetchLimit: 2,
+          gapDetectionThreshold: 0.5,
+          gapJumpTimerTime: 0.25,
+          stallEnabled: true,
+          stallThreshold: 1,
+          stallSkip: 0.1,
+          safeSeekOffset: 5,
           retryParameters: {
             maxAttempts: 5,
-            baseDelay: 500,
+            baseDelay: 400,
             backoffFactor: 1.5,
             fuzzFactor: 0.3,
             timeout: 90000,
@@ -236,6 +270,15 @@
       };
       player.addEventListener("adaptation", notifyQuality);
       player.addEventListener("variantchanged", notifyQuality);
+      player.addEventListener("buffering", (ev) => {
+        if (activeVideoEl) {
+          activeVideoEl.dispatchEvent(
+            new CustomEvent("ot-buffering", {
+              detail: { buffering: Boolean(ev?.buffering) },
+            })
+          );
+        }
+      });
 
       player.addEventListener("error", (ev) => {
         console.error("Shaka player error:", ev.detail);
@@ -261,13 +304,18 @@
       let selectedHeight = null;
 
       if (heights.length > 0) {
-        const targetH = parseInt(defaultQuality || "720", 10);
-        if (!Number.isNaN(targetH)) {
-          const bestMatch = heights.find((h) => h <= targetH) ?? heights[heights.length - 1];
+        if (hasNumericTarget) {
+          const bestMatch = heights.find((h) => h <= parsedTargetH) ?? heights[heights.length - 1];
           const chosen = variantByHeight.get(bestMatch);
           if (chosen) {
-            player.configure({ abr: { enabled: false } });
-            player.selectVariantTrack(chosen, true);
+            const curActive = player.getVariantTracks().find((t) => t.active);
+            player.configure({
+              abr: { enabled: false, restrictions: { maxHeight: Infinity } },
+            });
+            // Keep the already-buffered startup segment when Shaka already loaded the chosen track.
+            if (!curActive || curActive.id !== chosen.id) {
+              player.selectVariantTrack(chosen, true);
+            }
             selectedHeight = bestMatch;
           }
         }
@@ -277,7 +325,10 @@
           (b.audioBandwidth || b.bandwidth || 0) > (a.audioBandwidth || a.bandwidth || 0) ? b : a
         );
         player.configure({ abr: { enabled: false } });
-        player.selectVariantTrack(bestAudio, true);
+        const curActive = player.getVariantTracks().find((t) => t.active);
+        if (!curActive || curActive.id !== bestAudio.id) {
+          player.selectVariantTrack(bestAudio, true);
+        }
       }
 
       return { ok: true, heights, selectedHeight };
@@ -292,14 +343,19 @@
     if (!activeShaka) return false;
     let changed = false;
     if (value === "auto") {
-      activeShaka.configure({ abr: { enabled: true } });
+      activeShaka.configure({
+        abr: { enabled: true, restrictions: { maxHeight: Infinity } },
+      });
       changed = true;
     } else if (typeof value === "string" && value.startsWith("h:")) {
       const h = parseInt(value.slice(2), 10);
       const tr = variantByHeight.get(h);
       if (tr) {
-        activeShaka.configure({ abr: { enabled: false } });
-        activeShaka.selectVariantTrack(tr, true);
+        activeShaka.configure({
+          abr: { enabled: false, restrictions: { maxHeight: Infinity } },
+        });
+        // Preserve 0.5s of currently playing buffer for a seamless transition into the new resolution.
+        activeShaka.selectVariantTrack(tr, true, 0.5);
         changed = true;
       }
     }

@@ -7,6 +7,7 @@ pub mod error;
 pub mod protos;
 pub mod proxy;
 pub mod sabr_stream;
+pub mod segment_index;
 pub mod ump;
 
 pub use dash::{

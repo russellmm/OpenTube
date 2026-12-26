@@ -1,16 +1,23 @@
 //! Full SABR (Server-Adaptive Bitrate) UMP streaming client and byte-range assembler.
 //!
 //! Serves Shaka Player's standard DASH `<SegmentBase>` HTTP Range requests directly out of
-//! YouTube's SABR UMP protocol (honoring `SabrContextUpdate`, `SabrContextSendingPolicy`,
-//! `NextRequestPolicy` backoff & `playback_cookie`, `SabrRedirect`, and `StreamProtectionStatus`).
+//! YouTube's SABR UMP protocol with:
+//! - Exact MP4 `sidx` / WebM `Cues` byte-to-timestamp index lookup for single-RTT seeks.
+//! - Non-blocking background UMP response draining so requested segments return to Shaka
+//!   immediately (0 ms extra grace stall) while follow-on segments and `NextRequestPolicy`
+//!   (`playback_cookie`, `SabrContextUpdate`) continue filling the track cache asynchronously.
+//! - In-flight request coalescing for sequential playback and instant cancellation of stale
+//!   background downloads when the user seeks or switches quality.
+//! - Dual-track video+audio co-fetching on startup and seeks when companion audio is unbuffered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex as TokioMutex, Notify, RwLock};
 
 use ot_domain::StreamFormat;
 
@@ -20,6 +27,7 @@ use crate::protos::{
     SabrContext, SabrContextSendingPolicy, SabrContextUpdate, SabrError as ProtoSabrError,
     SabrRedirect, StreamProtectionStatus, StreamerContext, TimeRange, VideoPlaybackAbrRequest,
 };
+use crate::segment_index::SegmentIndex;
 use crate::ump::{parse_parts, read_varint, IncrementalUmpParser, UmpPart, UmpPartId};
 
 /// Per-track in-memory cache ceiling (192 MiB) so high-bitrate 4K60 streams (~90+ Mbps) can hold
@@ -33,13 +41,13 @@ const MAX_TOTAL_BACKOFF_MS: u64 = 15_000;
 const MAX_TRANSIENT_HTTP_RETRIES: u32 = 2;
 /// Maximum SABR protocol round-trips per byte-range request (redirect + context + seek refine).
 const MAX_SABR_ATTEMPTS: usize = 10;
-/// Once the requested byte range is already satisfied by completed segments in an in-flight SABR
-/// UMP response, keep draining speculative follow-on segments for at most this grace window so
-/// fast connections still batch-cache multiple segments while slower connections return promptly.
-const EARLY_RETURN_DRAIN_GRACE: Duration = Duration::from_millis(1500);
-/// Maximum total elapsed time for a single SABR response once the requested byte range is already
-/// complete; beyond this point return immediately instead of waiting on extra speculative segments.
-const EARLY_RETURN_MAX_TOTAL_WAIT: Duration = Duration::from_secs(6);
+/// Idle chunk timeout inside the background UMP drain task so stalled follow-on clusters never
+/// pin an active stream slot indefinitely.
+const BACKGROUND_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
+/// Maximum wait for a tiny in-flight audio-only stream to finish before a video request preempts it.
+const AUDIO_STREAM_YIELD_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Maximum wait on a single active stream before re-evaluating/re-requesting.
+const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 const ENABLED_TRACK_VIDEO_AND_AUDIO: i32 = 0;
 const ENABLED_TRACK_AUDIO_ONLY: i32 = 1;
@@ -99,11 +107,14 @@ struct CachedChunk {
     is_init: bool,
 }
 
-/// Cached byte chunks for one itag (keyed by starting byte offset).
+/// Cached byte chunks and parsed segment index for one itag/xtags track.
 #[derive(Debug, Default)]
 struct TrackBuffer {
     chunks: BTreeMap<u64, CachedChunk>,
     total_bytes: usize,
+    segment_index: Option<SegmentIndex>,
+    index_parse_attempted: bool,
+    last_protect: (u64, u64),
 }
 
 impl TrackBuffer {
@@ -149,11 +160,85 @@ impl TrackBuffer {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
         }
         self.total_bytes = self.total_bytes.saturating_add(added);
+        if is_init {
+            self.index_parse_attempted = false;
+        }
+    }
+
+    /// Returns true if the track's full init + index header (`0..=index_end`) is cached.
+    fn has_init_header(&self, fmt: &StreamFormat) -> bool {
+        let index_end = fmt
+            .index_range
+            .map(|(_, e)| e)
+            .or_else(|| fmt.init_range.map(|(_, e)| e))
+            .unwrap_or(0);
+        if index_end == 0 {
+            return self.chunks.get(&0).is_some_and(|c| c.is_init);
+        }
+        self.first_missing_offset(0, index_end).is_none()
+    }
+
+    /// Lazily parses the exact MP4 `sidx` or WebM `Cues` byte->timestamp table from the cached
+    /// init+index bytes so subsequent seeks resolve to exact milliseconds on Attempt #1.
+    fn ensure_segment_index(&mut self, fmt: &StreamFormat, duration_seconds: i64) {
+        if self.segment_index.is_some() || self.index_parse_attempted {
+            return;
+        }
+        let Some((_, idx_end)) = fmt.index_range else {
+            return;
+        };
+        let Some(header_bytes) = self.read_range(0, idx_end) else {
+            return;
+        };
+        self.index_parse_attempted = true;
+        self.segment_index = SegmentIndex::parse(
+            &header_bytes,
+            &fmt.mime_type,
+            fmt.init_range,
+            fmt.index_range,
+            fmt.content_length,
+            duration_seconds,
+        );
+    }
+
+    /// Returns true if cached media chunks already cover `[time_ms..time_ms + min_ahead_ms]`.
+    fn has_media_near_time(&self, time_ms: i64, min_ahead_ms: i64) -> bool {
+        let target_end = time_ms.saturating_add(min_ahead_ms.max(1));
+        let mut covered_end: Option<i64> = None;
+        for chunk in self.chunks.values() {
+            if chunk.is_init {
+                continue;
+            }
+            let (Some(s_ms), Some(d_ms)) = (chunk.start_ms, chunk.duration_ms) else {
+                continue;
+            };
+            if d_ms <= 0 {
+                continue;
+            }
+            let e_ms = s_ms.saturating_add(d_ms);
+            match covered_end {
+                None => {
+                    if s_ms <= time_ms.saturating_add(500) && e_ms > time_ms {
+                        covered_end = Some(e_ms);
+                    }
+                }
+                Some(cur_end) => {
+                    if s_ms <= cur_end.saturating_add(500) && e_ms > cur_end {
+                        covered_end = Some(e_ms);
+                    }
+                }
+            }
+            if covered_end.is_some_and(|e| e >= target_end) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Evicts non-init chunks outside `[protect_start..=protect_end]` until `total_bytes <= max_bytes`,
     /// preferring chunks strictly behind the current playback offset before evicting ahead chunks.
     fn evict_to_cap(&mut self, max_bytes: usize, protect_start: u64, protect_end: u64) {
+        self.last_protect = (protect_start, protect_end);
         while self.total_bytes > max_bytes {
             let victim = self
                 .chunks
@@ -271,6 +356,66 @@ impl TrackBuffer {
         })
     }
 
+    /// Builds a contiguous `BufferedRange` ending right at `target_ms` (within 1s tolerance) for a
+    /// companion audio track during a dual-track video+audio fetch.
+    fn buffered_range_before_time(
+        &self,
+        format_id: FormatId,
+        target_ms: i64,
+    ) -> Option<BufferedRange> {
+        if target_ms <= 0 {
+            return None;
+        }
+        let mut cur_span: Option<(i64, i64, i64, i64)> = None;
+        for chunk in self.chunks.values() {
+            if chunk.is_init {
+                continue;
+            }
+            let (Some(s_ms), Some(d_ms), Some(seq)) =
+                (chunk.start_ms, chunk.duration_ms, chunk.sequence_number)
+            else {
+                continue;
+            };
+            if d_ms <= 0 || seq <= 0 {
+                continue;
+            }
+            let e_ms = s_ms.saturating_add(d_ms);
+            if e_ms > target_ms.saturating_add(500) {
+                break;
+            }
+            match cur_span {
+                Some((span_s, span_e, span_s_seq, span_e_seq))
+                    if seq == span_e_seq + 1 || (seq == span_e_seq && e_ms >= span_e) =>
+                {
+                    cur_span = Some((span_s, span_e.max(e_ms), span_s_seq, seq));
+                }
+                _ => {
+                    cur_span = Some((s_ms, e_ms, seq, seq));
+                }
+            }
+        }
+        let (start_ms, end_ms, start_seq, end_seq) = cur_span?;
+        if target_ms.saturating_sub(end_ms) > 1_000 {
+            return None;
+        }
+        let duration_ms = end_ms.saturating_sub(start_ms);
+        if duration_ms <= 0 {
+            return None;
+        }
+        Some(BufferedRange {
+            format_id: Some(format_id),
+            start_time_ms: Some(start_ms),
+            duration_ms: Some(duration_ms),
+            start_segment_index: Some(start_seq as i32),
+            end_segment_index: Some(end_seq as i32),
+            time_range: Some(TimeRange {
+                start_ticks: Some(start_ms),
+                duration_ticks: Some(duration_ms),
+                timescale: Some(1000),
+            }),
+        })
+    }
+
     /// Sentinel `BufferedRange` telling YouTube's SABR server not to send segments for the
     /// companion track during a single-track Shaka byte-range fetch.
     fn full_discard_buffered_range(format_id: FormatId) -> BufferedRange {
@@ -289,8 +434,8 @@ impl TrackBuffer {
         }
     }
 
-    /// Estimates `player_time_ms` for `req_start` using known cached segment byte/time anchors,
-    /// falling back to linear scaling over the full format length.
+    /// Resolves `player_time_ms` for `req_start`, preferring exact MP4 `sidx` / WebM `Cues`
+    /// segment index entries, then cached byte/time anchors, and finally linear scaling.
     fn estimate_time_ms(&self, req_start: u64, fmt: &StreamFormat, duration_seconds: i64) -> i64 {
         let index_end = fmt
             .index_range
@@ -301,6 +446,15 @@ impl TrackBuffer {
             return 0;
         }
 
+        // Tier 0 (Exact): parsed `sidx` / WebM `Cues` index from the init segment.
+        if let Some(ref idx) = self.segment_index {
+            if let Some(seg) = idx.lookup_by_byte(req_start) {
+                let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
+                return seg.start_ms.clamp(0, max_ms);
+            }
+        }
+
+        // Tier 1: cached segment byte/time anchors.
         let mut prev_anchor: Option<(u64, u64, i64, i64)> = None;
         let mut next_anchor: Option<(u64, i64)> = None;
         for (&start_byte, chunk) in &self.chunks {
@@ -340,6 +494,7 @@ impl TrackBuffer {
             }
         }
 
+        // Tier 2: linear fallback over full format length.
         if let Some(total_len) = fmt.content_length.filter(|&l| l > 0) {
             let total_ms = duration_seconds.max(1) as f64 * 1000.0;
             let est = ((req_start as f64 / total_len as f64) * total_ms).round() as i64;
@@ -385,7 +540,7 @@ const OPEN_ENDED_RANGE_WINDOW_BYTES: u64 = 512 * 1024;
 
 type FormatTrackKey = (u32, Option<String>);
 
-/// Mutable network/protocol state serialized across upstream SABR POSTs.
+/// Mutable SABR protocol state (never locked across `.await` points).
 #[derive(Debug)]
 struct SabrNetworkState {
     current_url: String,
@@ -496,13 +651,14 @@ impl SabrNetworkState {
     }
 
     /// Builds a `VideoPlaybackAbrRequest` protobuf matching YouTube's SABR wire schema,
-    /// targeting only the requested track type, scaling viewport/bandwidth hints (bytes/sec)
-    /// for 4K+ streams, and attaching valid `BufferedRange` entries with `TimeRange`.
+    /// scaling viewport/bandwidth hints (bytes/sec) for 4K+ streams, attaching valid
+    /// `BufferedRange` entries with `TimeRange`, and reporting already-initialized format IDs.
     fn build_request(
         &self,
         fmt: &StreamFormat,
         player_time_ms: i64,
-        need_init: bool,
+        include_companion_audio: bool,
+        initialization_format_ids: Vec<FormatId>,
         buffered_ranges: Vec<BufferedRange>,
     ) -> VideoPlaybackAbrRequest {
         let (audio_fmt, video_fmt) = if fmt.has_audio && !fmt.has_video {
@@ -516,13 +672,12 @@ impl SabrNetworkState {
         let selected_video_format_ids: Vec<FormatId> =
             video_fmt.map(Self::format_id_for).into_iter().collect();
 
-        // Leave `initialization_format_ids` empty so SABR supplies `is_init_seg=true`
-        // segments (containing initRange + indexRange) when requested.
-        let _ = need_init;
-        let initialization_format_ids = Vec::new();
-
         let enabled_track_types_bitfield = if fmt.has_video && !fmt.has_audio {
-            ENABLED_TRACK_VIDEO_ONLY
+            if include_companion_audio && audio_fmt.is_some() {
+                ENABLED_TRACK_VIDEO_AND_AUDIO
+            } else {
+                ENABLED_TRACK_VIDEO_ONLY
+            }
         } else if fmt.has_audio && !fmt.has_video {
             ENABLED_TRACK_AUDIO_ONLY
         } else {
@@ -599,23 +754,157 @@ impl SabrNetworkState {
     }
 }
 
-/// Thread-safe per-session SABR state shared across concurrent Range requests for one video.
-///
-/// Track cache reads use a fast `RwLock` so cached audio/video ranges return immediately even
-/// while a large 4K segment download is in flight under the network fetch `Mutex`.
-pub struct SabrSessionState {
+/// Live progress for one track inside an in-flight background SABR UMP stream.
+#[derive(Debug, Clone, Default)]
+struct TrackStreamProgress {
+    /// Byte span and timestamp of the segment currently arriving (set on `MediaHeader`).
+    in_flight_start_byte: Option<u64>,
+    in_flight_end_byte: Option<u64>,
+    in_flight_start_ms: Option<i64>,
+    in_flight_duration_ms: Option<i64>,
+    /// Earliest and latest completed media segments observed in this response:
+    /// `(byte_offset, time_ms, duration_ms, byte_len)`.
+    min_seg_start: Option<(u64, i64, i64, u64)>,
+    max_seg_end: Option<(u64, i64, i64, u64)>,
+    segments_ingested: usize,
+}
+
+/// Shared progress & outcome snapshot of one active background SABR UMP stream.
+#[derive(Debug, Default)]
+struct StreamProgress {
+    tracks: HashMap<FormatTrackKey, TrackStreamProgress>,
+    finished: bool,
+    total_segments: usize,
+    got_redirect: bool,
+    got_backoff_ms: i32,
+    sabr_error: Option<String>,
+    protection_rejected: bool,
+    stream_error: Option<String>,
+}
+
+/// Handle to the currently running background UMP drain task for a session.
+#[derive(Debug)]
+struct ActiveStream {
+    id: u64,
+    video_key: Option<FormatTrackKey>,
+    audio_key: Option<FormatTrackKey>,
+    includes_video: bool,
+    includes_audio: bool,
+    requested_time_ms: i64,
+    need_init: bool,
+    progress: Arc<StdRwLock<StreamProgress>>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl ActiveStream {
+    fn covers_track(&self, key: &FormatTrackKey) -> bool {
+        (self.includes_video && self.video_key.as_ref() == Some(key))
+            || (self.includes_audio && self.audio_key.as_ref() == Some(key))
+    }
+
+    fn is_audio_only(&self) -> bool {
+        self.includes_audio && !self.includes_video
+    }
+
+    /// Returns true if an active background stream is already delivering (or about to deliver)
+    /// `[req_start..=clamped_end]` for `target_key` so the caller should coalesce instead of
+    /// aborting it or issuing a duplicate upstream POST.
+    fn can_coalesce(
+        &self,
+        target_key: &FormatTrackKey,
+        req_start: u64,
+        clamped_end: u64,
+        target_ms: i64,
+        want_init: bool,
+    ) -> bool {
+        if !self.covers_track(target_key) {
+            return false;
+        }
+        let Ok(prog) = self.progress.read() else {
+            return false;
+        };
+        if prog.finished {
+            return false;
+        }
+        if want_init {
+            return self.need_init;
+        }
+
+        if let Some(tp) = prog.tracks.get(target_key) {
+            // Currently receiving a segment overlapping our requested range.
+            if let Some(in_s) = tp.in_flight_start_byte {
+                let in_e = tp.in_flight_end_byte.unwrap_or(in_s);
+                if in_s <= clamped_end && in_e >= req_start {
+                    return true;
+                }
+                // Already streaming strictly past our requested range -> will never deliver it.
+                if in_s > clamped_end {
+                    return false;
+                }
+                // Sequential prefetch: the segment currently in flight ends right where our
+                // requested segment starts (within 64 bytes alignment slack).
+                if tp.in_flight_end_byte.is_some_and(|e| req_start <= e.saturating_add(64)) {
+                    return true;
+                }
+                return false;
+            }
+            if let Some((min_b, _, _, _)) = tp.min_seg_start {
+                if min_b > clamped_end {
+                    return false;
+                }
+            }
+            // Sequential next segment immediately following the last completed segment.
+            if let Some((max_b, _, _, _)) = tp.max_seg_end {
+                return req_start >= max_b && req_start <= max_b.saturating_add(64);
+            }
+        }
+
+        // Stream just launched (no MediaHeader for this track yet): coalesce if its requested
+        // timestamp matches our target within one segment window (e.g. dual-track video+audio seek).
+        self.requested_time_ms.abs_diff(target_ms) <= 6_000
+    }
+}
+
+struct SabrInner {
     tracks: RwLock<HashMap<FormatTrackKey, TrackBuffer>>,
-    net: Mutex<SabrNetworkState>,
+    /// Lightweight SABR protocol metadata (NEVER held across `.await`).
+    net: StdMutex<SabrNetworkState>,
+    /// Currently running background UMP drain task, if any (NEVER held across `.await`).
+    active_stream: StdMutex<Option<ActiveStream>>,
+    /// Serializes launching a new upstream SABR POST (not held while waiting for segments).
+    fetch_gate: TokioMutex<()>,
+    next_stream_id: AtomicU64,
+    notify: Notify,
     on_backoff: Option<SabrBackoffCallback>,
 }
 
-impl std::fmt::Debug for SabrSessionState {
+impl std::fmt::Debug for SabrInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SabrSessionState")
+        f.debug_struct("SabrInner")
             .field("tracks", &self.tracks)
             .field("net", &self.net)
             .field("has_backoff_cb", &self.on_backoff.is_some())
             .finish()
+    }
+}
+
+/// Thread-safe per-session SABR state shared across concurrent Range requests for one video.
+///
+/// Track cache reads use a fast `RwLock` so cached audio/video ranges return immediately even
+/// while a large 4K segment download is draining in the background. Dropping the session cleanly
+/// aborts any active background UMP stream.
+#[derive(Debug)]
+pub struct SabrSessionState {
+    inner: Arc<SabrInner>,
+}
+
+impl Drop for SabrSessionState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.inner.active_stream.lock() {
+            if let Some(active) = guard.take() {
+                active.abort_handle.abort();
+            }
+        }
     }
 }
 
@@ -642,28 +931,34 @@ impl SabrSessionState {
             .map(StreamFormat::track_cache_key);
 
         Self {
-            tracks: RwLock::new(HashMap::new()),
-            net: Mutex::new(SabrNetworkState {
-                current_url: config.server_abr_streaming_url,
-                ustreamer_config: config.ustreamer_config,
-                po_token: config.po_token,
-                client_version: if config.client_version.is_empty() {
-                    "2.20261216.00.00".to_string()
-                } else {
-                    config.client_version
-                },
-                duration_seconds: config.duration_seconds.max(1),
-                formats: config.formats,
-                playback_cookie: None,
-                sabr_contexts: HashMap::new(),
-                active_sabr_context_types: HashSet::new(),
-                active_video_key: default_video,
-                active_audio_key: default_audio,
-                request_number: 0,
-                measured_bandwidth_bytes_per_sec: 0,
-                backoff_until: None,
+            inner: Arc::new(SabrInner {
+                tracks: RwLock::new(HashMap::new()),
+                net: StdMutex::new(SabrNetworkState {
+                    current_url: config.server_abr_streaming_url,
+                    ustreamer_config: config.ustreamer_config,
+                    po_token: config.po_token,
+                    client_version: if config.client_version.is_empty() {
+                        "2.20261216.00.00".to_string()
+                    } else {
+                        config.client_version
+                    },
+                    duration_seconds: config.duration_seconds.max(1),
+                    formats: config.formats,
+                    playback_cookie: None,
+                    sabr_contexts: HashMap::new(),
+                    active_sabr_context_types: HashSet::new(),
+                    active_video_key: default_video,
+                    active_audio_key: default_audio,
+                    request_number: 0,
+                    measured_bandwidth_bytes_per_sec: 0,
+                    backoff_until: None,
+                }),
+                active_stream: StdMutex::new(None),
+                fetch_gate: TokioMutex::new(()),
+                next_stream_id: AtomicU64::new(1),
+                notify: Notify::new(),
+                on_backoff,
             }),
-            on_backoff,
         }
     }
 
@@ -673,119 +968,146 @@ impl SabrSessionState {
         req_start: u64,
         clamped_end: u64,
     ) -> Option<Bytes> {
-        let guard = self.tracks.read().await;
+        let guard = self.inner.tracks.read().await;
         guard.get(track_key)?.read_range(req_start, clamped_end)
     }
 
-    async fn ingest_segments(
+    /// Reads the requested slice from cache and evicts excess chunks outside `[req_start..=clamped_end]`.
+    async fn read_and_evict(
         &self,
-        segments: Vec<SabrMediaSegment>,
-        fmt_itag: u32,
-        target_key: &FormatTrackKey,
-        target_ms: i64,
-        min_seg_start: &mut Option<(u64, i64, i64, u64)>,
-        max_seg_end: &mut Option<(u64, i64, i64, u64)>,
-    ) -> usize {
-        if segments.is_empty() {
-            return 0;
+        track_key: &FormatTrackKey,
+        req_start: u64,
+        clamped_end: u64,
+    ) -> Option<Bytes> {
+        let mut guard = self.inner.tracks.write().await;
+        let hit = guard
+            .get(track_key)
+            .and_then(|track| track.read_range(req_start, clamped_end));
+        if let Some(track) = guard.get_mut(track_key) {
+            track.evict_to_cap(MAX_TRACK_CACHE_BYTES, req_start, clamped_end);
         }
-        let count = segments.len();
-        let mut guard = self.tracks.write().await;
-        for seg in segments {
-            let itag = seg
-                .header
-                .itag
-                .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.itag))
-                .unwrap_or(fmt_itag as i32) as u32;
-            let seg_xtags = seg
-                .header
-                .xtags
-                .as_deref()
-                .or_else(|| seg.header.format_id.as_ref().and_then(|f| f.xtags.as_deref()))
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string)
-                .or_else(|| {
-                    if itag == fmt_itag {
-                        target_key.1.clone()
-                    } else {
-                        None
-                    }
-                });
-            let seg_key = (itag, seg_xtags);
-            if seg_key == *target_key && seg.header.is_init_seg != Some(true) {
-                if let Some(s_range) = seg.header.start_range.filter(|&r| r >= 0) {
-                    let s_byte = s_range as u64;
-                    let len = seg.data.len() as u64;
-                    let e_byte = s_byte.saturating_add(len);
-                    let s_ms = seg.header.effective_start_ms().unwrap_or(target_ms);
-                    let d_ms = seg
-                        .header
-                        .effective_duration_ms()
-                        .unwrap_or(5_000)
-                        .max(1);
-                    if min_seg_start.is_none_or(|(b, _, _, _)| s_byte < b) {
-                        *min_seg_start = Some((s_byte, s_ms, d_ms, len));
-                    }
-                    if max_seg_end.is_none_or(|(b, _, _, _)| e_byte > b) {
-                        *max_seg_end = Some((e_byte, s_ms + d_ms, d_ms, len));
-                    }
-                }
-            }
-            guard.entry(seg_key).or_default().insert_segment(seg);
-        }
-        count
+        hit
     }
 
-    async fn collect_buffered_ranges(
+    /// Ensures the track's `sidx`/`Cues` index is parsed if its init+index header is cached,
+    /// then resolves the best `player_time_ms` for `missing_start`.
+    async fn resolve_target_ms(
         &self,
-        net: &SabrNetworkState,
-        target_fmt: &StreamFormat,
+        target_key: &FormatTrackKey,
+        fmt: &StreamFormat,
         missing_start: u64,
+        duration_seconds: i64,
+    ) -> i64 {
+        let index_end = fmt
+            .index_range
+            .map(|(_, e)| e)
+            .or_else(|| fmt.init_range.map(|(_, e)| e))
+            .unwrap_or(2048);
+        if missing_start <= index_end {
+            return 0;
+        }
+        let mut guard = self.inner.tracks.write().await;
+        if let Some(track) = guard.get_mut(target_key) {
+            track.ensure_segment_index(fmt, duration_seconds);
+            return track.estimate_time_ms(missing_start, fmt, duration_seconds);
+        }
+        if let Some(cl) = fmt.content_length.filter(|&l| l > 0) {
+            ((missing_start as f64 / cl as f64) * (duration_seconds.max(1) as f64 * 1000.0))
+                .round() as i64
+        } else {
+            0
+        }
+    }
+
+    /// Collects `BufferedRange`s, `initialized_format_ids`, and whether companion audio should
+    /// be co-fetched alongside this request.
+    async fn prepare_request_hints(
+        &self,
+        fmt: &StreamFormat,
+        companion: Option<&StreamFormat>,
+        missing_start: u64,
+        target_ms: i64,
+        need_init: bool,
         include_target_range: bool,
-    ) -> Vec<BufferedRange> {
+    ) -> (bool, Vec<FormatId>, Vec<BufferedRange>) {
+        let target_key = fmt.track_cache_key();
+        let guard = self.inner.tracks.read().await;
+
+        let mut init_ids = Vec::with_capacity(2);
         let mut ranges = Vec::with_capacity(2);
 
-        // On the initial attempt for a sequential fetch, inform YouTube of the contiguous cached
-        // span ending right at `missing_start` so it streams the next segment immediately.
-        // On seeks or retry refinements (`include_target_range == false`), omit the target range
-        // so YouTube cleanly honors `player_time_ms`.
-        if include_target_range {
-            let target_key = target_fmt.track_cache_key();
-            let guard = self.tracks.read().await;
+        if !need_init {
             if let Some(track) = guard.get(&target_key) {
-                if let Some(br) = track.buffered_range_before(
-                    SabrNetworkState::format_id_for(target_fmt),
-                    missing_start,
-                ) {
+                if track.has_init_header(fmt) {
+                    init_ids.push(SabrNetworkState::format_id_for(fmt));
+                }
+            }
+        }
+
+        if include_target_range {
+            if let Some(track) = guard.get(&target_key) {
+                if let Some(br) =
+                    track.buffered_range_before(SabrNetworkState::format_id_for(fmt), missing_start)
+                {
                     ranges.push(br);
                 }
             }
         }
 
-        // Always mark the companion track as fully buffered so YouTube never wastes bandwidth
-        // sending multi-megabyte 4K video clusters during an audio fetch (or vice versa).
-        if let Some(comp) = net.companion_format(target_fmt) {
-            ranges.push(TrackBuffer::full_discard_buffered_range(
-                SabrNetworkState::format_id_for(comp),
-            ));
+        let mut include_companion_audio = false;
+        if let Some(comp) = companion {
+            let is_video_req = fmt.has_video && !fmt.has_audio;
+            if is_video_req && !need_init && comp.has_audio && !comp.has_video {
+                let comp_key = comp.track_cache_key();
+                let audio_already_buffered = guard
+                    .get(&comp_key)
+                    .is_some_and(|t| t.has_media_near_time(target_ms, 8_000));
+                if !audio_already_buffered {
+                    // Co-fetch tiny ~80 KB audio right alongside video in the same SABR round-trip
+                    // so concurrent audio requests on startup/seeks resolve with zero extra POST!
+                    include_companion_audio = true;
+                    if let Some(audio_track) = guard.get(&comp_key) {
+                        if audio_track.has_init_header(comp) {
+                            init_ids.push(SabrNetworkState::format_id_for(comp));
+                        }
+                        if let Some(abr) = audio_track.buffered_range_before_time(
+                            SabrNetworkState::format_id_for(comp),
+                            target_ms,
+                        ) {
+                            ranges.push(abr);
+                        }
+                    }
+                } else {
+                    ranges.push(TrackBuffer::full_discard_buffered_range(
+                        SabrNetworkState::format_id_for(comp),
+                    ));
+                }
+            } else {
+                // Always mark companion video as fully buffered during an audio-only fetch so
+                // YouTube never wastes bandwidth sending multi-megabyte 4K clusters for audio.
+                ranges.push(TrackBuffer::full_discard_buffered_range(
+                    SabrNetworkState::format_id_for(comp),
+                ));
+            }
         }
 
-        ranges
+        (include_companion_audio, init_ids, ranges)
     }
 
-    async fn wait_for_backoff_if_needed(
-        &self,
-        net: &mut SabrNetworkState,
-        total_backoff_ms: &mut u64,
-    ) {
-        let Some(deadline) = net.backoff_until else {
-            return;
+    async fn wait_for_backoff_if_needed(&self, total_backoff_ms: &mut u64) {
+        let deadline = {
+            let mut net = self.inner.net.lock().expect("sabr net lock");
+            let Some(deadline) = net.backoff_until else {
+                return;
+            };
+            if deadline <= Instant::now() {
+                net.backoff_until = None;
+                return;
+            }
+            deadline
         };
+
         let now = Instant::now();
-        if deadline <= now {
-            net.backoff_until = None;
-            return;
-        }
         let remaining_budget = MAX_TOTAL_BACKOFF_MS.saturating_sub(*total_backoff_ms);
         if remaining_budget == 0 {
             return;
@@ -793,27 +1115,199 @@ impl SabrSessionState {
         let wait_ms = (deadline.saturating_duration_since(now).as_millis() as u64)
             .min(remaining_budget);
         if wait_ms == 0 {
-            net.backoff_until = None;
+            if let Ok(mut net) = self.inner.net.lock() {
+                net.backoff_until = None;
+            }
             return;
         }
 
-        if let Some(cb) = &self.on_backoff {
+        if let Some(cb) = &self.inner.on_backoff {
             cb(wait_ms);
         }
         *total_backoff_ms = total_backoff_ms.saturating_add(wait_ms);
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        if Instant::now() >= deadline {
-            net.backoff_until = None;
+        if let Ok(mut net) = self.inner.net.lock() {
+            if net.backoff_until.is_some_and(|d| Instant::now() >= d) {
+                net.backoff_until = None;
+            }
         }
-        if let Some(cb) = &self.on_backoff {
+        if let Some(cb) = &self.inner.on_backoff {
             cb(0);
         }
     }
 
+    /// Checks whether an active background stream can serve `[req_start..=clamped_end]`,
+    /// returning `(stream_id, progress_arc)` to wait on.
+    fn find_coalescable_stream(
+        &self,
+        target_key: &FormatTrackKey,
+        req_start: u64,
+        clamped_end: u64,
+        target_ms: i64,
+        want_init: bool,
+    ) -> Option<(u64, Arc<StdRwLock<StreamProgress>>)> {
+        let guard = self.inner.active_stream.lock().ok()?;
+        let active = guard.as_ref()?;
+        if active.can_coalesce(target_key, req_start, clamped_end, target_ms, want_init) {
+            Some((active.id, Arc::clone(&active.progress)))
+        } else {
+            None
+        }
+    }
+
+    /// If a tiny audio-only stream is currently in flight while a video request arrives, returns
+    /// its progress arc so the video request can briefly yield instead of cancelling audio.
+    fn active_audio_only_stream(&self) -> Option<(u64, Arc<StdRwLock<StreamProgress>>)> {
+        let guard = self.inner.active_stream.lock().ok()?;
+        let active = guard.as_ref()?;
+        if active.is_audio_only()
+            && active
+                .progress
+                .read()
+                .map(|p| !p.finished)
+                .unwrap_or(false)
+        {
+            Some((active.id, Arc::clone(&active.progress)))
+        } else {
+            None
+        }
+    }
+
+    /// Aborts the currently running background stream (if its ID matches `only_id`, or any if `None`).
+    fn abort_active_stream(&self, only_id: Option<u64>) {
+        if let Ok(mut guard) = self.inner.active_stream.lock() {
+            let should_abort = match (&*guard, only_id) {
+                (Some(a), Some(id)) => a.id == id,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if should_abort {
+                if let Some(active) = guard.take() {
+                    active.abort_handle.abort();
+                    if let Ok(mut prog) = active.progress.write() {
+                        prog.finished = true;
+                    }
+                    self.inner.notify.notify_waiters();
+                }
+            }
+        }
+    }
+
+    /// Waits on `progress` (notified by the background drain task) until one of:
+    /// - The requested `[req_start..=clamped_end]` is cached (returns `Ok(Some(slice))` immediately!)
+    /// - The stream clearly missed/passed `[req_start..=clamped_end]` (aborts off-target stream if
+    ///   `abort_if_off_target` is true and returns `Ok(None)` so caller can refine `target_ms`)
+    /// - The stream finishes or hits a fatal SABR error.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_on_stream(
+        &self,
+        stream_id: u64,
+        progress: &Arc<StdRwLock<StreamProgress>>,
+        target_key: &FormatTrackKey,
+        req_start: u64,
+        clamped_end: u64,
+        total_len: Option<u64>,
+        is_partial: bool,
+        want_init: bool,
+        abort_if_off_target: bool,
+    ) -> Result<WaitStreamOutcome> {
+        let wait_started = Instant::now();
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(hit) = self
+                .read_and_evict(target_key, req_start, clamped_end)
+                .await
+            {
+                return Ok(WaitStreamOutcome::Hit(SabrByteSlice {
+                    bytes: hit,
+                    start: req_start,
+                    total_length: total_len,
+                    is_partial,
+                }));
+            }
+
+            let (finished, off_target, snapshot) = {
+                let prog = progress.read().expect("stream progress lock");
+                let tp = prog.tracks.get(target_key).cloned();
+                let off = if !want_init {
+                    if let Some(ref t) = tp {
+                        // Case 1: server is already streaming strictly past our target byte range.
+                        let past_by_header = t
+                            .in_flight_start_byte
+                            .is_some_and(|s| s > clamped_end);
+                        let past_by_done = t
+                            .min_seg_start
+                            .is_some_and(|(min_b, _, _, _)| min_b > clamped_end);
+                        // Case 2: fallback estimate landed far behind (> 3 segments behind req_start).
+                        let far_behind = t
+                            .in_flight_start_byte
+                            .zip(t.in_flight_end_byte)
+                            .is_some_and(|(s, e)| {
+                                let len = e.saturating_sub(s);
+                                len > 0 && req_start > e.saturating_add(len.saturating_mul(3))
+                            });
+                        past_by_header || past_by_done || far_behind
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let snap = StreamOutcomeSnapshot {
+                    track: tp,
+                    total_segments: prog.total_segments,
+                    got_redirect: prog.got_redirect,
+                    got_backoff_ms: prog.got_backoff_ms,
+                    sabr_error: prog.sabr_error.clone(),
+                    protection_rejected: prog.protection_rejected,
+                    stream_error: prog.stream_error.clone(),
+                };
+                (prog.finished, off, snap)
+            };
+
+            if off_target {
+                if abort_if_off_target {
+                    self.abort_active_stream(Some(stream_id));
+                }
+                return Ok(WaitStreamOutcome::Miss(snapshot));
+            }
+
+            if finished {
+                // One final cache check in case the last segment was inserted just before finished=true.
+                if let Some(hit) = self
+                    .read_and_evict(target_key, req_start, clamped_end)
+                    .await
+                {
+                    return Ok(WaitStreamOutcome::Hit(SabrByteSlice {
+                        bytes: hit,
+                        start: req_start,
+                        total_length: total_len,
+                        is_partial,
+                    }));
+                }
+                return Ok(WaitStreamOutcome::Miss(snapshot));
+            }
+
+            let remaining = STREAM_WAIT_TIMEOUT.saturating_sub(wait_started.elapsed());
+            if remaining.is_zero() {
+                if abort_if_off_target {
+                    self.abort_active_stream(Some(stream_id));
+                }
+                return Ok(WaitStreamOutcome::Miss(snapshot));
+            }
+
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+    }
+
     /// Fetches a requested HTTP byte range from the SABR endpoint (with lock-free cache hits,
-    /// incremental UMP streaming, `SabrContextUpdate`/`SabrContextSendingPolicy`, cross-request
-    /// `NextRequestPolicy` backoff/`playback_cookie`, `SabrRedirect`, valid `BufferedRange` +
-    /// `TimeRange`, transient HTTP retries, and byte-to-time seeking refinement).
+    /// exact MP4 `sidx` / WebM `Cues` seek indexing, asynchronous background UMP draining,
+    /// in-flight coalescing, instant seek cancellation, dual-track audio co-fetching,
+    /// `SabrContextUpdate`/`SabrContextSendingPolicy`, cross-request `NextRequestPolicy`
+    /// backoff/`playback_cookie`, `SabrRedirect`, and transient HTTP retries).
     pub async fn fetch_byte_range(
         &self,
         http: &reqwest::Client,
@@ -836,7 +1330,7 @@ impl SabrSessionState {
         let is_partial = range.is_some()
             || total_len.is_some_and(|len| clamped_end.saturating_add(1) < len);
 
-        // Fast path: serve directly from track cache without waiting on any in-flight network POST.
+        // Fast path: serve directly from track cache without waiting on any network lock.
         if let Some(hit) = self
             .read_cached_range(&target_key, req_start, clamped_end)
             .await
@@ -849,26 +1343,15 @@ impl SabrSessionState {
             });
         }
 
-        let mut net = self.net.lock().await;
-        if fmt.has_video && !fmt.has_audio {
-            net.active_video_key = Some(target_key.clone());
-        } else if fmt.has_audio && !fmt.has_video {
-            net.active_audio_key = Some(target_key.clone());
-        }
-
-        // Re-check cache after acquiring the network lock: an immediately preceding SABR response
-        // often already populated the requested segment.
-        if let Some(hit) = self
-            .read_cached_range(&target_key, req_start, clamped_end)
-            .await
-        {
-            return Ok(SabrByteSlice {
-                bytes: hit,
-                start: req_start,
-                total_length: total_len,
-                is_partial,
-            });
-        }
+        let duration_seconds = {
+            let mut net = self.inner.net.lock().expect("sabr net lock");
+            if fmt.has_video && !fmt.has_audio {
+                net.active_video_key = Some(target_key.clone());
+            } else if fmt.has_audio && !fmt.has_video {
+                net.active_audio_key = Some(target_key.clone());
+            }
+            net.duration_seconds
+        };
 
         let index_end = fmt
             .index_range
@@ -877,274 +1360,77 @@ impl SabrSessionState {
             .unwrap_or(2048);
 
         let initial_missing = {
-            let guard = self.tracks.read().await;
+            let guard = self.inner.tracks.read().await;
             guard
                 .get(&target_key)
                 .and_then(|t| t.first_missing_offset(req_start, clamped_end))
                 .unwrap_or(req_start)
         };
-        let need_init = initial_missing <= index_end;
+        let initial_need_init = initial_missing <= index_end;
 
-        let mut target_ms = {
-            let guard = self.tracks.read().await;
-            guard
-                .get(&target_key)
-                .map(|t| t.estimate_time_ms(initial_missing, fmt, net.duration_seconds))
-                .unwrap_or_else(|| {
-                    if need_init {
-                        0
-                    } else if let Some(cl) = total_len.filter(|&l| l > 0) {
-                        ((initial_missing as f64 / cl as f64)
-                            * (net.duration_seconds as f64 * 1000.0))
-                            .round() as i64
-                    } else {
-                        0
+        let mut target_ms = self
+            .resolve_target_ms(&target_key, fmt, initial_missing, duration_seconds)
+            .await;
+
+        // Fast coalescing path BEFORE touching `fetch_gate`: if the background UMP drain is
+        // already streaming this exact segment (or sequential playback / co-fetched audio),
+        // wait on it with zero duplicate HTTP requests!
+        if let Some((sid, prog)) = self.find_coalescable_stream(
+            &target_key,
+            req_start,
+            clamped_end,
+            target_ms,
+            initial_need_init,
+        ) {
+            if let WaitStreamOutcome::Hit(slice) = self
+                .wait_on_stream(
+                    sid,
+                    &prog,
+                    &target_key,
+                    req_start,
+                    clamped_end,
+                    total_len,
+                    is_partial,
+                    initial_need_init,
+                    false,
+                )
+                .await?
+            {
+                return Ok(slice);
+            }
+        }
+
+        // If a tiny audio-only stream is currently finishing while a video request arrives,
+        // briefly yield so audio completes cleanly instead of being aborted mid-flight.
+        if fmt.has_video && !fmt.has_audio {
+            if let Some((_audio_sid, audio_prog)) = self.active_audio_only_stream() {
+                let yield_deadline = Instant::now() + AUDIO_STREAM_YIELD_TIMEOUT;
+                loop {
+                    let notified = self.inner.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if audio_prog.read().map(|p| p.finished).unwrap_or(true) {
+                        break;
                     }
-                })
-        };
+                    let rem = yield_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(rem, notified).await;
+                }
+            }
+        }
 
-        let max_ms = (net.duration_seconds.max(1) * 1000).saturating_sub(500);
+        let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
         let mut total_backoff_ms = 0u64;
         let mut transient_http_retries = 0u32;
 
         for attempt in 0..MAX_SABR_ATTEMPTS {
-            self.wait_for_backoff_if_needed(&mut net, &mut total_backoff_ms)
-                .await;
-
-            let missing_start = {
-                let guard = self.tracks.read().await;
-                guard
-                    .get(&target_key)
-                    .and_then(|t| t.first_missing_offset(req_start, clamped_end))
-                    .unwrap_or(req_start)
-            };
-
-            let buffered_ranges = self
-                .collect_buffered_ranges(&net, fmt, missing_start, attempt == 0)
-                .await;
-            let abr_req = net.build_request(
-                fmt,
-                target_ms.clamp(0, max_ms),
-                missing_start <= index_end,
-                buffered_ranges,
-            );
-            let encoded = abr_req.encode_to_vec();
-            net.request_number = net.request_number.saturating_add(1);
-
-            let url = if net.current_url.contains('?') {
-                format!("{}&rn={}", net.current_url, net.request_number)
-            } else {
-                format!("{}?rn={}", net.current_url, net.request_number)
-            };
-
-            let mut req_builder = http
-                .post(&url)
-                .header(reqwest::header::USER_AGENT, user_agent)
-                .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
-                .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
-                .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                .header(reqwest::header::ORIGIN, "https://www.youtube.com")
-                .header(reqwest::header::REFERER, "https://www.youtube.com/")
-                .body(encoded);
-
-            if let Some(cookie) = cookie_header {
-                req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
-            }
-
-            let started = Instant::now();
-            let mut resp = match req_builder.send().await {
-                Ok(r) => r,
-                Err(err) => {
-                    if transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES {
-                        transient_http_retries += 1;
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        continue;
-                    }
-                    return Err(err.into());
-                }
-            };
-            if !resp.status().is_success() {
-                if resp.status().is_server_error()
-                    && transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES
-                {
-                    transient_http_retries += 1;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    continue;
-                }
-                return Err(SabrError::InvalidUmp(format!(
-                    "SABR upstream returned HTTP {}",
-                    resp.status()
-                )));
-            }
-
-            // Stream the UMP response incrementally so completed segments are cached as soon as
-            // each `MediaEnd` arrives, and return promptly once `[req_start..=clamped_end]` is
-            // satisfied so slower connections never time out waiting for speculative future clusters.
-            let mut parser = IncrementalUmpParser::new();
-            let mut acc = SabrUmpAccumulator::default();
-            let mut received_bytes = 0usize;
-            let mut stream_err: Option<reqwest::Error> = None;
-            let mut ended_early = false;
-            let mut satisfied_at: Option<Instant> = None;
-            let mut got_any_segments = false;
-            // Track returned segments for the target itag to refine seek timestamp if needed.
-            let mut min_seg_start: Option<(u64, i64, i64, u64)> = None;
-            let mut max_seg_end: Option<(u64, i64, i64, u64)> = None;
-
-            loop {
-                let next_chunk = if let Some(sat) = satisfied_at {
-                    let grace_rem = EARLY_RETURN_DRAIN_GRACE.saturating_sub(sat.elapsed());
-                    let total_rem = EARLY_RETURN_MAX_TOTAL_WAIT.saturating_sub(started.elapsed());
-                    let wait_budget = grace_rem.min(total_rem);
-                    if wait_budget.is_zero() {
-                        ended_early = true;
-                        break;
-                    }
-                    match tokio::time::timeout(wait_budget, resp.chunk()).await {
-                        Ok(res) => res,
-                        Err(_) => {
-                            ended_early = true;
-                            break;
-                        }
-                    }
-                } else {
-                    resp.chunk().await
-                };
-
-                match next_chunk {
-                    Ok(Some(chunk)) => {
-                        received_bytes = received_bytes.saturating_add(chunk.len());
-                        match parser.push(&chunk) {
-                            Ok(parts) => {
-                                for part in parts {
-                                    acc.feed_part(part);
-                                }
-                            }
-                            Err(err) => {
-                                if !got_any_segments && acc.batch.segments.is_empty() {
-                                    return Err(err);
-                                }
-                                break;
-                            }
-                        }
-                        if !acc.batch.segments.is_empty() {
-                            let ready = std::mem::take(&mut acc.batch.segments);
-                            let ingested = self
-                                .ingest_segments(
-                                    ready,
-                                    fmt.itag,
-                                    &target_key,
-                                    target_ms,
-                                    &mut min_seg_start,
-                                    &mut max_seg_end,
-                                )
-                                .await;
-                            if ingested > 0 {
-                                got_any_segments = true;
-                                if satisfied_at.is_none()
-                                    && self
-                                        .read_cached_range(&target_key, req_start, clamped_end)
-                                        .await
-                                        .is_some()
-                                {
-                                    satisfied_at = Some(Instant::now());
-                                    if started.elapsed() >= EARLY_RETURN_MAX_TOTAL_WAIT {
-                                        ended_early = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        stream_err = Some(err);
-                        break;
-                    }
-                }
-            }
-
-            net.record_throughput(received_bytes, started.elapsed());
-            let batch =
-                acc.finish(!ended_early && stream_err.is_none() && !parser.has_trailing_bytes());
-            if !batch.segments.is_empty() {
-                let ingested = self
-                    .ingest_segments(
-                        batch.segments,
-                        fmt.itag,
-                        &target_key,
-                        target_ms,
-                        &mut min_seg_start,
-                        &mut max_seg_end,
-                    )
-                    .await;
-                if ingested > 0 {
-                    got_any_segments = true;
-                }
-            }
-
-            if let Some(err) = stream_err {
-                if !got_any_segments {
-                    if transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES {
-                        transient_http_retries += 1;
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        continue;
-                    }
-                    return Err(err.into());
-                }
-            }
-
-            net.apply_context_updates(batch.sabr_context_updates);
-            net.apply_sending_policies(batch.sabr_context_sending_policies);
-
-            let mut backoff_ms = 0i32;
-            if let Some(policy) = batch.next_request_policy {
-                if policy.playback_cookie.is_some() {
-                    net.playback_cookie = policy.playback_cookie;
-                }
-                if let Some(b) = policy.backoff_time_ms {
-                    backoff_ms = b;
-                    net.record_backoff_ms(b);
-                }
-            }
-
-            if let Some(redirect) = batch.redirect_url {
-                if !redirect.is_empty() {
-                    net.current_url = redirect;
-                    if !got_any_segments {
-                        continue;
-                    }
-                }
-            }
-
-            if let Some(err) = batch.sabr_error {
-                return Err(SabrError::InvalidUmp(format!(
-                    "SABR server error {:?} (code {:?})",
-                    err.r#type, err.code
-                )));
-            }
-
-            if let Some(sps) = &batch.protection_status {
-                if sps.status == Some(3) && !got_any_segments {
-                    return Err(SabrError::InvalidUmp(
-                        "SABR StreamProtectionStatus=3 (PO token rejected)".into(),
-                    ));
-                }
-            }
-
-            let hit = {
-                let mut guard = self.tracks.write().await;
-                // Read requested slice FIRST, then evict excess chunks outside `[req_start..=clamped_end]`.
-                let read_hit = guard
-                    .get(&target_key)
-                    .and_then(|track| track.read_range(req_start, clamped_end));
-                if let Some(track) = guard.get_mut(&target_key) {
-                    track.evict_to_cap(MAX_TRACK_CACHE_BYTES, req_start, clamped_end);
-                }
-                read_hit
-            };
-
-            if let Some(hit) = hit {
+            // Re-check cache before taking the fetch gate.
+            if let Some(hit) = self
+                .read_cached_range(&target_key, req_start, clamped_end)
+                .await
+            {
                 return Ok(SabrByteSlice {
                     bytes: hit,
                     start: req_start,
@@ -1153,29 +1439,289 @@ impl SabrSessionState {
                 });
             }
 
-            if !got_any_segments && backoff_ms > 0 {
-                // `wait_for_backoff_if_needed` at the top of the next iteration honors the deadline.
-                continue;
-            }
+            let (stream_id, progress, launched_new_stream) = {
+                let _gate = self.inner.fetch_gate.lock().await;
 
-            // Refine `target_ms` using the exact byte/time mapping of segments just returned.
-            if let Some((min_b, min_ms, dur_ms, len)) = min_seg_start {
-                if missing_start < min_b {
-                    let bpm = (len.max(1) as f64) / (dur_ms as f64);
-                    let step = (((min_b - missing_start) as f64) / bpm).round() as i64;
-                    target_ms = (min_ms - step.max(dur_ms)).clamp(0, max_ms);
-                    continue;
+                // Re-check cache & coalescing after acquiring `fetch_gate`: another concurrent
+                // request (e.g. Video co-fetching Audio) may have just populated or launched it.
+                if let Some(hit) = self
+                    .read_cached_range(&target_key, req_start, clamped_end)
+                    .await
+                {
+                    return Ok(SabrByteSlice {
+                        bytes: hit,
+                        start: req_start,
+                        total_length: total_len,
+                        is_partial,
+                    });
                 }
-            }
-            if let Some((max_b, next_ms, dur_ms, len)) = max_seg_end {
-                if missing_start >= max_b {
-                    let bpm = (len.max(1) as f64) / (dur_ms as f64);
-                    let step = (((missing_start - max_b) as f64) / bpm).round() as i64;
-                    target_ms = (next_ms + step).clamp(0, max_ms);
-                    continue;
-                } else if clamped_end >= max_b {
-                    target_ms = next_ms.clamp(0, max_ms);
-                    continue;
+
+                let missing_start = {
+                    let guard = self.inner.tracks.read().await;
+                    guard
+                        .get(&target_key)
+                        .and_then(|t| t.first_missing_offset(req_start, clamped_end))
+                        .unwrap_or(req_start)
+                };
+                let need_init = missing_start <= index_end;
+
+                if let Some((sid, prog)) = self.find_coalescable_stream(
+                    &target_key,
+                    req_start,
+                    clamped_end,
+                    target_ms,
+                    need_init,
+                ) {
+                    (sid, prog, false)
+                } else {
+                    // Cancel any stale background stream (e.g. old position before a seek or
+                    // quality switch) immediately to free 100% of downlink bandwidth.
+                    self.abort_active_stream(None);
+
+                    self.wait_for_backoff_if_needed(&mut total_backoff_ms).await;
+
+                    let companion = {
+                        let net = self.inner.net.lock().expect("sabr net lock");
+                        net.companion_format(fmt).cloned()
+                    };
+
+                    let (include_companion_audio, init_ids, buffered_ranges) = self
+                        .prepare_request_hints(
+                            fmt,
+                            companion.as_ref(),
+                            missing_start,
+                            target_ms,
+                            need_init,
+                            attempt == 0,
+                        )
+                        .await;
+
+                    let (url, encoded, video_key, audio_key, includes_video, includes_audio) = {
+                        let mut net = self.inner.net.lock().expect("sabr net lock");
+                        let abr_req = net.build_request(
+                            fmt,
+                            target_ms.clamp(0, max_ms),
+                            include_companion_audio,
+                            init_ids,
+                            buffered_ranges,
+                        );
+                        let encoded = abr_req.encode_to_vec();
+                        net.request_number = net.request_number.saturating_add(1);
+                        let url = if net.current_url.contains('?') {
+                            format!("{}&rn={}", net.current_url, net.request_number)
+                        } else {
+                            format!("{}?rn={}", net.current_url, net.request_number)
+                        };
+                        let (v_key, a_key, inc_v, inc_a) = if fmt.has_video && !fmt.has_audio {
+                            (
+                                Some(target_key.clone()),
+                                companion.as_ref().map(StreamFormat::track_cache_key),
+                                true,
+                                include_companion_audio && companion.is_some(),
+                            )
+                        } else if fmt.has_audio && !fmt.has_video {
+                            (
+                                companion.as_ref().map(StreamFormat::track_cache_key),
+                                Some(target_key.clone()),
+                                false,
+                                true,
+                            )
+                        } else {
+                            (Some(target_key.clone()), Some(target_key.clone()), true, true)
+                        };
+                        (url, encoded, v_key, a_key, inc_v, inc_a)
+                    };
+
+                    let mut req_builder = http
+                        .post(&url)
+                        .header(reqwest::header::USER_AGENT, user_agent)
+                        .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                        .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
+                        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                        .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+                        .header(reqwest::header::REFERER, "https://www.youtube.com/")
+                        .body(encoded);
+
+                    if let Some(cookie) = cookie_header {
+                        req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
+                    }
+
+                    let started = Instant::now();
+                    let resp = match req_builder.send().await {
+                        Ok(r) => r,
+                        Err(err) => {
+                            if transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES {
+                                transient_http_retries += 1;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                continue;
+                            }
+                            return Err(err.into());
+                        }
+                    };
+                    if !resp.status().is_success() {
+                        if resp.status().is_server_error()
+                            && transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES
+                        {
+                            transient_http_retries += 1;
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            continue;
+                        }
+                        return Err(SabrError::InvalidUmp(format!(
+                            "SABR upstream returned HTTP {}",
+                            resp.status()
+                        )));
+                    }
+
+                    let sid = self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                    let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
+                    let inner_bg = Arc::clone(&self.inner);
+                    let progress_bg = Arc::clone(&progress);
+                    let default_itag = fmt.itag;
+                    let default_target_key = target_key.clone();
+                    let companion_key = companion.as_ref().map(StreamFormat::track_cache_key);
+                    let req_time_ms = target_ms.clamp(0, max_ms);
+
+                    let join = tokio::spawn(async move {
+                        drain_sabr_response(
+                            inner_bg,
+                            sid,
+                            resp,
+                            started,
+                            progress_bg,
+                            default_itag,
+                            default_target_key,
+                            companion_key,
+                            req_time_ms,
+                        )
+                        .await;
+                    });
+
+                    let active = ActiveStream {
+                        id: sid,
+                        video_key,
+                        audio_key,
+                        includes_video,
+                        includes_audio,
+                        requested_time_ms: req_time_ms,
+                        need_init,
+                        progress: Arc::clone(&progress),
+                        abort_handle: join.abort_handle(),
+                    };
+                    if let Ok(mut guard) = self.inner.active_stream.lock() {
+                        *guard = Some(active);
+                    }
+                    self.inner.notify.notify_waiters();
+
+                    (sid, progress, true)
+                }
+            };
+
+            let missing_start = {
+                let guard = self.inner.tracks.read().await;
+                guard
+                    .get(&target_key)
+                    .and_then(|t| t.first_missing_offset(req_start, clamped_end))
+                    .unwrap_or(req_start)
+            };
+            let need_init = missing_start <= index_end;
+
+            match self
+                .wait_on_stream(
+                    stream_id,
+                    &progress,
+                    &target_key,
+                    req_start,
+                    clamped_end,
+                    total_len,
+                    is_partial,
+                    need_init,
+                    true,
+                )
+                .await?
+            {
+                WaitStreamOutcome::Hit(slice) => return Ok(slice),
+                WaitStreamOutcome::Miss(snap) => {
+                    if let Some(err_msg) = snap.sabr_error {
+                        return Err(SabrError::InvalidUmp(err_msg));
+                    }
+                    if snap.protection_rejected && snap.total_segments == 0 {
+                        return Err(SabrError::InvalidUmp(
+                            "SABR StreamProtectionStatus=3 (PO token rejected)".into(),
+                        ));
+                    }
+                    if let Some(stream_err) = snap.stream_error {
+                        if snap.total_segments == 0 {
+                            if transient_http_retries < MAX_TRANSIENT_HTTP_RETRIES {
+                                transient_http_retries += 1;
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                continue;
+                            }
+                            return Err(SabrError::InvalidUmp(stream_err));
+                        }
+                    }
+                    if snap.got_redirect && snap.total_segments == 0 {
+                        continue;
+                    }
+                    if snap.total_segments == 0 && snap.got_backoff_ms > 0 {
+                        continue;
+                    }
+
+                    // Refine `target_ms` using exact segment metadata observed in the stream.
+                    let updated_missing = {
+                        let guard = self.inner.tracks.read().await;
+                        guard
+                            .get(&target_key)
+                            .and_then(|t| t.first_missing_offset(req_start, clamped_end))
+                            .unwrap_or(req_start)
+                    };
+
+                    if launched_new_stream {
+                        if let Some(tp) = snap.track {
+                            // Prefer completed segment bounds; fall back to in-flight MediaHeader bounds
+                            // when we aborted early on an off-target header.
+                            let min_anchor = tp.min_seg_start.or_else(|| {
+                                let s = tp.in_flight_start_byte?;
+                                let e = tp.in_flight_end_byte.unwrap_or(s);
+                                let ms = tp.in_flight_start_ms?;
+                                let dur = tp.in_flight_duration_ms.unwrap_or(5_000).max(1);
+                                Some((s, ms, dur, e.saturating_sub(s).max(1)))
+                            });
+                            let max_anchor = tp.max_seg_end.or_else(|| {
+                                let s = tp.in_flight_start_byte?;
+                                let e = tp.in_flight_end_byte?;
+                                let ms = tp.in_flight_start_ms?;
+                                let dur = tp.in_flight_duration_ms.unwrap_or(5_000).max(1);
+                                Some((e, ms + dur, dur, e.saturating_sub(s).max(1)))
+                            });
+
+                            if let Some((min_b, min_ms, dur_ms, len)) = min_anchor {
+                                if updated_missing < min_b {
+                                    let bpm = (len.max(1) as f64) / (dur_ms as f64);
+                                    let step =
+                                        (((min_b - updated_missing) as f64) / bpm).round() as i64;
+                                    target_ms = (min_ms - step.max(dur_ms)).clamp(0, max_ms);
+                                    continue;
+                                }
+                            }
+                            if let Some((max_b, next_ms, dur_ms, len)) = max_anchor {
+                                if updated_missing >= max_b {
+                                    let bpm = (len.max(1) as f64) / (dur_ms as f64);
+                                    let step =
+                                        (((updated_missing - max_b) as f64) / bpm).round() as i64;
+                                    target_ms = (next_ms + step).clamp(0, max_ms);
+                                    continue;
+                                } else if clamped_end >= max_b {
+                                    target_ms = next_ms.clamp(0, max_ms);
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+
+                    // Re-resolve from index/cache in case the init segment just landed on this attempt.
+                    target_ms = self
+                        .resolve_target_ms(&target_key, fmt, updated_missing, duration_seconds)
+                        .await;
                 }
             }
         }
@@ -1184,6 +1730,327 @@ impl SabrSessionState {
             "SABR stream did not yield requested range {req_start}-{clamped_end} for itag {}",
             fmt.itag
         )))
+    }
+}
+
+struct StreamOutcomeSnapshot {
+    track: Option<TrackStreamProgress>,
+    total_segments: usize,
+    got_redirect: bool,
+    got_backoff_ms: i32,
+    sabr_error: Option<String>,
+    protection_rejected: bool,
+    stream_error: Option<String>,
+}
+
+enum WaitStreamOutcome {
+    Hit(SabrByteSlice),
+    Miss(StreamOutcomeSnapshot),
+}
+
+fn resolve_segment_key(
+    header: &MediaHeader,
+    default_itag: u32,
+    default_target_key: &FormatTrackKey,
+    companion_key: Option<&FormatTrackKey>,
+) -> FormatTrackKey {
+    let itag = header
+        .itag
+        .or_else(|| header.format_id.as_ref().and_then(|f| f.itag))
+        .unwrap_or(default_itag as i32) as u32;
+    let seg_xtags = header
+        .xtags
+        .as_deref()
+        .or_else(|| header.format_id.as_ref().and_then(|f| f.xtags.as_deref()))
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            if itag == default_target_key.0 {
+                default_target_key.1.clone()
+            } else if companion_key.is_some_and(|ck| ck.0 == itag) {
+                companion_key.and_then(|ck| ck.1.clone())
+            } else {
+                None
+            }
+        });
+    (itag, seg_xtags)
+}
+
+/// Continuously drains one upstream SABR UMP HTTP response in the background, inserting each
+/// completed segment into `inner.tracks`, applying control directives (`NextRequestPolicy`,
+/// `SabrContextUpdate`, `SabrRedirect`) immediately as they arrive, and waking waiting HTTP
+/// range callers via `inner.notify`.
+#[allow(clippy::too_many_arguments)]
+async fn drain_sabr_response(
+    inner: Arc<SabrInner>,
+    stream_id: u64,
+    mut resp: reqwest::Response,
+    started: Instant,
+    progress: Arc<StdRwLock<StreamProgress>>,
+    default_itag: u32,
+    default_target_key: FormatTrackKey,
+    companion_key: Option<FormatTrackKey>,
+    fallback_target_ms: i64,
+) {
+    let mut parser = IncrementalUmpParser::new();
+    let mut acc = SabrUmpAccumulator::default();
+    let mut received_bytes = 0usize;
+    let mut stream_err: Option<String> = None;
+    let mut timed_out = false;
+
+    loop {
+        match tokio::time::timeout(BACKGROUND_CHUNK_TIMEOUT, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) => {
+                received_bytes = received_bytes.saturating_add(chunk.len());
+                match parser.push(&chunk) {
+                    Ok(parts) => {
+                        for part in parts {
+                            if UmpPartId::from_u32(part.part_type) == Some(UmpPartId::MediaHeader) {
+                                if let Ok(mh) = MediaHeader::decode(part.data.as_ref()) {
+                                    if mh.is_init_seg != Some(true) {
+                                        if let Some(sr) = mh.start_range.filter(|&r| r >= 0) {
+                                            let seg_key = resolve_segment_key(
+                                                &mh,
+                                                default_itag,
+                                                &default_target_key,
+                                                companion_key.as_ref(),
+                                            );
+                                            let s_byte = sr as u64;
+                                            let e_byte = mh
+                                                .content_length
+                                                .filter(|&n| n > 0)
+                                                .map(|n| s_byte.saturating_add(n as u64));
+                                            if let Ok(mut prog) = progress.write() {
+                                                let tp = prog.tracks.entry(seg_key).or_default();
+                                                tp.in_flight_start_byte = Some(s_byte);
+                                                tp.in_flight_end_byte = e_byte;
+                                                tp.in_flight_start_ms = mh.effective_start_ms();
+                                                tp.in_flight_duration_ms =
+                                                    mh.effective_duration_ms();
+                                            }
+                                            inner.notify.notify_waiters();
+                                        }
+                                    }
+                                }
+                            }
+                            acc.feed_part(part);
+                        }
+                    }
+                    Err(err) => {
+                        stream_err = Some(err.to_string());
+                        break;
+                    }
+                }
+
+                // Apply any control directives received mid-stream right away so follow-on
+                // requests always inherit updated contexts/cookies even if this task is later aborted.
+                apply_control_directives(&inner, &progress, &mut acc.batch);
+
+                if !acc.batch.segments.is_empty() {
+                    let ready = std::mem::take(&mut acc.batch.segments);
+                    ingest_stream_segments(
+                        &inner,
+                        &progress,
+                        ready,
+                        default_itag,
+                        &default_target_key,
+                        companion_key.as_ref(),
+                        fallback_target_ms,
+                    )
+                    .await;
+                    inner.notify.notify_waiters();
+                }
+            }
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => {
+                stream_err = Some(err.to_string());
+                break;
+            }
+            Err(_) => {
+                timed_out = true;
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut net) = inner.net.lock() {
+        net.record_throughput(received_bytes, started.elapsed());
+    }
+
+    let clean_eof = !timed_out && stream_err.is_none() && !parser.has_trailing_bytes();
+    let mut batch = acc.finish(clean_eof);
+    apply_control_directives(&inner, &progress, &mut batch);
+
+    if !batch.segments.is_empty() {
+        ingest_stream_segments(
+            &inner,
+            &progress,
+            batch.segments,
+            default_itag,
+            &default_target_key,
+            companion_key.as_ref(),
+            fallback_target_ms,
+        )
+        .await;
+    }
+
+    // Keep track cache bounded after background drain completes, protecting the last served range.
+    {
+        let mut tracks = inner.tracks.write().await;
+        for track in tracks.values_mut() {
+            if track.total_bytes > MAX_TRACK_CACHE_BYTES {
+                let (ps, pe) = track.last_protect;
+                track.evict_to_cap(MAX_TRACK_CACHE_BYTES, ps, pe);
+            }
+        }
+    }
+
+    if let Ok(mut prog) = progress.write() {
+        if let Some(err) = stream_err {
+            prog.stream_error = Some(err);
+        }
+        prog.finished = true;
+    }
+
+    if let Ok(mut active_guard) = inner.active_stream.lock() {
+        if active_guard.as_ref().is_some_and(|a| a.id == stream_id) {
+            *active_guard = None;
+        }
+    }
+
+    inner.notify.notify_waiters();
+}
+
+fn apply_control_directives(
+    inner: &SabrInner,
+    progress: &Arc<StdRwLock<StreamProgress>>,
+    batch: &mut SabrUmpBatch,
+) {
+    let ctx_updates = std::mem::take(&mut batch.sabr_context_updates);
+    let policies = std::mem::take(&mut batch.sabr_context_sending_policies);
+    let next_policy = batch.next_request_policy.take();
+    let redirect = batch.redirect_url.take();
+    let sabr_err = batch.sabr_error.take();
+    let protection = batch.protection_status.take();
+
+    if !ctx_updates.is_empty()
+        || !policies.is_empty()
+        || next_policy.is_some()
+        || redirect.is_some()
+    {
+        if let Ok(mut net) = inner.net.lock() {
+            if !ctx_updates.is_empty() {
+                net.apply_context_updates(ctx_updates);
+            }
+            if !policies.is_empty() {
+                net.apply_sending_policies(policies);
+            }
+            if let Some(policy) = next_policy {
+                if policy.playback_cookie.is_some() {
+                    net.playback_cookie = policy.playback_cookie;
+                }
+                if let Some(b) = policy.backoff_time_ms {
+                    net.record_backoff_ms(b);
+                    if let Ok(mut prog) = progress.write() {
+                        prog.got_backoff_ms = prog.got_backoff_ms.max(b);
+                    }
+                }
+            }
+            if let Some(url) = redirect {
+                if !url.is_empty() {
+                    net.current_url = url;
+                    if let Ok(mut prog) = progress.write() {
+                        prog.got_redirect = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(err) = sabr_err {
+        if let Ok(mut prog) = progress.write() {
+            prog.sabr_error = Some(format!(
+                "SABR server error {:?} (code {:?})",
+                err.r#type, err.code
+            ));
+        }
+    }
+
+    if let Some(sps) = protection {
+        if sps.status == Some(3) {
+            if let Ok(mut prog) = progress.write() {
+                prog.protection_rejected = true;
+            }
+        }
+    }
+}
+
+async fn ingest_stream_segments(
+    inner: &SabrInner,
+    progress: &Arc<StdRwLock<StreamProgress>>,
+    segments: Vec<SabrMediaSegment>,
+    default_itag: u32,
+    default_target_key: &FormatTrackKey,
+    companion_key: Option<&FormatTrackKey>,
+    fallback_target_ms: i64,
+) {
+    if segments.is_empty() {
+        return;
+    }
+
+    let (formats_snap, duration_seconds) = {
+        let net = inner.net.lock().expect("sabr net lock");
+        (net.formats.clone(), net.duration_seconds)
+    };
+
+    let mut tracks_guard = inner.tracks.write().await;
+    let mut prog_guard = progress.write().expect("stream progress lock");
+
+    for seg in segments {
+        let seg_key = resolve_segment_key(
+            &seg.header,
+            default_itag,
+            default_target_key,
+            companion_key,
+        );
+        let is_init = seg.header.is_init_seg == Some(true);
+        if !is_init {
+            if let Some(s_range) = seg.header.start_range.filter(|&r| r >= 0) {
+                let s_byte = s_range as u64;
+                let len = seg.data.len() as u64;
+                let e_byte = s_byte.saturating_add(len);
+                let s_ms = seg.header.effective_start_ms().unwrap_or(fallback_target_ms);
+                let d_ms = seg
+                    .header
+                    .effective_duration_ms()
+                    .unwrap_or(5_000)
+                    .max(1);
+                let tp = prog_guard.tracks.entry(seg_key.clone()).or_default();
+                if tp.min_seg_start.is_none_or(|(b, _, _, _)| s_byte < b) {
+                    tp.min_seg_start = Some((s_byte, s_ms, d_ms, len));
+                }
+                if tp.max_seg_end.is_none_or(|(b, _, _, _)| e_byte > b) {
+                    tp.max_seg_end = Some((e_byte, s_ms + d_ms, d_ms, len));
+                }
+                tp.segments_ingested += 1;
+            }
+        } else {
+            let tp = prog_guard.tracks.entry(seg_key.clone()).or_default();
+            tp.segments_ingested += 1;
+        }
+        prog_guard.total_segments += 1;
+
+        let track = tracks_guard.entry(seg_key.clone()).or_default();
+        track.insert_segment(seg);
+        if is_init {
+            if let Some(fmt) = formats_snap
+                .iter()
+                .find(|f| f.track_cache_key() == seg_key)
+                .or_else(|| formats_snap.iter().find(|f| f.itag == seg_key.0))
+            {
+                track.ensure_segment_index(fmt, duration_seconds);
+            }
+        }
     }
 }
 
@@ -1341,6 +2208,53 @@ mod tests {
     use super::*;
     use crate::ump::{encode_parts, write_varint, UmpPart};
 
+    #[allow(clippy::too_many_arguments)]
+    fn make_ump_segment(
+        hid: u32,
+        itag: i32,
+        start_range: i64,
+        is_init: bool,
+        seq: i64,
+        start_ms: i64,
+        dur_ms: i64,
+        payload: &[u8],
+    ) -> Bytes {
+        let hdr = MediaHeader {
+            header_id: Some(hid),
+            video_id: Some("vid12345678".into()),
+            itag: Some(itag),
+            lmt: None,
+            xtags: None,
+            start_range: Some(start_range),
+            is_init_seg: Some(is_init),
+            sequence_number: Some(seq),
+            start_ms: Some(start_ms),
+            duration_ms: Some(dur_ms),
+            format_id: None,
+            content_length: Some(payload.len() as i64),
+            time_range: None,
+        };
+        let mut media = BytesMut::new();
+        write_varint(hid, &mut media);
+        media.extend_from_slice(payload);
+        let mut end = BytesMut::new();
+        write_varint(hid, &mut end);
+        encode_parts(&[
+            UmpPart {
+                part_type: UmpPartId::MediaHeader as u32,
+                data: Bytes::from(hdr.encode_to_vec()),
+            },
+            UmpPart {
+                part_type: UmpPartId::Media as u32,
+                data: media.freeze(),
+            },
+            UmpPart {
+                part_type: UmpPartId::MediaEnd as u32,
+                data: end.freeze(),
+            },
+        ])
+    }
+
     #[test]
     fn assembles_sabr_ump_media_and_control_parts() {
         let mh = MediaHeader {
@@ -1460,6 +2374,23 @@ mod tests {
         }
     }
 
+    fn sample_audio_format(itag: u32, bitrate: u64) -> StreamFormat {
+        StreamFormat {
+            itag,
+            url: String::new(),
+            mime_type: "audio/webm; codecs=\"opus\"".into(),
+            bitrate: Some(bitrate),
+            has_video: false,
+            has_audio: true,
+            init_range: Some((0, 50)),
+            index_range: Some((51, 100)),
+            last_modified: Some(1_700_000_000),
+            xtags: None,
+            content_length: Some(2_000_000),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn builds_4k_scaled_viewport_and_bytes_per_sec_bandwidth_hints() {
         let fmt_4k = sample_video_format(315, 3840, 2160, 92_756_719);
@@ -1472,8 +2403,8 @@ mod tests {
             formats: vec![fmt_4k.clone()],
         });
 
-        let net = state.net.try_lock().expect("net lock");
-        let req = net.build_request(&fmt_4k, 10_000, false, Vec::new());
+        let net = state.inner.net.lock().expect("net lock");
+        let req = net.build_request(&fmt_4k, 10_000, false, Vec::new(), Vec::new());
         let abr = req.client_abr_state.expect("abr state");
         assert_eq!(abr.client_viewport_width, Some(3840));
         assert_eq!(abr.client_viewport_height, Some(2160));
@@ -1558,7 +2489,7 @@ mod tests {
             formats: vec![fmt.clone()],
         });
 
-        let mut net = state.net.try_lock().expect("net lock");
+        let mut net = state.inner.net.lock().expect("net lock");
         net.apply_context_updates(vec![
             SabrContextUpdate {
                 r#type: Some(1),
@@ -1576,7 +2507,7 @@ mod tests {
             },
         ]);
 
-        let req1 = net.build_request(&fmt, 0, true, Vec::new());
+        let req1 = net.build_request(&fmt, 0, false, Vec::new(), Vec::new());
         let sc1 = req1.streamer_context.expect("sc1");
         assert_eq!(sc1.sabr_contexts.len(), 1);
         assert_eq!(sc1.sabr_contexts[0].r#type, Some(1));
@@ -1587,7 +2518,7 @@ mod tests {
             stop_policy: vec![1],
             discard_policy: vec![],
         }]);
-        let req2 = net.build_request(&fmt, 0, true, Vec::new());
+        let req2 = net.build_request(&fmt, 0, false, Vec::new(), Vec::new());
         let sc2 = req2.streamer_context.expect("sc2");
         assert_eq!(sc2.sabr_contexts.len(), 1);
         assert_eq!(sc2.sabr_contexts[0].r#type, Some(2));
@@ -1607,6 +2538,7 @@ mod tests {
         });
 
         state
+            .inner
             .tracks
             .write()
             .await
@@ -1631,8 +2563,8 @@ mod tests {
                 data: Bytes::from_static(b"hello"),
             });
 
-        // Hold the network lock to simulate an in-flight 4K download.
-        let _in_flight_guard = state.net.lock().await;
+        // Hold the fetch gate to simulate an in-flight 4K download.
+        let _in_flight_guard = state.inner.fetch_gate.lock().await;
         let http = reqwest::Client::new();
         let slice = state
             .fetch_byte_range(&http, &fmt, Some((0, Some(4))), "OpenTube", None)
@@ -1642,66 +2574,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn returns_promptly_once_requested_range_is_satisfied_on_slow_stream() {
+    async fn returns_immediately_and_drains_follow_on_segments_and_cookie_in_background() {
+        use std::sync::atomic::AtomicUsize;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let init_hdr = MediaHeader {
-            header_id: Some(1),
+        let seg1 = make_ump_segment(1, 401, 201, false, 1, 0, 5_000, b"SEG1_DATA!");
+        let seg2 = make_ump_segment(2, 401, 211, false, 2, 5_000, 5_000, b"SEG2_DATA!");
+        let policy = NextRequestPolicy {
+            target_audio_readahead_ms: Some(10_000),
+            target_video_readahead_ms: Some(10_000),
+            backoff_time_ms: None,
+            playback_cookie: Some(b"bg-cookie-ok".to_vec()),
             video_id: Some("vid12345678".into()),
-            itag: Some(401),
-            lmt: None,
-            xtags: None,
-            start_range: Some(0),
-            is_init_seg: Some(true),
-            sequence_number: Some(0),
-            start_ms: Some(0),
-            duration_ms: Some(0),
-            format_id: None,
-            content_length: Some(10),
-            time_range: None,
         };
-        let mut init_media = BytesMut::new();
-        write_varint(1, &mut init_media);
-        init_media.extend_from_slice(b"0123456789");
-        let mut init_end = BytesMut::new();
-        write_varint(1, &mut init_end);
-
-        let first_chunk = encode_parts(&[
-            UmpPart {
-                part_type: UmpPartId::MediaHeader as u32,
-                data: Bytes::from(init_hdr.encode_to_vec()),
-            },
-            UmpPart {
-                part_type: UmpPartId::Media as u32,
-                data: init_media.freeze(),
-            },
-            UmpPart {
-                part_type: UmpPartId::MediaEnd as u32,
-                data: init_end.freeze(),
-            },
-        ]);
+        let trailer = encode_parts(&[UmpPart {
+            part_type: UmpPartId::NextRequestPolicy as u32,
+            data: Bytes::from(policy.encode_to_vec()),
+        }]);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
         let server = tokio::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
+                req_counter.fetch_add(1, Ordering::SeqCst);
                 let mut req_buf = [0u8; 4096];
                 let _ = sock.read(&mut req_buf).await;
                 let header = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
-                    first_chunk.len()
+                    seg1.len()
                 );
                 let _ = sock.write_all(header.as_bytes()).await;
-                let _ = sock.write_all(&first_chunk).await;
+                let _ = sock.write_all(&seg1).await;
                 let _ = sock.write_all(b"\r\n").await;
                 let _ = sock.flush().await;
-                // Simulate a slow/stalled follow-on cluster that would otherwise time out Shaka.
-                tokio::time::sleep(Duration::from_secs(30)).await;
+
+                // Delay seg2 + NextRequestPolicy to prove seg1 returns with 0ms grace stall
+                // while seg2 & cookie still drain cleanly in the background.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let mut rest = BytesMut::new();
+                rest.extend_from_slice(&seg2);
+                rest.extend_from_slice(&trailer);
+                let chunk2 = format!("{:x}\r\n", rest.len());
+                let _ = sock.write_all(chunk2.as_bytes()).await;
+                let _ = sock.write_all(&rest).await;
+                let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                let _ = sock.flush().await;
             }
         });
 
-        let fmt = sample_video_format(401, 3840, 2158, 12_000_000);
+        let fmt = sample_video_format(401, 3840, 2160, 12_000_000);
         let state = SabrSessionState::new(SabrSessionConfig {
             server_abr_streaming_url: format!("http://{addr}/sabr"),
             ustreamer_config: None,
@@ -1713,16 +2638,240 @@ mod tests {
 
         let http = reqwest::Client::new();
         let t0 = Instant::now();
-        let slice = state
-            .fetch_byte_range(&http, &fmt, Some((0, Some(9))), "OpenTube", None)
+        let slice1 = state
+            .fetch_byte_range(&http, &fmt, Some((201, Some(210))), "OpenTube", None)
             .await
-            .expect("should return early once init range is satisfied");
-        let elapsed = t0.elapsed();
-        assert_eq!(slice.bytes.as_ref(), b"0123456789");
+            .expect("seg1");
+        assert_eq!(slice1.bytes.as_ref(), b"SEG1_DATA!");
         assert!(
-            elapsed < Duration::from_secs(4),
-            "expected early return within grace window, took {elapsed:?}"
+            t0.elapsed() < Duration::from_millis(100),
+            "seg1 must return immediately without blocking on seg2, took {:?}",
+            t0.elapsed()
         );
+
+        // Immediately request seg2: should coalesce onto the SAME background drain (1 HTTP POST total!).
+        let slice2 = state
+            .fetch_byte_range(&http, &fmt, Some((211, Some(220))), "OpenTube", None)
+            .await
+            .expect("seg2");
+        assert_eq!(slice2.bytes.as_ref(), b"SEG2_DATA!");
+        assert_eq!(requests_seen.load(Ordering::SeqCst), 1);
+
+        // Wait briefly for the trailer to finish draining and verify playback_cookie was preserved.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cookie = state
+            .inner
+            .net
+            .lock()
+            .expect("net lock")
+            .playback_cookie
+            .clone();
+        assert_eq!(cookie.as_deref(), Some(b"bg-cookie-ok".as_slice()));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn seek_preempts_stale_background_stream_and_uses_exact_sidx_timestamp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Build an fMP4 header with a VBR `sidx`:
+        //   seg 1: 0..5s -> 1_000_000 bytes
+        //   seg 2: 5..10s -> 20_000_000 bytes
+        //   seg 3: 10..15s -> 2_000_000 bytes (starts at byte `idx_end + 1 + 21_000_000`)
+        let mut init_hdr = vec![0u8; 100];
+        let idx_start = init_hdr.len();
+        let refs = [(1_000_000u32, 450_000u32), (20_000_000, 450_000), (2_000_000, 450_000)];
+        let box_size = 8 + 4 + 4 + 4 + 4 + 4 + 4 + refs.len() * 12;
+        init_hdr.extend_from_slice(&(box_size as u32).to_be_bytes());
+        init_hdr.extend_from_slice(b"sidx");
+        init_hdr.extend_from_slice(&[0, 0, 0, 0]);
+        init_hdr.extend_from_slice(&1u32.to_be_bytes());
+        init_hdr.extend_from_slice(&90_000u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u16.to_be_bytes());
+        init_hdr.extend_from_slice(&(refs.len() as u16).to_be_bytes());
+        for (sz, dur) in refs {
+            init_hdr.extend_from_slice(&sz.to_be_bytes());
+            init_hdr.extend_from_slice(&dur.to_be_bytes());
+            init_hdr.extend_from_slice(&0x9000_0000u32.to_be_bytes());
+        }
+        let idx_end = (init_hdr.len() - 1) as u64;
+        let seg1_start = idx_end + 1;
+        let seg3_start = seg1_start + 21_000_000;
+
+        let seg1_ump = make_ump_segment(1, 401, seg1_start as i64, false, 1, 0, 5_000, b"FIRST_SEG!");
+        let seg3_ump = make_ump_segment(2, 401, seg3_start as i64, false, 3, 10_000, 5_000, b"SEEK_HIT!!");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let seen_seek_ms = Arc::new(StdMutex::new(None::<i64>));
+        let seen_seek_ms_srv = Arc::clone(&seen_seek_ms);
+
+        let server = tokio::spawn(async move {
+            // Request 1: sends seg1 then stalls indefinitely (simulating slow follow-on download).
+            if let Ok((mut sock1, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock1.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                    seg1_ump.len()
+                );
+                let _ = sock1.write_all(hdr.as_bytes()).await;
+                let _ = sock1.write_all(&seg1_ump).await;
+                let _ = sock1.write_all(b"\r\n").await;
+                let _ = sock1.flush().await;
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(sock1);
+                });
+            }
+
+            // Request 2: seek request — verify exact `player_time_ms == 10_000` from sidx!
+            if let Ok((mut sock2, _)) = listener.accept().await {
+                let mut raw = vec![0u8; 8192];
+                let n = sock2.read(&mut raw).await.unwrap_or(0);
+                if let Some(body_pos) = raw[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body = &raw[body_pos + 4..n];
+                    if let Ok(req) = VideoPlaybackAbrRequest::decode(body) {
+                        let ms = req.client_abr_state.and_then(|s| s.player_time_ms);
+                        *seen_seek_ms_srv.lock().expect("ms") = ms;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                    seg3_ump.len()
+                );
+                let _ = sock2.write_all(resp.as_bytes()).await;
+                let _ = sock2.write_all(&seg3_ump).await;
+                let _ = sock2.flush().await;
+            }
+        });
+
+        let mut fmt = sample_video_format(401, 3840, 2160, 12_000_000);
+        fmt.mime_type = "video/mp4; codecs=\"av01.0.12M.08\"".into();
+        fmt.init_range = Some((0, (idx_start - 1) as u64));
+        fmt.index_range = Some((idx_start as u64, idx_end));
+        fmt.content_length = Some(seg1_start + 23_000_000);
+
+        let state = SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 15,
+            formats: vec![fmt.clone()],
+        });
+
+        // Pre-seed the cached init+sidx segment as Shaka would have fetched on startup.
+        state
+            .inner
+            .tracks
+            .write()
+            .await
+            .entry(fmt.track_cache_key())
+            .or_default()
+            .insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(0),
+                    video_id: None,
+                    itag: Some(401),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(0),
+                    is_init_seg: Some(true),
+                    sequence_number: Some(0),
+                    start_ms: Some(0),
+                    duration_ms: Some(0),
+                    format_id: None,
+                    content_length: Some(init_hdr.len() as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(init_hdr),
+            });
+
+        let http = reqwest::Client::new();
+        // Start playback at seg1 (leaves stalled stream draining in background).
+        let s1 = state
+            .fetch_byte_range(&http, &fmt, Some((seg1_start, Some(seg1_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg1");
+        assert_eq!(s1.bytes.as_ref(), b"FIRST_SEG!");
+
+        // Immediately seek to seg3: must preempt stalled stream AND send exact sidx time 10_000ms.
+        let t_seek = Instant::now();
+        let s3 = state
+            .fetch_byte_range(&http, &fmt, Some((seg3_start, Some(seg3_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg3 seek");
+        assert_eq!(s3.bytes.as_ref(), b"SEEK_HIT!!");
+        assert!(
+            t_seek.elapsed() < Duration::from_secs(2),
+            "seek must preempt stalled stream immediately, took {:?}",
+            t_seek.elapsed()
+        );
+        assert_eq!(*seen_seek_ms.lock().expect("ms"), Some(10_000));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn video_fetch_co_fetches_audio_in_single_sabr_request() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let audio_ump = make_ump_segment(1, 251, 101, false, 1, 0, 5_000, b"AUDIO_SEG!");
+        let video_ump = make_ump_segment(2, 315, 201, false, 1, 0, 5_000, b"VIDEO_SEG!");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = sock.read(&mut req_buf).await;
+                let mut body = BytesMut::new();
+                body.extend_from_slice(&audio_ump);
+                body.extend_from_slice(&video_ump);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let vfmt = sample_video_format(315, 3840, 2160, 25_000_000);
+        let afmt = sample_audio_format(251, 160_000);
+        let state = Arc::new(SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 120,
+            formats: vec![vfmt.clone(), afmt.clone()],
+        }));
+
+        let http = reqwest::Client::new();
+        let v_slice = state
+            .fetch_byte_range(&http, &vfmt, Some((201, Some(210))), "OpenTube", None)
+            .await
+            .expect("video");
+        assert_eq!(v_slice.bytes.as_ref(), b"VIDEO_SEG!");
+
+        // Audio must already be cached from the same SABR response -> ZERO second HTTP POST!
+        let a_slice = state
+            .fetch_byte_range(&http, &afmt, Some((101, Some(110))), "OpenTube", None)
+            .await
+            .expect("audio");
+        assert_eq!(a_slice.bytes.as_ref(), b"AUDIO_SEG!");
+        assert_eq!(requests_seen.load(Ordering::SeqCst), 1);
         server.abort();
     }
 }

@@ -346,6 +346,10 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
       </div>
     </div>
     <div id="player-captions" class="player-captions hidden" aria-live="polite"></div>
+    <div id="player-buffering-overlay" class="player-buffering-overlay hidden" role="status" aria-live="polite">
+      <div class="player-buffering-spinner" aria-hidden="true"></div>
+      <span id="player-buffering-label" class="player-buffering-label hidden"></span>
+    </div>
     <div id="player-hud" class="player-hud"></div>
     <div id="sabr-backoff-pill" class="sabr-backoff-pill hidden" role="status" aria-live="polite"></div>
     <div id="player-controls" class="player-controls">
@@ -1264,6 +1268,9 @@ pub async fn toggle_youtube_fallback(store: &AppStore, enable: bool, start_secon
         if let Some(ctrl) = dom::by_id("player-controls") {
             let _ = ctrl.class_list().add_1("hidden");
         }
+        if let Some(ov) = dom::by_id("player-buffering-overlay") {
+            let _ = ov.class_list().add_1("hidden");
+        }
         close_player_settings_menu();
         let r = stage.get_bounding_client_rect();
         match tauri_ipc::open_youtube_fallback(
@@ -1419,10 +1426,13 @@ fn wire_player_controls(
         })
     };
 
-    // Helper: sync play button, time label, played bar/thumb, buffered bar, and volume
+    let last_buffered_sig: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+
+    // Helper: sync play button, time label, played bar/thumb, buffered ranges, and volume
     let sync_ui = {
         let vid = video_el.clone();
         let drag = is_dragging.clone();
+        let last_buf_sig = last_buffered_sig.clone();
         Rc::new(move || {
             let dur = effective_duration(&vid, fallback_len);
             let cur = vid.current_time().max(0.0);
@@ -1465,22 +1475,164 @@ fn wire_player_controls(
             }
 
             if dur > 0.0 {
-                if let Some(buf_el) = dom::by_id_html("seek-buffered") {
+                if let Some(buf_el) = dom::by_id("seek-buffered") {
                     let ranges = vid.buffered();
-                    let mut buf_end = 0.0f64;
+                    let mut html = String::new();
                     for i in 0..ranges.length() {
                         if let (Ok(s), Ok(e)) = (ranges.start(i), ranges.end(i)) {
-                            if s <= cur + 1.0 && e > buf_end {
-                                buf_end = e;
+                            if e > s {
+                                let left = ((s / dur) * 100.0).clamp(0.0, 100.0);
+                                let right = ((e / dur) * 100.0).clamp(left, 100.0);
+                                let width = (right - left).max(0.15);
+                                html.push_str(&format!(
+                                    "<div class=\"seek-buffered-range\" style=\"left:{left:.2}%;width:{width:.2}%\"></div>"
+                                ));
                             }
                         }
                     }
-                    let bpct = ((buf_end / dur) * 100.0).clamp(0.0, 100.0);
-                    let _ = buf_el.style().set_property("width", &format!("{bpct:.3}%"));
+                    if *last_buf_sig.borrow() != html {
+                        buf_el.set_inner_html(&html);
+                        *last_buf_sig.borrow_mut() = html;
+                    }
                 }
             }
         })
     };
+
+    // Debounced buffering overlay (200ms before spinner, 1.2s before quality label) so instant
+    // local-cache seeks never flicker while slow/4K seeks give crisp feedback.
+    let buf_show_timer: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let buf_label_timer: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    let is_buffering: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+
+    let clear_buffering_timers = {
+        let st_t = buf_show_timer.clone();
+        let lb_t = buf_label_timer.clone();
+        Rc::new(move || {
+            if let Some(id) = st_t.take() {
+                dom::window().clear_timeout_with_handle(id);
+            }
+            if let Some(id) = lb_t.take() {
+                dom::window().clear_timeout_with_handle(id);
+            }
+        })
+    };
+
+    let set_buffering_ui = {
+        let flag = is_buffering.clone();
+        let st_t = buf_show_timer.clone();
+        let lb_t = buf_label_timer.clone();
+        let clear_t = clear_buffering_timers.clone();
+        Rc::new(move |active: bool, is_seeking: bool| {
+            if !active {
+                flag.set(false);
+                clear_t();
+                if let Some(ov) = dom::by_id("player-buffering-overlay") {
+                    let _ = ov.class_list().add_1("hidden");
+                }
+                if let Some(lbl) = dom::by_id("player-buffering-label") {
+                    let _ = lbl.class_list().add_1("hidden");
+                    lbl.set_text_content(Some(""));
+                }
+                return;
+            }
+            if flag.get() {
+                return;
+            }
+            flag.set(true);
+            clear_t();
+
+            let flag_s = flag.clone();
+            let st_t_c = st_t.clone();
+            let show_cb = Closure::<dyn FnMut()>::once(move || {
+                st_t_c.set(None);
+                if flag_s.get() {
+                    if let Some(ov) = dom::by_id("player-buffering-overlay") {
+                        let _ = ov.class_list().remove_1("hidden");
+                    }
+                }
+            });
+            if let Ok(id) = dom::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+                show_cb.as_ref().unchecked_ref(),
+                200,
+            ) {
+                st_t.set(Some(id));
+            }
+            show_cb.forget();
+
+            let flag_l = flag.clone();
+            let lb_t_c = lb_t.clone();
+            let label_cb = Closure::<dyn FnMut()>::once(move || {
+                lb_t_c.set(None);
+                if flag_l.get() {
+                    if let Some(lbl) = dom::by_id("player-buffering-label") {
+                        let (res_disp, _) = current_resolution_display();
+                        let verb = if is_seeking { "Seeking" } else { "Buffering" };
+                        let text = if res_disp.is_empty() || res_disp == "Auto" {
+                            format!("{verb}…")
+                        } else {
+                            format!("{verb} {res_disp}…")
+                        };
+                        lbl.set_text_content(Some(&text));
+                        let _ = lbl.class_list().remove_1("hidden");
+                    }
+                }
+            });
+            if let Ok(id) = dom::window().set_timeout_with_callback_and_timeout_and_arguments_0(
+                label_cb.as_ref().unchecked_ref(),
+                1200,
+            ) {
+                lb_t.set(Some(id));
+            }
+            label_cb.forget();
+        })
+    };
+
+    {
+        let sb = set_buffering_ui.clone();
+        let vid_b = video_el.clone();
+        dom::on_event(video_el, "ot-buffering", move |ev| {
+            let active = js_sys::Reflect::get(&ev, &wasm_bindgen::JsValue::from_str("detail"))
+                .ok()
+                .and_then(|d| {
+                    js_sys::Reflect::get(&d, &wasm_bindgen::JsValue::from_str("buffering")).ok()
+                })
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            sb(active, vid_b.seeking());
+        });
+    }
+    {
+        let sb = set_buffering_ui.clone();
+        let vid_b = video_el.clone();
+        dom::on_event(video_el, "waiting", move |_| {
+            if !vid_b.paused() || vid_b.seeking() {
+                sb(true, vid_b.seeking());
+            }
+        });
+    }
+    {
+        let sb = set_buffering_ui.clone();
+        let vid_b = video_el.clone();
+        dom::on_event(video_el, "seeking", move |_| {
+            if vid_b.ready_state() < 3 {
+                sb(true, true);
+            }
+        });
+    }
+    for ev_name in ["playing", "canplay", "canplaythrough", "seeked", "ended", "error"] {
+        let sb = set_buffering_ui.clone();
+        dom::on_event(video_el, ev_name, move |_| sb(false, false));
+    }
+    {
+        let sb = set_buffering_ui.clone();
+        let vid_b = video_el.clone();
+        dom::on_event(video_el, "pause", move |_| {
+            if !vid_b.seeking() {
+                sb(false, false);
+            }
+        });
+    }
 
     // Initial sync
     sync_ui();
