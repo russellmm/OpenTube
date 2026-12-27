@@ -12,6 +12,13 @@
   let fallbackScrollEl = null;
   let fallbackScrollHandler = null;
 
+  // Live video rotation state (0, 90, 180, 270 deg) + responsive contain-fit observer
+  let activeRotationDeg = 0;
+  let rotationVideoEl = null;
+  let rotationStageEl = null;
+  let rotationObserver = null;
+  let rotationMetaHandler = null;
+
   // In-memory caption cache and active renderer state
   const captionCache = new Map();
   let activeCaptionUrl = "";
@@ -154,7 +161,76 @@
     return cues;
   }
 
+  function normalizeRotationDeg(deg) {
+    const n = Math.round(Number(deg) || 0);
+    const snapped = Math.round(n / 90) * 90;
+    return ((snapped % 360) + 360) % 360;
+  }
+
+  function applyVideoRotationTransform() {
+    if (!rotationVideoEl) return;
+    const deg = activeRotationDeg;
+    if (deg === 0) {
+      rotationVideoEl.style.transform = "";
+      return;
+    }
+    if (deg === 180) {
+      rotationVideoEl.style.transform = "rotate(180deg)";
+      return;
+    }
+    // For 90° / 270°, compute exact contain-fit scale so the rotated frame fills the stage
+    // cleanly with zero clipping across normal, theater, fullscreen, and portrait displays.
+    const stageRect = (rotationStageEl || rotationVideoEl).getBoundingClientRect();
+    const sw = Math.max(1, stageRect.width);
+    const sh = Math.max(1, stageRect.height);
+    const vw = rotationVideoEl.videoWidth || sw;
+    const vh = rotationVideoEl.videoHeight || sh;
+    const baseFit = Math.min(sw / vw, sh / vh);
+    const rw = vw * baseFit;
+    const rh = vh * baseFit;
+    const scale = Math.min(sw / Math.max(1, rh), sh / Math.max(1, rw));
+    rotationVideoEl.style.transform = `rotate(${deg}deg) scale(${scale.toFixed(6)})`;
+  }
+
+  function detachRotationObserver() {
+    if (rotationObserver) {
+      rotationObserver.disconnect();
+      rotationObserver = null;
+    }
+    if (rotationVideoEl && rotationMetaHandler) {
+      rotationVideoEl.removeEventListener("loadedmetadata", rotationMetaHandler);
+      rotationVideoEl.removeEventListener("resize", rotationMetaHandler);
+    }
+    rotationMetaHandler = null;
+    rotationVideoEl = null;
+    rotationStageEl = null;
+  }
+
+  function setVideoRotation(videoEl, stageEl, deg) {
+    activeRotationDeg = normalizeRotationDeg(deg);
+    if (!videoEl) {
+      detachRotationObserver();
+      return activeRotationDeg;
+    }
+    if (rotationVideoEl !== videoEl || rotationStageEl !== stageEl) {
+      detachRotationObserver();
+      rotationVideoEl = videoEl;
+      rotationStageEl = stageEl || videoEl.parentElement;
+      rotationMetaHandler = () => applyVideoRotationTransform();
+      videoEl.addEventListener("loadedmetadata", rotationMetaHandler);
+      videoEl.addEventListener("resize", rotationMetaHandler);
+      if (rotationStageEl && typeof ResizeObserver === "function") {
+        rotationObserver = new ResizeObserver(() => applyVideoRotationTransform());
+        rotationObserver.observe(rotationStageEl);
+      }
+    }
+    applyVideoRotationTransform();
+    return activeRotationDeg;
+  }
+
   async function destroyPlayer() {
+    detachRotationObserver();
+    activeRotationDeg = 0;
     if (activeVideoEl) {
       activeVideoEl.dispatchEvent(
         new CustomEvent("ot-buffering", { detail: { buffering: false } })
@@ -464,11 +540,21 @@
     if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
       return { ok: false, error: "Video frame is not ready yet." };
     }
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    const deg = rotationVideoEl === videoEl ? activeRotationDeg : 0;
+    const quarterTurn = deg === 90 || deg === 270;
     const canvas = document.createElement("canvas");
-    canvas.width = videoEl.videoWidth;
-    canvas.height = videoEl.videoHeight;
+    canvas.width = quarterTurn ? vh : vw;
+    canvas.height = quarterTurn ? vw : vh;
     const ctx = canvas.getContext("2d");
-    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    if (deg !== 0) {
+      ctx.translate(canvas.width / 2, canvas.height / 2);
+      ctx.rotate((deg * Math.PI) / 180);
+      ctx.drawImage(videoEl, -vw / 2, -vh / 2, vw, vh);
+    } else {
+      ctx.drawImage(videoEl, 0, 0, vw, vh);
+    }
 
     const fmt = (format || "png").toLowerCase();
     const mime =
@@ -580,6 +666,7 @@
     selectDashAudioTrack,
     getActiveDashHeight,
     setCaptionTrack,
+    setVideoRotation,
     captureScreenshot,
     observeFallbackBounds,
     stopFallbackObserver,

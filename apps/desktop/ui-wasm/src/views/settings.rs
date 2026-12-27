@@ -1542,13 +1542,14 @@ fn render_about_panel() -> String {
     format!(
         r#"<section class="card">
   <h2>About OpenTube</h2>
-  <p><strong>OpenTube v{ver}</strong> — Clean-room Rust desktop YouTube client built with Tauri v2, pure-Rust workspace crates, SQLite WAL storage, and a Rust WebAssembly (<code>ot-ui-wasm</code>) frontend.</p>
+  <p><strong>OpenTube v{ver}</strong> <span class="video-meta">(Built {built})</span> — Clean-room Rust desktop YouTube client built with Tauri v2, pure-Rust workspace crates, SQLite WAL storage, and a Rust WebAssembly (<code>ot-ui-wasm</code>) frontend.</p>
   <p class="video-meta">Dual-licensed under MIT OR Apache-2.0. Vendored Shaka Player is licensed under Apache-2.0.</p>
   <div class="btn-row">
     <button type="button" id="btn-about-shortcuts" class="btn">Keyboard Shortcuts (?)</button>
   </div>
 </section>"#,
-        ver = env!("CARGO_PKG_VERSION")
+        ver = env!("CARGO_PKG_VERSION"),
+        built = env!("OPENTUBE_BUILD_TIMESTAMP"),
     )
 }
 

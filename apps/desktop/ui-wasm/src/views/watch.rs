@@ -377,6 +377,12 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
           <span id="ctrl-time" class="ctrl-time">0:00 / {total_dur_str}</span>
         </div>
         <div class="controls-right">
+          <button type="button" id="ctrl-rotate-left" class="ctrl-btn ctrl-rotate-btn" title="Rotate Left 90° (Shift+R)" aria-label="Rotate video left 90 degrees">
+            <svg class="ctrl-rotate-icon" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M7.11 8.53 5.7 7.11C4.8 8.27 4.24 9.61 4.07 11h2.02c.14-.87.49-1.72 1.02-2.47zM6.09 13H4.07c.17 1.39.72 2.73 1.62 3.89l1.41-1.42c-.52-.75-.87-1.59-1.01-2.47zm1.01 5.32c1.16.9 2.51 1.44 3.9 1.61V17.9c-.87-.15-1.71-.49-2.46-1.03L7.1 18.32zM13 4.07V1L8.45 5.55 13 10V6.09c2.84.48 5 2.94 5 5.91s-2.16 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93s-3.05-7.44-7-7.93z"/></svg>
+          </button>
+          <button type="button" id="ctrl-rotate-right" class="ctrl-btn ctrl-rotate-btn" title="Rotate Right 90° (R)" aria-label="Rotate video right 90 degrees">
+            <svg class="ctrl-rotate-icon" viewBox="0 0 24 24" width="17" height="17" fill="currentColor" aria-hidden="true"><path d="M15.55 5.55 11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11c-.17-1.39-.72-2.73-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02c1.39-.17 2.74-.71 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42 1.42 1.41c.9-1.16 1.45-2.5 1.62-3.89h-2.02c-.14.87-.48 1.72-1.02 2.48z"/></svg>
+          </button>
           <button type="button" id="ctrl-settings" class="ctrl-btn ctrl-settings-btn" title="Settings" aria-label="Player settings" aria-haspopup="menu" aria-expanded="false">
             <svg class="ctrl-gear-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48-.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12.61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"/></svg>
             <span id="ctrl-settings-badge" class="ctrl-quality-badge hidden"></span>
@@ -418,6 +424,8 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
       <label>Captions: <select id="sel-captions">{caption_options}</select></label>
       {audio_track_control}
       <div class="toolbar-toggles">
+        <button type="button" id="btn-rotate-left" class="btn" title="Rotate Left 90° (Shift+R)" aria-label="Rotate video left 90 degrees">↶</button>
+        <button type="button" id="btn-rotate-right" class="btn" title="Rotate Right 90° (R)" aria-label="Rotate video right 90 degrees">↷</button>
         <button type="button" id="btn-audio-only" class="btn{ao_cls}" title="Switch between video+audio and audio-only">🎧 Audio</button>
         <button type="button" id="btn-theater" class="btn{th_cls}" title="Toggle Theater Mode (T)">▭ Theater</button>
         <button type="button" id="btn-pip" class="btn">PiP</button>
@@ -668,6 +676,14 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     }
 
     // Toolbar controls
+    dom::on_click_id("btn-rotate-left", |_| {
+        rotate_video_by(-90, true);
+    });
+
+    dom::on_click_id("btn-rotate-right", |_| {
+        rotate_video_by(90, true);
+    });
+
     dom::on_change_id("sel-format", |_| {
         if let Some(sel) = dom::by_id_select("sel-format") {
             apply_format_selection(&sel.value(), false);
@@ -1102,6 +1118,7 @@ async fn mount_selected_stream(
             if settings.autoplay_videos {
                 let _ = video_el.play();
             }
+            reapply_saved_video_rotation(&watch.details.video_id);
             sync_player_settings_ui();
             apply_selected_caption(&video_el);
             return;
@@ -1169,6 +1186,7 @@ async fn mount_selected_stream(
             if settings.autoplay_videos {
                 let _ = video_el.play();
             }
+            reapply_saved_video_rotation(&watch.details.video_id);
             return;
         }
     }
@@ -1225,6 +1243,7 @@ async fn mount_selected_stream(
             let _ = video_el.play();
         }
     }
+    reapply_saved_video_rotation(&watch.details.video_id);
     sync_player_settings_ui();
     apply_selected_caption(&video_el);
 }
@@ -1722,6 +1741,19 @@ fn wire_player_controls(
             sh_out();
         });
     }
+
+    // Rotate Left / Rotate Right overlay buttons
+    let sh_rl = schedule_hide.clone();
+    dom::on_click_id("ctrl-rotate-left", move |_| {
+        rotate_video_by(-90, true);
+        sh_rl();
+    });
+
+    let sh_rr = schedule_hide.clone();
+    dom::on_click_id("ctrl-rotate-right", move |_| {
+        rotate_video_by(90, true);
+        sh_rr();
+    });
 
     // FreeTube-style overlay settings gear button & menu
     let sh_gear = schedule_hide.clone();
@@ -2408,6 +2440,7 @@ enum SettingsMenuPage {
     AudioTrack,
     Speed,
     Resolution,
+    Rotation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2430,6 +2463,7 @@ struct WatchOverrides {
     theater_mode: Option<bool>,
     volume: Option<f64>,
     muted: Option<bool>,
+    rotation_deg: Option<i32>,
 }
 
 thread_local! {
@@ -2502,6 +2536,10 @@ fn saved_manual_muted(video_id: &str) -> Option<bool> {
     read_override(video_id, |ov| ov.muted)
 }
 
+fn saved_manual_rotation(video_id: &str) -> Option<i32> {
+    read_override(video_id, |ov| ov.rotation_deg)
+}
+
 fn remember_manual_audio(track_id: &str) {
     if track_id.is_empty() {
         return;
@@ -2538,6 +2576,68 @@ fn remember_manual_volume(volume: f64, muted: bool) {
         }
         ov.muted = Some(muted);
     });
+}
+
+fn normalize_rotation_deg(deg: i32) -> i32 {
+    let snapped = ((deg as f64 / 90.0).round() as i32) * 90;
+    snapped.rem_euclid(360)
+}
+
+fn remember_manual_rotation(deg: i32) {
+    let norm = normalize_rotation_deg(deg);
+    with_active_overrides_mut(|ov| ov.rotation_deg = Some(norm));
+}
+
+fn current_rotation_deg() -> i32 {
+    let vid = ACTIVE_VIDEO_ID.with(|id| id.borrow().clone());
+    saved_manual_rotation(&vid).unwrap_or(0)
+}
+
+fn sync_rotation_buttons(deg: i32) {
+    let active = normalize_rotation_deg(deg) != 0;
+    for id in ["ctrl-rotate-left", "ctrl-rotate-right"] {
+        if let Some(btn) = dom::by_id(id) {
+            let _ = btn.class_list().toggle_with_force("ctrl-active", active);
+        }
+    }
+    for id in ["btn-rotate-left", "btn-rotate-right"] {
+        if let Some(btn) = dom::by_id(id) {
+            let _ = btn.class_list().toggle_with_force("btn-active", active);
+        }
+    }
+}
+
+fn reapply_saved_video_rotation(video_id: &str) {
+    let deg = saved_manual_rotation(video_id).unwrap_or(0);
+    if let (Some(v), Some(stage)) = (dom::by_id_video("video-player"), dom::by_id("player-stage")) {
+        let applied = tauri_ipc::bridge_set_video_rotation(&v, &stage, deg);
+        sync_rotation_buttons(applied);
+    }
+}
+
+pub fn apply_video_rotation(deg: i32, show_hud: bool) {
+    let norm = normalize_rotation_deg(deg);
+    remember_manual_rotation(norm);
+    if let (Some(v), Some(stage)) = (dom::by_id_video("video-player"), dom::by_id("player-stage")) {
+        let applied = tauri_ipc::bridge_set_video_rotation(&v, &stage, norm);
+        sync_rotation_buttons(applied);
+        if show_hud {
+            let msg = match applied {
+                0 => "↺ Rotation: 0°".to_string(),
+                90 => "↷ Rotated 90° Right".to_string(),
+                180 => "↻ Rotated 180°".to_string(),
+                270 => "↶ Rotated 90° Left".to_string(),
+                other => format!("↻ Rotation: {other}°"),
+            };
+            show_player_hud(&msg);
+        }
+    }
+    sync_player_settings_ui();
+}
+
+pub fn rotate_video_by(delta_deg: i32, show_hud: bool) {
+    let next = normalize_rotation_deg(current_rotation_deg() + delta_deg);
+    apply_video_rotation(next, show_hud);
 }
 
 fn read_caption_key_for_value(val: &str) -> Option<CaptionSelectionKey> {
@@ -2764,6 +2864,7 @@ const ICON_CAPTIONS: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="1
 const ICON_AUDIO_TRACK: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>"#;
 const ICON_SPEED: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M13.05 9.79 10 7.5v9l3.05-2.29L16 12l-2.95-2.21zM11 4.07V2.05c-2.01.2-3.84 1-5.32 2.21L7.1 5.69A7.94 7.94 0 0 1 11 4.07zM5.69 7.1 4.26 5.68A9.95 9.95 0 0 0 2.05 11h2.02c.18-1.46.76-2.79 1.62-3.9zM4.07 13H2.05c.2 2.01 1 3.84 2.21 5.32l1.43-1.43A7.94 7.94 0 0 1 4.07 13zm1.61 6.74A9.98 9.98 0 0 0 11 21.95v-2.02a7.94 7.94 0 0 1-3.9-1.62l-1.42 1.43zM22 12c0 5.16-3.92 9.42-8.95 9.95v-2.02C16.97 19.41 20 16.07 20 12s-3.03-7.41-6.95-7.93V2.05C18.08 2.58 22 6.84 22 12z"/></svg>"#;
 const ICON_RESOLUTION: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M3 17v2h6v-2H3zM3 5v2h10V5H3zm10 16v-2h8v-2h-8v-2h-2v6h2zM7 9v2H3v2h4v2h2V9H7zm14 4v-2H11v2h10zm-6-4h2V7h4V5h-4V3h-2v6z"/></svg>"#;
+const ICON_ROTATE: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M15.55 5.55 11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11c-.17-1.39-.72-2.73-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02c1.39-.17 2.74-.71 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42 1.42 1.41c.9-1.16 1.45-2.5 1.62-3.89h-2.02c-.14.87-.48 1.72-1.02 2.48z"/></svg>"#;
 const ICON_LOOP: &str = r#"<svg class="ps-icon" viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>"#;
 const ICON_CHEVRON_RIGHT: &str = r#"<svg class="ps-chevron" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M9.29 6.71a1 1 0 0 0 0 1.41L13.17 12l-3.88 3.88a1 1 0 1 0 1.41 1.41l4.59-4.59a1 1 0 0 0 0-1.41L10.7 6.7a1 1 0 0 0-1.41.01z"/></svg>"#;
 const ICON_CHEVRON_LEFT: &str = r#"<svg class="ps-back-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M14.71 6.71a1 1 0 0 0-1.41 0L8.71 11.3a1 1 0 0 0 0 1.41l4.59 4.59a1 1 0 1 0 1.41-1.41L10.83 12l3.88-3.88a1 1 0 0 0 0-1.41z"/></svg>"#;
@@ -2979,6 +3080,8 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
             } else {
                 "ps-value"
             };
+            let rot_deg = current_rotation_deg();
+            let rot_lbl = format!("{rot_deg}°");
 
             let audio_track_row = if let Some(aud_lbl) = current_audio_track_label() {
                 format!(
@@ -3007,6 +3110,10 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
     <span class="ps-row-left">{ICON_RESOLUTION}<span class="ps-label">Resolution</span></span>
     <span class="ps-row-right"><span class="ps-value">{res}{res_badge_html}</span>{ICON_CHEVRON_RIGHT}</span>
   </button>
+  <button type="button" class="ps-row" data-ps-nav="rotation" role="menuitem">
+    <span class="ps-row-left">{ICON_ROTATE}<span class="ps-label">Rotation (r)</span></span>
+    <span class="ps-row-right"><span class="ps-value">{rot}</span>{ICON_CHEVRON_RIGHT}</span>
+  </button>
   <button type="button" class="ps-row" data-ps-action="toggle-loop" role="menuitemcheckbox" aria-checked="{is_loop}">
     <span class="ps-row-left">{ICON_LOOP}<span class="ps-label">Loop</span></span>
     <span class="ps-row-right"><span class="{loop_cls}">{loop_lbl}</span></span>
@@ -3015,6 +3122,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                 cap = escape_html(&cap_lbl),
                 speed = escape_html(&speed_lbl),
                 res = escape_html(&res_lbl),
+                rot = escape_html(&rot_lbl),
             ));
 
             for btn in dom::query_all(&menu, "[data-ps-nav]") {
@@ -3023,6 +3131,7 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                     Some("audio") => SettingsMenuPage::AudioTrack,
                     Some("speed") => SettingsMenuPage::Speed,
                     Some("resolution") => SettingsMenuPage::Resolution,
+                    Some("rotation") => SettingsMenuPage::Rotation,
                     _ => SettingsMenuPage::Root,
                 };
                 dom::on_click(&btn, move |ev| {
@@ -3235,6 +3344,52 @@ fn render_player_settings_menu(page: SettingsMenuPage) {
                     }
                     apply_format_selection(&val, true);
                     open_player_settings_menu(SettingsMenuPage::Root);
+                });
+            }
+        }
+        SettingsMenuPage::Rotation => {
+            let cur_deg = current_rotation_deg();
+            let options = [
+                (0, "0° (Normal)"),
+                (90, "90° Right"),
+                (180, "180°"),
+                (270, "90° Left (270°)"),
+            ];
+            let mut items_html = String::new();
+            for (deg, lbl) in options {
+                let active = cur_deg == deg;
+                let check = if active {
+                    ICON_CHECK
+                } else {
+                    r#"<span class="ps-check-spacer"></span>"#
+                };
+                let cls = if active {
+                    "ps-option active"
+                } else {
+                    "ps-option"
+                };
+                items_html.push_str(&format!(
+                    r#"<button type="button" class="{cls}" data-ps-rot="{deg}" role="menuitemradio" aria-checked="{active}">{check}<span class="ps-option-label">{lbl}</span></button>"#
+                ));
+            }
+
+            menu.set_inner_html(&format!(
+                r#"<button type="button" class="ps-header" data-ps-back="root">{ICON_CHEVRON_LEFT}<span>Rotation</span></button>
+<div class="ps-options-scroll">{items_html}</div>"#
+            ));
+
+            bind_settings_back_button(&menu);
+            for btn in dom::query_all(&menu, "[data-ps-rot]") {
+                let btn_c = btn.clone();
+                dom::on_click(&btn, move |ev| {
+                    ev.stop_propagation();
+                    if let Some(deg) = btn_c
+                        .get_attribute("data-ps-rot")
+                        .and_then(|s| s.parse::<i32>().ok())
+                    {
+                        apply_video_rotation(deg, true);
+                        open_player_settings_menu(SettingsMenuPage::Root);
+                    }
                 });
             }
         }

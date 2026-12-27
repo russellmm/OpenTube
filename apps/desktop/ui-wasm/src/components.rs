@@ -552,6 +552,7 @@ pub fn show_shortcuts_modal() {
       <tr><td><kbd>M</kbd></td><td>Mute / Unmute audio</td></tr>
       <tr><td><kbd>F</kbd></td><td>Toggle Fullscreen</td></tr>
       <tr><td><kbd>T</kbd></td><td>Toggle Full-Window Theater Mode</td></tr>
+      <tr><td><kbd>R</kbd> / <kbd>Shift+R</kbd></td><td>Rotate video 90° right / left</td></tr>
       <tr><td><kbd>C</kbd></td><td>Toggle Captions</td></tr>
       <tr><td><kbd>I</kbd> / <kbd>O</kbd></td><td>Set Clip Mark In / Mark Out at current playhead</td></tr>
       <tr><td><kbd>&lt;</kbd> / <kbd>&gt;</kbd></td><td>Decrease / Increase playback speed (0.25x steps)</td></tr>

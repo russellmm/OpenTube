@@ -49,6 +49,13 @@ extern "C" {
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = setCaptionTrack)]
     pub fn bridge_set_caption_track(video_el: &HtmlVideoElement, track_url: &str);
 
+    #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = setVideoRotation)]
+    pub fn bridge_set_video_rotation(
+        video_el: &HtmlVideoElement,
+        stage_el: &Element,
+        degrees: i32,
+    ) -> i32;
+
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = captureScreenshot)]
     fn js_capture_screenshot(
         video_el: &HtmlVideoElement,

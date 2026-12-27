@@ -535,6 +535,11 @@ fn wire_keyboard_shortcuts(store: &AppStore) {
             "t" => {
                 views::watch::toggle_theater_mode(&st);
             }
+            "r" if !ev.ctrl_key() && !ev.alt_key() && !ev.meta_key() => {
+                ev.prevent_default();
+                let delta = if ev.shift_key() { -90 } else { 90 };
+                views::watch::rotate_video_by(delta, true);
+            }
             "i" => {
                 ev.prevent_default();
                 views::watch::clip_mark_in_from_playhead(&st);
