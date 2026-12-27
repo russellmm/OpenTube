@@ -11,7 +11,7 @@
 //! - Dual-track video+audio co-fetching on startup and seeks when companion audio is unbuffered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -43,9 +43,14 @@ const MAX_TRANSIENT_HTTP_RETRIES: u32 = 2;
 const MAX_SABR_ATTEMPTS: usize = 10;
 /// Idle chunk timeout inside the background UMP drain task so stalled follow-on clusters never
 /// pin an active stream slot indefinitely.
-const BACKGROUND_CHUNK_TIMEOUT: Duration = Duration::from_secs(20);
-/// Maximum wait for a tiny in-flight audio-only stream to finish before a video request preempts it.
-const AUDIO_STREAM_YIELD_TIMEOUT: Duration = Duration::from_millis(1200);
+const BACKGROUND_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum forward time window within which concurrent prefetch requests (e.g. Shaka's
+/// `segmentPrefetchLimit: 2`) coalesce onto an active stream that already has live waiters
+/// instead of aborting it. Requests farther ahead are treated as user seeks and preempt cleanly.
+const MAX_COALESCE_AHEAD_MS: i64 = 25_000;
+/// Companion audio readahead target (ms) below which video SABR requests piggyback companion
+/// audio in the same round-trip so audio stays buffered with zero extra POSTs.
+const COMPANION_AUDIO_BUFFER_GOAL_MS: i64 = 25_000;
 /// Maximum wait on a single active stream before re-evaluating/re-requesting.
 const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -782,7 +787,23 @@ struct StreamProgress {
     stream_error: Option<String>,
 }
 
-/// Handle to the currently running background UMP drain task for a session.
+/// RAII guard tracking live callers waiting on an [`ActiveStream`] (even across task cancellation).
+struct WaiterGuard(Arc<AtomicUsize>);
+
+impl WaiterGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Handle to one currently running background UMP drain task (video/dual-track or audio-only).
 #[derive(Debug)]
 struct ActiveStream {
     id: u64,
@@ -791,7 +812,9 @@ struct ActiveStream {
     includes_video: bool,
     includes_audio: bool,
     requested_time_ms: i64,
-    need_init: bool,
+    need_video_init: bool,
+    need_audio_init: bool,
+    waiters: Arc<AtomicUsize>,
     progress: Arc<StdRwLock<StreamProgress>>,
     abort_handle: tokio::task::AbortHandle,
 }
@@ -802,13 +825,14 @@ impl ActiveStream {
             || (self.includes_audio && self.audio_key.as_ref() == Some(key))
     }
 
-    fn is_audio_only(&self) -> bool {
-        self.includes_audio && !self.includes_video
+    fn needs_init_for(&self, key: &FormatTrackKey) -> bool {
+        (self.includes_video && self.video_key.as_ref() == Some(key) && self.need_video_init)
+            || (self.includes_audio && self.audio_key.as_ref() == Some(key) && self.need_audio_init)
     }
 
-    /// Returns true if an active background stream is already delivering (or about to deliver)
-    /// `[req_start..=clamped_end]` for `target_key` so the caller should coalesce instead of
-    /// aborting it or issuing a duplicate upstream POST.
+    /// Returns true if an active background stream is already delivering (or sequentially draining
+    /// toward) `[req_start..=clamped_end]` for `target_key` so the caller should coalesce instead
+    /// of aborting it or issuing a duplicate upstream POST.
     fn can_coalesce(
         &self,
         target_key: &FormatTrackKey,
@@ -827,8 +851,10 @@ impl ActiveStream {
             return false;
         }
         if want_init {
-            return self.need_init;
+            return self.needs_init_for(target_key);
         }
+
+        let has_live_waiters = self.waiters.load(Ordering::Acquire) > 0;
 
         if let Some(tp) = prog.tracks.get(target_key) {
             // Currently receiving a segment overlapping our requested range.
@@ -841,10 +867,25 @@ impl ActiveStream {
                 if in_s > clamped_end {
                     return false;
                 }
-                // Sequential prefetch: the segment currently in flight ends right where our
-                // requested segment starts (within 64 bytes alignment slack).
-                if tp.in_flight_end_byte.is_some_and(|e| req_start <= e.saturating_add(64)) {
+                // Immediate next segment right after the in-flight segment.
+                if tp
+                    .in_flight_end_byte
+                    .is_some_and(|e| req_start <= e.saturating_add(64))
+                {
                     return true;
+                }
+                // Concurrent Shaka prefetch (`segmentPrefetchLimit: 2`): if another caller is
+                // actively waiting on this in-flight segment, coalesce within the prefetch window
+                // instead of aborting the live download.
+                if has_live_waiters {
+                    if let Some(in_ms) = tp.in_flight_start_ms {
+                        return target_ms >= in_ms
+                            && target_ms.saturating_sub(in_ms) <= MAX_COALESCE_AHEAD_MS;
+                    }
+                    let seg_len = in_e.saturating_sub(in_s);
+                    if seg_len > 0 {
+                        return req_start <= in_e.saturating_add(seg_len.saturating_mul(4));
+                    }
                 }
                 return false;
             }
@@ -853,15 +894,43 @@ impl ActiveStream {
                     return false;
                 }
             }
-            // Sequential next segment immediately following the last completed segment.
-            if let Some((max_b, _, _, _)) = tp.max_seg_end {
-                return req_start >= max_b && req_start <= max_b.saturating_add(64);
+            // No segment currently in flight (between segments or stalled background drain):
+            // coalesce immediately contiguous next segments, or nearby prefetch when live waiters
+            // exist; non-contiguous seeks with zero live waiters preempt immediately!
+            if let Some((max_b, next_ms, _, _)) = tp.max_seg_end {
+                if req_start >= max_b && req_start <= max_b.saturating_add(64) {
+                    return true;
+                }
+                return has_live_waiters
+                    && req_start >= max_b
+                    && target_ms.saturating_sub(next_ms) <= MAX_COALESCE_AHEAD_MS;
             }
         }
 
-        // Stream just launched (no MediaHeader for this track yet): coalesce if its requested
-        // timestamp matches our target within one segment window (e.g. dual-track video+audio seek).
-        self.requested_time_ms.abs_diff(target_ms) <= 6_000
+        // Stream just launched (no MediaHeader for this track yet): coalesce startup media onto
+        // an in-flight init stream, or coalesce sequential/prefetch requests within the forward
+        // window while allowing far seeks to preempt immediately.
+        if self.needs_init_for(target_key) && target_ms <= MAX_COALESCE_AHEAD_MS {
+            return true;
+        }
+        let max_ahead = if has_live_waiters {
+            MAX_COALESCE_AHEAD_MS
+        } else {
+            6_000
+        };
+        // YouTube audio segments span ~10s while video segments span ~5-6s, so a seek to e.g.
+        // 17.3s requests video at 17_300ms alongside the enclosing audio segment starting at
+        // 10_001ms — allow one full audio-segment back-slack when audio coalesces onto a
+        // dual-track video+audio stream.
+        let is_audio_on_dual_stream =
+            self.includes_video && self.includes_audio && self.audio_key.as_ref() == Some(target_key);
+        let back_slack = if is_audio_on_dual_stream {
+            10_500
+        } else {
+            2_000
+        };
+        target_ms >= self.requested_time_ms.saturating_sub(back_slack)
+            && target_ms <= self.requested_time_ms.saturating_add(max_ahead)
     }
 }
 
@@ -869,9 +938,12 @@ struct SabrInner {
     tracks: RwLock<HashMap<FormatTrackKey, TrackBuffer>>,
     /// Lightweight SABR protocol metadata (NEVER held across `.await`).
     net: StdMutex<SabrNetworkState>,
-    /// Currently running background UMP drain task, if any (NEVER held across `.await`).
-    active_stream: StdMutex<Option<ActiveStream>>,
-    /// Serializes launching a new upstream SABR POST (not held while waiting for segments).
+    /// Independent background UMP drain slots for video (or dual-track V+A) and audio-only
+    /// streams so audio requests NEVER abort an in-flight video download and vice versa.
+    /// (NEVER held across `.await`).
+    active_video_stream: StdMutex<Option<ActiveStream>>,
+    active_audio_stream: StdMutex<Option<ActiveStream>>,
+    /// Serializes launching a new upstream SABR POST (not held while draining response bodies).
     fetch_gate: TokioMutex<()>,
     next_stream_id: AtomicU64,
     notify: Notify,
@@ -892,7 +964,7 @@ impl std::fmt::Debug for SabrInner {
 ///
 /// Track cache reads use a fast `RwLock` so cached audio/video ranges return immediately even
 /// while a large 4K segment download is draining in the background. Dropping the session cleanly
-/// aborts any active background UMP stream.
+/// aborts any active background UMP streams.
 #[derive(Debug)]
 pub struct SabrSessionState {
     inner: Arc<SabrInner>,
@@ -900,7 +972,12 @@ pub struct SabrSessionState {
 
 impl Drop for SabrSessionState {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.inner.active_stream.lock() {
+        if let Ok(mut guard) = self.inner.active_video_stream.lock() {
+            if let Some(active) = guard.take() {
+                active.abort_handle.abort();
+            }
+        }
+        if let Ok(mut guard) = self.inner.active_audio_stream.lock() {
             if let Some(active) = guard.take() {
                 active.abort_handle.abort();
             }
@@ -953,7 +1030,8 @@ impl SabrSessionState {
                     measured_bandwidth_bytes_per_sec: 0,
                     backoff_until: None,
                 }),
-                active_stream: StdMutex::new(None),
+                active_video_stream: StdMutex::new(None),
+                active_audio_stream: StdMutex::new(None),
                 fetch_gate: TokioMutex::new(()),
                 next_stream_id: AtomicU64::new(1),
                 notify: Notify::new(),
@@ -1019,8 +1097,8 @@ impl SabrSessionState {
         }
     }
 
-    /// Collects `BufferedRange`s, `initialized_format_ids`, and whether companion audio should
-    /// be co-fetched alongside this request.
+    /// Collects `BufferedRange`s, `initialized_format_ids`, whether companion audio should
+    /// be co-fetched alongside this request, and whether companion audio still needs its init seg.
     async fn prepare_request_hints(
         &self,
         fmt: &StreamFormat,
@@ -1029,7 +1107,7 @@ impl SabrSessionState {
         target_ms: i64,
         need_init: bool,
         include_target_range: bool,
-    ) -> (bool, Vec<FormatId>, Vec<BufferedRange>) {
+    ) -> (bool, bool, Vec<FormatId>, Vec<BufferedRange>) {
         let target_key = fmt.track_cache_key();
         let guard = self.inner.tracks.read().await;
 
@@ -1055,26 +1133,34 @@ impl SabrSessionState {
         }
 
         let mut include_companion_audio = false;
+        let mut companion_audio_needs_init = false;
         if let Some(comp) = companion {
             let is_video_req = fmt.has_video && !fmt.has_audio;
-            if is_video_req && !need_init && comp.has_audio && !comp.has_video {
+            if is_video_req && comp.has_audio && !comp.has_video {
                 let comp_key = comp.track_cache_key();
-                let audio_already_buffered = guard
-                    .get(&comp_key)
-                    .is_some_and(|t| t.has_media_near_time(target_ms, 8_000));
+                let audio_track = guard.get(&comp_key);
+                let audio_has_init = audio_track.is_some_and(|t| t.has_init_header(comp));
+                let audio_already_buffered = audio_has_init
+                    && (need_init
+                        || audio_track.is_some_and(|t| {
+                            t.has_media_near_time(target_ms, COMPANION_AUDIO_BUFFER_GOAL_MS)
+                        }));
                 if !audio_already_buffered {
-                    // Co-fetch tiny ~80 KB audio right alongside video in the same SABR round-trip
-                    // so concurrent audio requests on startup/seeks resolve with zero extra POST!
+                    // Co-fetch companion audio right alongside video (including startup init+index!)
+                    // so concurrent audio requests coalesce onto the video stream with zero extra POSTs.
                     include_companion_audio = true;
-                    if let Some(audio_track) = guard.get(&comp_key) {
-                        if audio_track.has_init_header(comp) {
+                    companion_audio_needs_init = !audio_has_init;
+                    if let Some(audio_track) = audio_track {
+                        if audio_has_init {
                             init_ids.push(SabrNetworkState::format_id_for(comp));
                         }
-                        if let Some(abr) = audio_track.buffered_range_before_time(
-                            SabrNetworkState::format_id_for(comp),
-                            target_ms,
-                        ) {
-                            ranges.push(abr);
+                        if !need_init {
+                            if let Some(abr) = audio_track.buffered_range_before_time(
+                                SabrNetworkState::format_id_for(comp),
+                                target_ms,
+                            ) {
+                                ranges.push(abr);
+                            }
                         }
                     }
                 } else {
@@ -1091,7 +1177,12 @@ impl SabrSessionState {
             }
         }
 
-        (include_companion_audio, init_ids, ranges)
+        (
+            include_companion_audio,
+            companion_audio_needs_init,
+            init_ids,
+            ranges,
+        )
     }
 
     async fn wait_for_backoff_if_needed(&self, total_backoff_ms: &mut u64) {
@@ -1136,46 +1227,55 @@ impl SabrSessionState {
         }
     }
 
-    /// Checks whether an active background stream can serve `[req_start..=clamped_end]`,
-    /// returning `(stream_id, progress_arc)` to wait on.
+    /// Checks whether an active background stream (video/dual-track or audio-only) can serve
+    /// `[req_start..=clamped_end]`, returning `(stream_id, progress_arc, waiter_guard)` so the
+    /// live waiter count is already incremented before the caller releases locks.
     fn find_coalescable_stream(
         &self,
+        is_audio_only_req: bool,
         target_key: &FormatTrackKey,
         req_start: u64,
         clamped_end: u64,
         target_ms: i64,
         want_init: bool,
-    ) -> Option<(u64, Arc<StdRwLock<StreamProgress>>)> {
-        let guard = self.inner.active_stream.lock().ok()?;
-        let active = guard.as_ref()?;
-        if active.can_coalesce(target_key, req_start, clamped_end, target_ms, want_init) {
-            Some((active.id, Arc::clone(&active.progress)))
-        } else {
-            None
+    ) -> Option<(u64, Arc<StdRwLock<StreamProgress>>, WaiterGuard)> {
+        if is_audio_only_req {
+            if let Ok(guard) = self.inner.active_audio_stream.lock() {
+                if let Some(active) = guard.as_ref() {
+                    if active.can_coalesce(target_key, req_start, clamped_end, target_ms, want_init)
+                    {
+                        return Some((
+                            active.id,
+                            Arc::clone(&active.progress),
+                            WaiterGuard::enter(&active.waiters),
+                        ));
+                    }
+                }
+            }
         }
+        if let Ok(guard) = self.inner.active_video_stream.lock() {
+            if let Some(active) = guard.as_ref() {
+                if active.can_coalesce(target_key, req_start, clamped_end, target_ms, want_init) {
+                    return Some((
+                        active.id,
+                        Arc::clone(&active.progress),
+                        WaiterGuard::enter(&active.waiters),
+                    ));
+                }
+            }
+        }
+        None
     }
 
-    /// If a tiny audio-only stream is currently in flight while a video request arrives, returns
-    /// its progress arc so the video request can briefly yield instead of cancelling audio.
-    fn active_audio_only_stream(&self) -> Option<(u64, Arc<StdRwLock<StreamProgress>>)> {
-        let guard = self.inner.active_stream.lock().ok()?;
-        let active = guard.as_ref()?;
-        if active.is_audio_only()
-            && active
-                .progress
-                .read()
-                .map(|p| !p.finished)
-                .unwrap_or(false)
-        {
-            Some((active.id, Arc::clone(&active.progress)))
+    /// Aborts the background stream in the given slot (`slot_is_video`: true for video/dual-track,
+    /// false for audio-only), optionally restricted to a specific `only_id`.
+    fn abort_slot_stream(&self, slot_is_video: bool, only_id: Option<u64>) {
+        let slot = if slot_is_video {
+            &self.inner.active_video_stream
         } else {
-            None
-        }
-    }
-
-    /// Aborts the currently running background stream (if its ID matches `only_id`, or any if `None`).
-    fn abort_active_stream(&self, only_id: Option<u64>) {
-        if let Ok(mut guard) = self.inner.active_stream.lock() {
+            &self.inner.active_audio_stream
+        };
+        if let Ok(mut guard) = slot.lock() {
             let should_abort = match (&*guard, only_id) {
                 (Some(a), Some(id)) => a.id == id,
                 (Some(_), None) => true,
@@ -1194,18 +1294,21 @@ impl SabrSessionState {
     }
 
     /// Waits on `progress` (notified by the background drain task) until one of:
-    /// - The requested `[req_start..=clamped_end]` is cached (returns `Ok(Some(slice))` immediately!)
-    /// - The stream clearly missed/passed `[req_start..=clamped_end]` (aborts off-target stream if
-    ///   `abort_if_off_target` is true and returns `Ok(None)` so caller can refine `target_ms`)
+    /// - The requested `[req_start..=clamped_end]` is cached (returns `Ok(Hit)` immediately!)
+    /// - The stream clearly missed/passed `[req_start..=clamped_end]` (aborts off-target stream
+    ///   ONLY when `abort_if_off_target` is true, i.e. the caller owns that stream)
     /// - The stream finishes or hits a fatal SABR error.
     #[allow(clippy::too_many_arguments)]
     async fn wait_on_stream(
         &self,
         stream_id: u64,
+        slot_is_video: bool,
         progress: &Arc<StdRwLock<StreamProgress>>,
+        _waiter_guard: WaiterGuard,
         target_key: &FormatTrackKey,
         req_start: u64,
         clamped_end: u64,
+        target_ms: i64,
         total_len: Option<u64>,
         is_partial: bool,
         want_init: bool,
@@ -1241,14 +1344,19 @@ impl SabrSessionState {
                         let past_by_done = t
                             .min_seg_start
                             .is_some_and(|(min_b, _, _, _)| min_b > clamped_end);
-                        // Case 2: fallback estimate landed far behind (> 3 segments behind req_start).
-                        let far_behind = t
-                            .in_flight_start_byte
-                            .zip(t.in_flight_end_byte)
-                            .is_some_and(|(s, e)| {
-                                let len = e.saturating_sub(s);
-                                len > 0 && req_start > e.saturating_add(len.saturating_mul(3))
-                            });
+                        // Case 2: stream is far behind our requested target (outside prefetch window).
+                        let far_behind = if let Some(in_ms) = t.in_flight_start_ms {
+                            let in_end_ms =
+                                in_ms.saturating_add(t.in_flight_duration_ms.unwrap_or(6_000));
+                            target_ms > in_end_ms.saturating_add(MAX_COALESCE_AHEAD_MS)
+                        } else {
+                            t.in_flight_start_byte
+                                .zip(t.in_flight_end_byte)
+                                .is_some_and(|(s, e)| {
+                                    let len = e.saturating_sub(s);
+                                    len > 0 && req_start > e.saturating_add(len.saturating_mul(6))
+                                })
+                        };
                         past_by_header || past_by_done || far_behind
                     } else {
                         false
@@ -1270,7 +1378,7 @@ impl SabrSessionState {
 
             if off_target {
                 if abort_if_off_target {
-                    self.abort_active_stream(Some(stream_id));
+                    self.abort_slot_stream(slot_is_video, Some(stream_id));
                 }
                 return Ok(WaitStreamOutcome::Miss(snapshot));
             }
@@ -1294,7 +1402,7 @@ impl SabrSessionState {
             let remaining = STREAM_WAIT_TIMEOUT.saturating_sub(wait_started.elapsed());
             if remaining.is_zero() {
                 if abort_if_off_target {
-                    self.abort_active_stream(Some(stream_id));
+                    self.abort_slot_stream(slot_is_video, Some(stream_id));
                 }
                 return Ok(WaitStreamOutcome::Miss(snapshot));
             }
@@ -1343,11 +1451,14 @@ impl SabrSessionState {
             });
         }
 
+        let is_audio_only_req = fmt.has_audio && !fmt.has_video;
+        let slot_is_video = !is_audio_only_req;
+
         let duration_seconds = {
             let mut net = self.inner.net.lock().expect("sabr net lock");
             if fmt.has_video && !fmt.has_audio {
                 net.active_video_key = Some(target_key.clone());
-            } else if fmt.has_audio && !fmt.has_video {
+            } else if is_audio_only_req {
                 net.active_audio_key = Some(target_key.clone());
             }
             net.duration_seconds
@@ -1372,10 +1483,11 @@ impl SabrSessionState {
             .resolve_target_ms(&target_key, fmt, initial_missing, duration_seconds)
             .await;
 
-        // Fast coalescing path BEFORE touching `fetch_gate`: if the background UMP drain is
-        // already streaming this exact segment (or sequential playback / co-fetched audio),
-        // wait on it with zero duplicate HTTP requests!
-        if let Some((sid, prog)) = self.find_coalescable_stream(
+        // Fast coalescing path BEFORE touching `fetch_gate`: if an active background UMP drain is
+        // already delivering this exact segment (or sequentially draining toward it / co-fetching
+        // companion audio), wait on it with zero duplicate HTTP requests and zero aborts!
+        if let Some((sid, prog, waiter_guard)) = self.find_coalescable_stream(
+            is_audio_only_req,
             &target_key,
             req_start,
             clamped_end,
@@ -1385,10 +1497,13 @@ impl SabrSessionState {
             if let WaitStreamOutcome::Hit(slice) = self
                 .wait_on_stream(
                     sid,
+                    slot_is_video,
                     &prog,
+                    waiter_guard,
                     &target_key,
                     req_start,
                     clamped_end,
+                    target_ms,
                     total_len,
                     is_partial,
                     initial_need_init,
@@ -1400,32 +1515,12 @@ impl SabrSessionState {
             }
         }
 
-        // If a tiny audio-only stream is currently finishing while a video request arrives,
-        // briefly yield so audio completes cleanly instead of being aborted mid-flight.
-        if fmt.has_video && !fmt.has_audio {
-            if let Some((_audio_sid, audio_prog)) = self.active_audio_only_stream() {
-                let yield_deadline = Instant::now() + AUDIO_STREAM_YIELD_TIMEOUT;
-                loop {
-                    let notified = self.inner.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if audio_prog.read().map(|p| p.finished).unwrap_or(true) {
-                        break;
-                    }
-                    let rem = yield_deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
-                    }
-                    let _ = tokio::time::timeout(rem, notified).await;
-                }
-            }
-        }
-
         let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
         let mut total_backoff_ms = 0u64;
         let mut transient_http_retries = 0u32;
+        let mut own_launches = 0usize;
 
-        for attempt in 0..MAX_SABR_ATTEMPTS {
+        for _attempt in 0..MAX_SABR_ATTEMPTS {
             // Re-check cache before taking the fetch gate.
             if let Some(hit) = self
                 .read_cached_range(&target_key, req_start, clamped_end)
@@ -1439,11 +1534,12 @@ impl SabrSessionState {
                 });
             }
 
-            let (stream_id, progress, launched_new_stream) = {
+            let (stream_id, progress, waiter_guard, launched_new_stream) = {
                 let _gate = self.inner.fetch_gate.lock().await;
 
                 // Re-check cache & coalescing after acquiring `fetch_gate`: another concurrent
-                // request (e.g. Video co-fetching Audio) may have just populated or launched it.
+                // request (e.g. Video co-fetching Audio, or a sibling init/index request) may have
+                // just populated or launched a matching stream.
                 if let Some(hit) = self
                     .read_cached_range(&target_key, req_start, clamped_end)
                     .await
@@ -1465,18 +1561,20 @@ impl SabrSessionState {
                 };
                 let need_init = missing_start <= index_end;
 
-                if let Some((sid, prog)) = self.find_coalescable_stream(
+                if let Some((sid, prog, w)) = self.find_coalescable_stream(
+                    is_audio_only_req,
                     &target_key,
                     req_start,
                     clamped_end,
                     target_ms,
                     need_init,
                 ) {
-                    (sid, prog, false)
+                    (sid, prog, w, false)
                 } else {
-                    // Cancel any stale background stream (e.g. old position before a seek or
-                    // quality switch) immediately to free 100% of downlink bandwidth.
-                    self.abort_active_stream(None);
+                    // Cancel ONLY a stale background stream in our own slot (video never aborts
+                    // audio and audio never aborts video) so seeks/quality switches reclaim 100%
+                    // of bandwidth without cross-track thrashing.
+                    self.abort_slot_stream(slot_is_video, None);
 
                     self.wait_for_backoff_if_needed(&mut total_backoff_ms).await;
 
@@ -1485,14 +1583,19 @@ impl SabrSessionState {
                         net.companion_format(fmt).cloned()
                     };
 
-                    let (include_companion_audio, init_ids, buffered_ranges) = self
+                    let (
+                        include_companion_audio,
+                        companion_audio_needs_init,
+                        init_ids,
+                        buffered_ranges,
+                    ) = self
                         .prepare_request_hints(
                             fmt,
                             companion.as_ref(),
                             missing_start,
                             target_ms,
                             need_init,
-                            attempt == 0,
+                            own_launches == 0,
                         )
                         .await;
 
@@ -1519,7 +1622,7 @@ impl SabrSessionState {
                                 true,
                                 include_companion_audio && companion.is_some(),
                             )
-                        } else if fmt.has_audio && !fmt.has_video {
+                        } else if is_audio_only_req {
                             (
                                 companion.as_ref().map(StreamFormat::track_cache_key),
                                 Some(target_key.clone()),
@@ -1574,6 +1677,11 @@ impl SabrSessionState {
 
                     let sid = self.inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
                     let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
+                    let waiters = Arc::new(AtomicUsize::new(0));
+                    // Register this launcher as a live waiter BEFORE publishing `active` and
+                    // releasing `fetch_gate` so concurrent prefetch requests immediately observe
+                    // `has_live_waiters == true` with zero race window.
+                    let waiter_guard = WaiterGuard::enter(&waiters);
                     let inner_bg = Arc::clone(&self.inner);
                     let progress_bg = Arc::clone(&progress);
                     let default_itag = fmt.itag;
@@ -1585,6 +1693,7 @@ impl SabrSessionState {
                         drain_sabr_response(
                             inner_bg,
                             sid,
+                            slot_is_video,
                             resp,
                             started,
                             progress_bg,
@@ -1596,6 +1705,12 @@ impl SabrSessionState {
                         .await;
                     });
 
+                    let need_video_init = slot_is_video && need_init;
+                    let need_audio_init = if is_audio_only_req {
+                        need_init
+                    } else {
+                        includes_audio && companion_audio_needs_init
+                    };
                     let active = ActiveStream {
                         id: sid,
                         video_key,
@@ -1603,16 +1718,24 @@ impl SabrSessionState {
                         includes_video,
                         includes_audio,
                         requested_time_ms: req_time_ms,
-                        need_init,
+                        need_video_init,
+                        need_audio_init,
+                        waiters: Arc::clone(&waiters),
                         progress: Arc::clone(&progress),
                         abort_handle: join.abort_handle(),
                     };
-                    if let Ok(mut guard) = self.inner.active_stream.lock() {
+                    let slot = if slot_is_video {
+                        &self.inner.active_video_stream
+                    } else {
+                        &self.inner.active_audio_stream
+                    };
+                    if let Ok(mut guard) = slot.lock() {
                         *guard = Some(active);
                     }
                     self.inner.notify.notify_waiters();
+                    own_launches += 1;
 
-                    (sid, progress, true)
+                    (sid, progress, waiter_guard, true)
                 }
             };
 
@@ -1628,14 +1751,17 @@ impl SabrSessionState {
             match self
                 .wait_on_stream(
                     stream_id,
+                    slot_is_video,
                     &progress,
+                    waiter_guard,
                     &target_key,
                     req_start,
                     clamped_end,
+                    target_ms,
                     total_len,
                     is_partial,
                     need_init,
-                    true,
+                    launched_new_stream,
                 )
                 .await?
             {
@@ -1784,6 +1910,7 @@ fn resolve_segment_key(
 async fn drain_sabr_response(
     inner: Arc<SabrInner>,
     stream_id: u64,
+    slot_is_video: bool,
     mut resp: reqwest::Response,
     started: Instant,
     progress: Arc<StdRwLock<StreamProgress>>,
@@ -1912,7 +2039,12 @@ async fn drain_sabr_response(
         prog.finished = true;
     }
 
-    if let Ok(mut active_guard) = inner.active_stream.lock() {
+    let slot = if slot_is_video {
+        &inner.active_video_stream
+    } else {
+        &inner.active_audio_stream
+    };
+    if let Ok(mut active_guard) = slot.lock() {
         if active_guard.as_ref().is_some_and(|a| a.id == stream_id) {
             *active_guard = None;
         }
@@ -2026,6 +2158,12 @@ async fn ingest_stream_segments(
                     .unwrap_or(5_000)
                     .max(1);
                 let tp = prog_guard.tracks.entry(seg_key.clone()).or_default();
+                if tp.in_flight_start_byte == Some(s_byte) {
+                    tp.in_flight_start_byte = None;
+                    tp.in_flight_end_byte = None;
+                    tp.in_flight_start_ms = None;
+                    tp.in_flight_duration_ms = None;
+                }
                 if tp.min_seg_start.is_none_or(|(b, _, _, _)| s_byte < b) {
                     tp.min_seg_start = Some((s_byte, s_ms, d_ms, len));
                 }
@@ -2872,6 +3010,232 @@ mod tests {
             .expect("audio");
         assert_eq!(a_slice.bytes.as_ref(), b"AUDIO_SEG!");
         assert_eq!(requests_seen.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_four_way_startup_init_index_coalesces_without_abort_livelock() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let v_init_payload = vec![0x11u8; 201]; // covers init 0..=100 and index 101..=200
+        let a_init_payload = vec![0x22u8; 101]; // covers init 0..=50 and index 51..=100
+        let v_init_ump = make_ump_segment(1, 315, 0, true, 0, 0, 0, &v_init_payload);
+        let a_init_ump = make_ump_segment(2, 251, 0, true, 0, 0, 0, &a_init_payload);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let rn = req_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                let v_ump = v_init_ump.clone();
+                let a_ump = a_init_ump.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await;
+                    // Small realistic TTFB so all 4 concurrent callers hit the proxy together.
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let mut body = BytesMut::new();
+                    if rn == 1 {
+                        // Simulate YouTube rn=1 context + short backoff handshake (like S40wi_89Zck).
+                        let ctx = SabrContextUpdate {
+                            r#type: Some(5),
+                            scope: Some(1),
+                            value: Some(b"ctx".to_vec()),
+                            send_by_default: Some(true),
+                            write_policy: Some(1),
+                        };
+                        let pol = NextRequestPolicy {
+                            target_audio_readahead_ms: None,
+                            target_video_readahead_ms: None,
+                            backoff_time_ms: Some(120),
+                            playback_cookie: Some(b"c1".to_vec()),
+                            video_id: None,
+                        };
+                        body.extend_from_slice(&encode_parts(&[
+                            UmpPart {
+                                part_type: UmpPartId::SabrContextUpdate as u32,
+                                data: Bytes::from(ctx.encode_to_vec()),
+                            },
+                            UmpPart {
+                                part_type: UmpPartId::NextRequestPolicy as u32,
+                                data: Bytes::from(pol.encode_to_vec()),
+                            },
+                        ]));
+                    } else {
+                        body.extend_from_slice(&v_ump);
+                        body.extend_from_slice(&a_ump);
+                    }
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let vfmt = sample_video_format(315, 3840, 2160, 25_000_000);
+        let afmt = sample_audio_format(251, 160_000);
+        let state = Arc::new(SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 120,
+            formats: vec![vfmt.clone(), afmt.clone()],
+        }));
+
+        let http = reqwest::Client::new();
+        let (r_vx, r_ax, r_vi, r_ai) = tokio::join!(
+            state.fetch_byte_range(&http, &vfmt, Some((101, Some(200))), "OpenTube", None),
+            state.fetch_byte_range(&http, &afmt, Some((51, Some(100))), "OpenTube", None),
+            state.fetch_byte_range(&http, &vfmt, Some((0, Some(100))), "OpenTube", None),
+            state.fetch_byte_range(&http, &afmt, Some((0, Some(50))), "OpenTube", None),
+        );
+
+        assert_eq!(r_vx.expect("vx").bytes.len(), 100);
+        assert_eq!(r_ax.expect("ax").bytes.len(), 50);
+        assert_eq!(r_vi.expect("vi").bytes.len(), 101);
+        assert_eq!(r_ai.expect("ai").bytes.len(), 51);
+        assert!(
+            requests_seen.load(Ordering::SeqCst) <= 3,
+            "4-way concurrent startup should coalesce cleanly, saw {} POSTs",
+            requests_seen.load(Ordering::SeqCst)
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_prefetch_two_and_audio_never_abort_active_video_stream() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let v0 = make_ump_segment(1, 315, 201, false, 1, 0, 6_000, b"VIDEO_SEG0");
+        let v1 = make_ump_segment(2, 315, 211, false, 2, 6_000, 6_000, b"VIDEO_SEG1");
+        let v2 = make_ump_segment(3, 315, 221, false, 3, 12_000, 6_000, b"VIDEO_SEG2");
+        let a0 = make_ump_segment(4, 251, 101, false, 1, 0, 10_000, b"AUDIO_SEG0");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                let (v0, v1, v2, a0) = (v0.clone(), v1.clone(), v2.clone(), a0.clone());
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = sock.read(&mut req_buf).await;
+                    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    for chunk in [v0, a0, v1, v2] {
+                        let prefix = format!("{:x}\r\n", chunk.len());
+                        let _ = sock.write_all(prefix.as_bytes()).await;
+                        let _ = sock.write_all(&chunk).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                    let _ = sock.write_all(b"0\r\n\r\n").await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let mut vfmt = sample_video_format(315, 3840, 2160, 25_000_000);
+        vfmt.content_length = Some(1000);
+        let mut afmt = sample_audio_format(251, 160_000);
+        afmt.content_length = Some(1000);
+
+        let state = Arc::new(SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 60,
+            formats: vec![vfmt.clone(), afmt.clone()],
+        }));
+
+        // Pre-seed init headers so this tests pure media prefetch concurrency.
+        {
+            let mut tracks = state.inner.tracks.write().await;
+            tracks
+                .entry(vfmt.track_cache_key())
+                .or_default()
+                .insert_segment(SabrMediaSegment {
+                    header: MediaHeader {
+                        header_id: Some(0),
+                        video_id: None,
+                        itag: Some(315),
+                        lmt: None,
+                        xtags: None,
+                        start_range: Some(0),
+                        is_init_seg: Some(true),
+                        sequence_number: Some(0),
+                        start_ms: Some(0),
+                        duration_ms: Some(0),
+                        format_id: None,
+                        content_length: Some(201),
+                        time_range: None,
+                    },
+                    data: Bytes::from(vec![0u8; 201]),
+                });
+            tracks
+                .entry(afmt.track_cache_key())
+                .or_default()
+                .insert_segment(SabrMediaSegment {
+                    header: MediaHeader {
+                        header_id: Some(0),
+                        video_id: None,
+                        itag: Some(251),
+                        lmt: None,
+                        xtags: None,
+                        start_range: Some(0),
+                        is_init_seg: Some(true),
+                        sequence_number: Some(0),
+                        start_ms: Some(0),
+                        duration_ms: Some(0),
+                        format_id: None,
+                        content_length: Some(101),
+                        time_range: None,
+                    },
+                    data: Bytes::from(vec![0u8; 101]),
+                });
+        }
+
+        let http = reqwest::Client::new();
+        // Fire V[0], V[1], V[2] (Shaka segmentPrefetchLimit=2) + A[0] simultaneously.
+        let (r0, r1, r2, ra) = tokio::join!(
+            state.fetch_byte_range(&http, &vfmt, Some((201, Some(210))), "OpenTube", None),
+            state.fetch_byte_range(&http, &vfmt, Some((211, Some(220))), "OpenTube", None),
+            state.fetch_byte_range(&http, &vfmt, Some((221, Some(230))), "OpenTube", None),
+            state.fetch_byte_range(&http, &afmt, Some((101, Some(110))), "OpenTube", None),
+        );
+
+        assert_eq!(r0.expect("v0").bytes.as_ref(), b"VIDEO_SEG0");
+        assert_eq!(r1.expect("v1").bytes.as_ref(), b"VIDEO_SEG1");
+        assert_eq!(r2.expect("v2").bytes.as_ref(), b"VIDEO_SEG2");
+        assert_eq!(ra.expect("a0").bytes.as_ref(), b"AUDIO_SEG0");
+        assert_eq!(
+            requests_seen.load(Ordering::SeqCst),
+            1,
+            "All 4 concurrent prefetch+audio requests must coalesce into 1 SABR POST"
+        );
         server.abort();
     }
 }
