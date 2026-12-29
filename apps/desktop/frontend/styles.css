@@ -633,14 +633,14 @@ html, body {
   position: absolute;
   top: 0;
   bottom: 0;
-  background: rgba(147, 197, 253, 0.36);
+  background: rgba(56, 189, 248, 0.58);
 }
 
 .seek-buffered-range {
   position: absolute;
   top: 0;
   bottom: 0;
-  background: rgba(255, 255, 255, 0.48);
+  background: rgba(255, 255, 255, 0.65);
 }
 
 .seek-hover-bar {
@@ -1082,6 +1082,71 @@ html, body {
 .toolbar-row-actions {
   padding-top: 8px;
   border-top: 1px solid var(--border);
+}
+
+@keyframes dvr-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.dvr-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.dvr-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #64748b;
+}
+
+.dvr-status-pill.dvr-active {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--text);
+}
+
+.dvr-status-pill.dvr-active .dvr-status-dot {
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.8);
+  animation: dvr-pulse 1.2s ease-in-out infinite;
+}
+
+.dvr-status-pill.dvr-ready {
+  border-color: rgba(52, 211, 153, 0.35);
+  color: var(--text);
+}
+
+.dvr-status-pill.dvr-ready .dvr-status-dot {
+  background: #34d399;
+}
+
+.dvr-status-pill.dvr-warn {
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+}
+
+.dvr-status-pill.dvr-warn .dvr-status-dot {
+  background: #fbbf24;
+  animation: dvr-pulse 1s ease-in-out infinite;
 }
 
 .toolbar-toggles {

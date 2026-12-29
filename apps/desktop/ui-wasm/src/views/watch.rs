@@ -441,6 +441,10 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
       <button type="button" id="btn-fav" class="btn">★ Favorite</button>
       <button type="button" id="btn-copy-yt" class="btn">Copy Link</button>
       <button type="button" id="btn-open-yt" class="btn">Open in Browser</button>
+      <div id="dvr-status-pill" class="dvr-status-pill hidden" role="status" aria-live="polite" title="OpenTube local DVR look-ahead buffer status">
+        <span class="dvr-status-dot" aria-hidden="true"></span>
+        <span id="dvr-status-text">DVR</span>
+      </div>
     </div>
   </div>
 
@@ -1388,6 +1392,135 @@ fn effective_duration(video: &web_sys::HtmlVideoElement, fallback_secs: i64) -> 
     }
 }
 
+fn format_compact_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * MIB;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.0} MB", b / MIB)
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", b / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_live_speed(bps: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bps as f64;
+    if b >= MIB {
+        format!("{:.1} MB/s", b / MIB)
+    } else {
+        format!("{:.0} KB/s", b / 1024.0)
+    }
+}
+
+fn update_dvr_toolbar_pill(status: &tauri_ipc::DvrStatus, cur_sec: f64, dur_sec: f64) {
+    let (Some(pill), Some(text_el)) = (dom::by_id("dvr-status-pill"), dom::by_id("dvr-status-text"))
+    else {
+        return;
+    };
+    let _ = pill.class_list().remove_1("hidden");
+
+    let mode_lbl = if status.mode.eq_ignore_ascii_case("ram") {
+        "RAM"
+    } else {
+        "Disk"
+    };
+
+    let ahead_sec = status
+        .ranges
+        .iter()
+        .find(|&&(s, e)| s <= cur_sec + 1.5 && e > cur_sec)
+        .map(|&(_, e)| (e - cur_sec).max(0.0))
+        .unwrap_or(0.0);
+
+    let total_cached_sec: f64 = status
+        .ranges
+        .iter()
+        .map(|&(s, e)| (e - s).max(0.0))
+        .sum::<f64>()
+        .min(dur_sec.max(0.0));
+    let cached_pct = if dur_sec > 0.0 {
+        ((total_cached_sec / dur_sec) * 100.0)
+            .clamp(0.0, 100.0)
+            .round() as u32
+    } else {
+        0
+    };
+    let is_full = dur_sec > 0.0 && total_cached_sec >= (dur_sec - 2.0).max(1.0);
+
+    let is_warn = status.state == "Backoff" || status.state == "Reconnecting";
+    let is_active =
+        status.prefetching || status.state == "Fetching" || status.state == "DVR Prefetch" || status.speed_bps > 0;
+    let is_ready = !is_warn && !is_active && status.cached_bytes > 0;
+
+    let _ = pill.class_list().toggle_with_force("dvr-warn", is_warn);
+    let _ = pill
+        .class_list()
+        .toggle_with_force("dvr-active", !is_warn && is_active);
+    let _ = pill.class_list().toggle_with_force("dvr-ready", is_ready);
+
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if status.state == "Backoff" && status.backoff_ms > 0 {
+        let secs = ((status.backoff_ms as f64) / 1000.0).ceil() as u64;
+        parts.push(format!("Backoff {secs}s"));
+    } else if status.state == "Reconnecting" {
+        parts.push("Reconnecting…".to_string());
+    } else {
+        parts.push(format!("DVR {mode_lbl}"));
+    }
+
+    if status.speed_bps > 0 {
+        parts.push(format_live_speed(status.speed_bps));
+    }
+
+    if status.in_flight_total_bytes > 0 && status.in_flight_bytes > 0 {
+        parts.push(format!(
+            "{}/{}",
+            format_compact_bytes(status.in_flight_bytes),
+            format_compact_bytes(status.in_flight_total_bytes)
+        ));
+    }
+
+    if is_full {
+        parts.push("100%".to_string());
+    } else if ahead_sec >= 1.0 {
+        parts.push(format!("+{}", format_time_clock(ahead_sec)));
+    } else if cached_pct > 0 {
+        parts.push(format!("{cached_pct}%"));
+    }
+
+    if status.cached_bytes > 0 {
+        parts.push(format_compact_bytes(status.cached_bytes));
+    }
+
+    text_el.set_text_content(Some(&parts.join(" • ")));
+
+    let budget_str = if status.max_disk_bytes > 0 {
+        format_compact_bytes(status.max_disk_bytes)
+    } else {
+        "Auto".to_string()
+    };
+    let tooltip = format!(
+        "OpenTube DVR ({mode_lbl}) — State: {} | Speed: {} | Cached: {} / {} ({cached_pct}%, +{} ahead) | Downloaded: {} | Reconnects: {}\nSeek bar: Red = played • White = player MSE buffer • Blue = OpenTube DVR buffer",
+        if status.state.is_empty() { "Idle" } else { &status.state },
+        if status.speed_bps > 0 {
+            format_live_speed(status.speed_bps)
+        } else {
+            "0 KB/s (idle)".to_string()
+        },
+        format_compact_bytes(status.cached_bytes),
+        budget_str,
+        format_time_clock(ahead_sec),
+        format_compact_bytes(status.total_downloaded_bytes),
+        status.reconnects,
+    );
+    let _ = pill.set_attribute("title", &tooltip);
+}
+
 fn wire_player_controls(
     store: &AppStore,
     watch: &WatchSessionResponse,
@@ -1530,8 +1663,8 @@ fn wire_player_controls(
         })
     };
 
-    // Poll OpenTube's local DVR container buffer status every 1.5s so the seek bar visually shows
-    // deep read-ahead & retained DVR segments beyond the browser's MSE SourceBuffer.
+    // Poll OpenTube's local DVR container & live download telemetry every 1s so the seek bar
+    // and toolbar pill show real-time download rate, active segment progress, and look-ahead depth.
     {
         thread_local! {
             static DVR_POLL_INTERVAL: Cell<Option<i32>> = const { Cell::new(None) };
@@ -1547,7 +1680,9 @@ fn wire_player_controls(
             let dvr_ranges_poll = dvr_ranges.clone();
             let sync_poll = sync_ui.clone();
             let st_poll = store.clone();
-            let cb = Closure::<dyn FnMut()>::new(move || {
+            let vid_poll = video_el.clone();
+
+            let poll_once = Rc::new(move || {
                 let still_active = ACTIVE_VIDEO_ID.with(|id| *id.borrow() == vid_id)
                     && dom::by_id("seek-buffered").is_some();
                 if !still_active {
@@ -1559,21 +1694,33 @@ fn wire_player_controls(
                     return;
                 }
                 if st_poll.borrow().using_fallback {
+                    if let Some(pill) = dom::by_id("dvr-status-pill") {
+                        let _ = pill.class_list().add_1("hidden");
+                    }
                     return;
                 }
                 let url = dvr_url.clone();
                 let ranges_c = dvr_ranges_poll.clone();
                 let su = sync_poll.clone();
+                let vid_c = vid_poll.clone();
                 spawn_local(async move {
                     if let Some(status) = tauri_ipc::fetch_dvr_status(&url).await {
-                        *ranges_c.borrow_mut() = status.ranges;
+                        *ranges_c.borrow_mut() = status.ranges.clone();
+                        let dur = effective_duration(&vid_c, fallback_len);
+                        let cur = vid_c.current_time().max(0.0);
+                        update_dvr_toolbar_pill(&status, cur, dur);
                         su();
                     }
                 });
             });
+
+            // Trigger an immediate initial poll so telemetry appears right away on load.
+            poll_once();
+            let poll_tick = poll_once.clone();
+            let cb = Closure::<dyn FnMut()>::new(move || poll_tick());
             if let Ok(id) = dom::window().set_interval_with_callback_and_timeout_and_arguments_0(
                 cb.as_ref().unchecked_ref(),
-                1500,
+                1000,
             ) {
                 DVR_POLL_INTERVAL.with(|cell| cell.set(Some(id)));
             }

@@ -180,6 +180,20 @@ pub struct DvrStatus {
     pub max_disk_bytes: u64,
     #[serde(default)]
     pub prefetching: bool,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub speed_bps: u64,
+    #[serde(default)]
+    pub total_downloaded_bytes: u64,
+    #[serde(default)]
+    pub in_flight_bytes: u64,
+    #[serde(default)]
+    pub in_flight_total_bytes: u64,
+    #[serde(default)]
+    pub backoff_ms: u64,
+    #[serde(default)]
+    pub reconnects: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]

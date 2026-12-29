@@ -296,12 +296,12 @@
           // Keep a small 0.5s rebuffer cushion after seeks/stalls so playback does not immediately
           // starve and loop into gap-jumps on 1-frame readiness.
           rebufferingGoal: 0.5,
-          // Keep Chromium/WebView2's MSE SourceBuffer lean (12s ahead / 8s behind) so 100+ Mbps
+          // Keep Chromium/WebView2's MSE SourceBuffer lean (10s ahead / 5s behind) so 100+ Mbps
           // 4K60 clusters (50-78 MB each) stay safely inside the browser's ~150 MiB SourceBuffer
           // quota without QuotaExceededError stalls. Deep multi-minute read-ahead and full DVR
-          // retention live in OpenTube's local disk-backed DVR container in Rust.
-          bufferingGoal: 12,
-          bufferBehind: 8,
+          // retention live in OpenTube's local RAM/Disk DVR container in Rust.
+          bufferingGoal: 10,
+          bufferBehind: 5,
           // Limit MSE-side prefetch to 1 segment while Rust's proactive DVR worker streams future
           // segments into the local container ahead of the playhead.
           segmentPrefetchLimit: 1,

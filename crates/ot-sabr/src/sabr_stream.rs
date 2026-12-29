@@ -10,7 +10,7 @@
 //!   background downloads when the user seeks or switches quality.
 //! - Dual-track video+audio co-fetching on startup and seeks when companion audio is unbuffered.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
@@ -72,6 +72,16 @@ const DVR_POST_PACING: Duration = Duration::from_millis(150);
 const DVR_BACKOFF_COOLDOWN: Duration = Duration::from_secs(10);
 /// Minimum remaining disk budget required before launching another proactive DVR prefetch.
 const DVR_PREFETCH_MIN_HEADROOM_BYTES: u64 = 96 * 1024 * 1024;
+/// Throughput baseline (4 MB/s) proving the user has a fast link before collapse detection activates.
+const FAST_LINK_THRESHOLD_BPS: i64 = 4_000_000;
+/// Rolling rate below which a previously fast link is treated as a poisoned/throttled edge socket.
+const COLLAPSE_RATE_BPS: u64 = 550_000;
+/// Minimum elapsed time on one stream before evaluating throttled-connection collapse.
+const COLLAPSE_MIN_ELAPSED: Duration = Duration::from_secs(7);
+/// Rolling throughput sampling window for throttled-connection collapse detection.
+const COLLAPSE_WINDOW: Duration = Duration::from_secs(5);
+/// Rolling window used to compute live real-time MB/s for the Watch toolbar telemetry pill.
+const LIVE_SPEED_WINDOW: Duration = Duration::from_millis(2500);
 
 const ENABLED_TRACK_VIDEO_AND_AUDIO: i32 = 0;
 const ENABLED_TRACK_AUDIO_ONLY: i32 = 1;
@@ -146,7 +156,8 @@ impl Default for SabrDvrOptions {
     }
 }
 
-/// Snapshot of a SABR session's local DVR container buffer state (exposed to the Watch seek bar).
+/// Snapshot of a SABR session's local DVR container buffer and live real-time download telemetry
+/// (exposed to the Watch seek bar and toolbar status pill).
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DvrStatusSnapshot {
@@ -165,6 +176,67 @@ pub struct DvrStatusSnapshot {
     pub max_disk_bytes: u64,
     /// True while the background DVR worker is actively pre-fetching future segments.
     pub prefetching: bool,
+    /// Live transfer state (`"Idle"`, `"Fetching"`, `"DVR Prefetch"`, `"Reconnecting"`, `"Backoff"`).
+    pub state: String,
+    /// Live rolling download throughput in bytes/sec over the last ~2.5 seconds.
+    pub speed_bps: u64,
+    /// Total network bytes downloaded across this playback session.
+    pub total_downloaded_bytes: u64,
+    /// Bytes downloaded so far for the currently active video segment (0 when idle).
+    pub in_flight_bytes: u64,
+    /// Expected total byte length of the currently active video segment (0 when unknown/idle).
+    pub in_flight_total_bytes: u64,
+    /// Remaining server backoff delay in milliseconds (0 when not waiting).
+    pub backoff_ms: u64,
+    /// Count of throttled/collapsed connections automatically recovered in this session.
+    pub reconnects: u32,
+}
+
+/// Rolling real-time network download telemetry (NEVER locked across `.await`).
+#[derive(Debug, Default)]
+struct LiveDownloadTelemetry {
+    total_downloaded_bytes: u64,
+    recent_samples: VecDeque<(Instant, u64)>,
+    state: String,
+    in_flight_received: u64,
+    in_flight_total: u64,
+    reconnects: u32,
+}
+
+impl LiveDownloadTelemetry {
+    fn record_bytes(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.total_downloaded_bytes = self.total_downloaded_bytes.saturating_add(n);
+        self.recent_samples.push_back((now, n));
+        self.prune_old(now);
+    }
+
+    fn prune_old(&mut self, now: Instant) {
+        while let Some(&(ts, _)) = self.recent_samples.front() {
+            if now.saturating_duration_since(ts) > LIVE_SPEED_WINDOW {
+                self.recent_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn current_speed_bps(&mut self) -> u64 {
+        let now = Instant::now();
+        self.prune_old(now);
+        let Some(&(oldest, _)) = self.recent_samples.front() else {
+            return 0;
+        };
+        let total: u64 = self.recent_samples.iter().map(|&(_, b)| b).sum();
+        let span_ms = now
+            .saturating_duration_since(oldest)
+            .as_millis()
+            .max(250);
+        ((u128::from(total) * 1000) / span_ms).min(u128::from(u64::MAX)) as u64
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1066,6 +1138,8 @@ struct StreamProgress {
     /// detection only fires on true idle hangs, never mid-transfer on 75+ MB 4K60 segments.
     last_activity: Instant,
     bytes_received: u64,
+    /// Set true if a previously fast link suddenly collapsed to < 550 KB/s (poisoned edge socket).
+    throttled_collapse: bool,
 }
 
 impl Default for StreamProgress {
@@ -1081,6 +1155,7 @@ impl Default for StreamProgress {
             stream_error: None,
             last_activity: Instant::now(),
             bytes_received: 0,
+            throttled_collapse: false,
         }
     }
 }
@@ -1287,6 +1362,8 @@ struct SabrInner {
     dvr_prefetching: AtomicBool,
     /// Lazily spawned background DVR read-ahead task handle (aborted cleanly on session drop).
     dvr_task_handle: StdMutex<Option<tokio::task::AbortHandle>>,
+    /// Real-time network download speed, active segment progress, and reconnect counters.
+    telemetry: StdMutex<LiveDownloadTelemetry>,
 }
 
 impl std::fmt::Debug for SabrInner {
@@ -1416,6 +1493,7 @@ impl SabrSessionState {
                 dvr_paused: AtomicBool::new(false),
                 dvr_prefetching: AtomicBool::new(false),
                 dvr_task_handle: StdMutex::new(None),
+                telemetry: StdMutex::new(LiveDownloadTelemetry::default()),
             }),
         }
     }
@@ -1429,11 +1507,20 @@ impl SabrSessionState {
         self.inner.dvr_notify.notify_waiters();
     }
 
-    /// Returns a live snapshot of cached DVR time ranges and disk/RAM utilization for the seek bar.
+    /// Returns a live snapshot of cached DVR time ranges, RAM/Disk usage, and real-time download stats.
     pub async fn dvr_status(&self) -> DvrStatusSnapshot {
-        let (v_key, a_key) = {
+        let (v_key, a_key, backoff_ms) = {
             let net = self.inner.net.lock().expect("sabr net lock");
-            (net.active_video_key.clone(), net.active_audio_key.clone())
+            let rem_backoff = net
+                .backoff_until
+                .and_then(|d| d.checked_duration_since(Instant::now()))
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            (
+                net.active_video_key.clone(),
+                net.active_audio_key.clone(),
+                rem_backoff,
+            )
         };
         let tracks = self.inner.tracks.read().await;
         let ranges = v_key
@@ -1461,6 +1548,31 @@ impl SabrSessionState {
         } else {
             "disk".to_string()
         };
+        let prefetching = self.inner.dvr_prefetching.load(Ordering::Acquire);
+        let fg_active = self.inner.foreground_waiters.load(Ordering::Acquire) > 0;
+        let (speed_bps, total_downloaded_bytes, in_flight_bytes, in_flight_total_bytes, raw_state, reconnects) = {
+            let mut tel = self.inner.telemetry.lock().expect("telemetry lock");
+            let speed = tel.current_speed_bps();
+            (
+                speed,
+                tel.total_downloaded_bytes,
+                tel.in_flight_received,
+                tel.in_flight_total,
+                tel.state.clone(),
+                tel.reconnects,
+            )
+        };
+        let state = if backoff_ms > 0 {
+            "Backoff".to_string()
+        } else if !raw_state.is_empty() && raw_state != "Idle" {
+            raw_state
+        } else if fg_active {
+            "Fetching".to_string()
+        } else if prefetching {
+            "DVR Prefetch".to_string()
+        } else {
+            "Idle".to_string()
+        };
         DvrStatusSnapshot {
             mode,
             ranges,
@@ -1468,7 +1580,14 @@ impl SabrSessionState {
             ram_bytes,
             disk_bytes,
             max_disk_bytes: self.inner.dvr_options.max_bytes,
-            prefetching: self.inner.dvr_prefetching.load(Ordering::Acquire),
+            prefetching,
+            state,
+            speed_bps,
+            total_downloaded_bytes,
+            in_flight_bytes,
+            in_flight_total_bytes,
+            backoff_ms,
+            reconnects,
         }
     }
 
@@ -1595,10 +1714,15 @@ impl SabrSessionState {
 
         if include_target_range {
             if let Some(track) = guard.get(&target_key) {
-                if let Some(br) =
-                    track.buffered_range_before(SabrNetworkState::format_id_for(fmt), missing_start)
-                {
-                    ranges.push(br);
+                // Only attach target-track `BufferedRange` when no exact segment index is parsed;
+                // when `SegmentIndex` gives exact timestamps, omitting target `BufferedRange`
+                // avoids YouTube's server-side trickle pacing and preserves full burst speed.
+                if track.segment_index.is_none() {
+                    if let Some(br) = track
+                        .buffered_range_before(SabrNetworkState::format_id_for(fmt), missing_start)
+                    {
+                        ranges.push(br);
+                    }
                 }
             }
         }
@@ -1843,6 +1967,7 @@ impl SabrSessionState {
                     sabr_error: prog.sabr_error.clone(),
                     protection_rejected: prog.protection_rejected,
                     stream_error: prog.stream_error.clone(),
+                    throttled_collapse: prog.throttled_collapse,
                 };
                 (prog.finished, off, prog.last_activity, snap)
             };
@@ -2014,6 +2139,8 @@ impl SabrSessionState {
         let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
         let mut total_backoff_ms = 0u64;
         let mut transient_http_retries = 0u32;
+        let mut fresh_socket_retries = 0u32;
+        let mut use_fresh_client = false;
         let mut own_launches = 0usize;
 
         for _attempt in 0..MAX_SABR_ATTEMPTS {
@@ -2131,7 +2258,15 @@ impl SabrSessionState {
                         (url, encoded, v_key, a_key, inc_v, inc_a)
                     };
 
-                    let mut req_builder = http
+                    let fresh_client = if use_fresh_client {
+                        use_fresh_client = false;
+                        build_fresh_sabr_client()
+                    } else {
+                        None
+                    };
+                    let active_http = fresh_client.as_ref().unwrap_or(http);
+
+                    let mut req_builder = active_http
                         .post(&url)
                         .header(reqwest::header::USER_AGENT, user_agent)
                         .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
@@ -2289,6 +2424,11 @@ impl SabrSessionState {
                     if snap.total_segments == 0 && snap.got_backoff_ms > 0 {
                         continue;
                     }
+                    if snap.throttled_collapse && fresh_socket_retries < 2 {
+                        fresh_socket_retries += 1;
+                        use_fresh_client = true;
+                        continue;
+                    }
 
                     // Refine `target_ms` using exact segment metadata observed in the stream.
                     let updated_missing = {
@@ -2365,6 +2505,17 @@ struct StreamOutcomeSnapshot {
     sabr_error: Option<String>,
     protection_rejected: bool,
     stream_error: Option<String>,
+    throttled_collapse: bool,
+}
+
+fn build_fresh_sabr_client() -> Option<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(25))
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .pool_max_idle_per_host(0)
+        .build()
+        .ok()
 }
 
 enum WaitStreamOutcome {
@@ -2423,6 +2574,21 @@ async fn drain_sabr_response(
     let mut received_bytes = 0usize;
     let mut stream_err: Option<String> = None;
     let mut timed_out = false;
+    let mut throttled_collapse = false;
+    let mut win_started = Instant::now();
+    let mut win_bytes = 0u64;
+    let mut seg_rx_bytes = 0u64;
+    let mut seg_total_bytes = 0u64;
+
+    if slot_is_video {
+        if let Ok(mut tel) = inner.telemetry.lock() {
+            tel.state = if waiters.load(Ordering::Acquire) > 0 {
+                "Fetching".to_string()
+            } else {
+                "DVR Prefetch".to_string()
+            };
+        }
+    }
 
     loop {
         let chunk_timeout = if waiters.load(Ordering::Acquire) > 0 {
@@ -2432,10 +2598,25 @@ async fn drain_sabr_response(
         };
         match tokio::time::timeout(chunk_timeout, resp.chunk()).await {
             Ok(Ok(Some(chunk))) => {
+                let n = chunk.len() as u64;
                 received_bytes = received_bytes.saturating_add(chunk.len());
+                win_bytes = win_bytes.saturating_add(n);
+                seg_rx_bytes = seg_rx_bytes.saturating_add(n);
                 if let Ok(mut prog) = progress.write() {
                     prog.last_activity = Instant::now();
-                    prog.bytes_received = prog.bytes_received.saturating_add(chunk.len() as u64);
+                    prog.bytes_received = prog.bytes_received.saturating_add(n);
+                }
+                if let Ok(mut tel) = inner.telemetry.lock() {
+                    tel.record_bytes(n);
+                    if slot_is_video {
+                        tel.in_flight_received = seg_rx_bytes.min(seg_total_bytes.max(seg_rx_bytes));
+                        tel.in_flight_total = seg_total_bytes;
+                        tel.state = if waiters.load(Ordering::Acquire) > 0 {
+                            "Fetching".to_string()
+                        } else {
+                            "DVR Prefetch".to_string()
+                        };
+                    }
                 }
                 match parser.push(&chunk) {
                     Ok(parts) => {
@@ -2451,10 +2632,15 @@ async fn drain_sabr_response(
                                                 companion_key.as_ref(),
                                             );
                                             let s_byte = sr as u64;
-                                            let e_byte = mh
+                                            let cl_u64 = mh
                                                 .content_length
-                                                .filter(|&n| n > 0)
-                                                .map(|n| s_byte.saturating_add(n as u64));
+                                                .filter(|&c| c > 0)
+                                                .map(|c| c as u64);
+                                            let e_byte = cl_u64.map(|c| s_byte.saturating_add(c));
+                                            if slot_is_video && seg_key == default_target_key {
+                                                seg_rx_bytes = 0;
+                                                seg_total_bytes = cl_u64.unwrap_or(0);
+                                            }
                                             if let Ok(mut prog) = progress.write() {
                                                 let tp = prog.tracks.entry(seg_key).or_default();
                                                 tp.in_flight_start_byte = Some(s_byte);
@@ -2493,8 +2679,38 @@ async fn drain_sabr_response(
                         fallback_target_ms,
                     )
                     .await;
+                    seg_rx_bytes = 0;
+                    seg_total_bytes = 0;
                     inner.notify.notify_waiters();
                     spill_all_tracks_if_needed(&inner).await;
+                }
+
+                // Detect a poisoned/throttled HTTP/2 edge socket on a previously fast link
+                // (e.g. sudden collapse from 50+ MB/s down to ~0.35 MB/s) so we can reconnect
+                // cleanly on a fresh TCP/TLS socket instead of stalling for minutes.
+                if slot_is_video
+                    && started.elapsed() >= COLLAPSE_MIN_ELAPSED
+                    && win_started.elapsed() >= COLLAPSE_WINDOW
+                {
+                    let win_ms = win_started.elapsed().as_millis().max(1) as u64;
+                    let win_bps = win_bytes.saturating_mul(1000) / win_ms;
+                    let measured_bw = inner
+                        .net
+                        .lock()
+                        .map(|n| n.measured_bandwidth_bytes_per_sec)
+                        .unwrap_or(0);
+                    win_started = Instant::now();
+                    win_bytes = 0;
+                    if measured_bw >= FAST_LINK_THRESHOLD_BPS && win_bps < COLLAPSE_RATE_BPS {
+                        throttled_collapse = true;
+                        if let Ok(mut tel) = inner.telemetry.lock() {
+                            tel.state = "Reconnecting".to_string();
+                            tel.reconnects = tel.reconnects.saturating_add(1);
+                            tel.in_flight_received = 0;
+                            tel.in_flight_total = 0;
+                        }
+                        break;
+                    }
                 }
             }
             Ok(Ok(None)) => break,
@@ -2509,11 +2725,14 @@ async fn drain_sabr_response(
         }
     }
 
-    if let Ok(mut net) = inner.net.lock() {
-        net.record_throughput(received_bytes, started.elapsed());
+    if !throttled_collapse {
+        if let Ok(mut net) = inner.net.lock() {
+            net.record_throughput(received_bytes, started.elapsed());
+        }
     }
 
-    let clean_eof = !timed_out && stream_err.is_none() && !parser.has_trailing_bytes();
+    let clean_eof =
+        !timed_out && !throttled_collapse && stream_err.is_none() && !parser.has_trailing_bytes();
     let mut batch = acc.finish(clean_eof);
     apply_control_directives(&inner, &progress, &mut batch);
 
@@ -2538,7 +2757,18 @@ async fn drain_sabr_response(
         if let Some(err) = stream_err {
             prog.stream_error = Some(err);
         }
+        prog.throttled_collapse = throttled_collapse;
         prog.finished = true;
+    }
+
+    if slot_is_video {
+        if let Ok(mut tel) = inner.telemetry.lock() {
+            tel.in_flight_received = 0;
+            tel.in_flight_total = 0;
+            if !throttled_collapse {
+                tel.state = "Idle".to_string();
+            }
+        }
     }
 
     let slot = if slot_is_video {
@@ -2717,6 +2947,7 @@ async fn dvr_prefetch_loop(
 ) {
     let mut last_target: Option<(FormatTrackKey, u64)> = None;
     let mut consecutive_stalls = 0u32;
+    let mut use_fresh_client = false;
 
     loop {
         let Some(inner) = weak.upgrade() else {
@@ -2805,15 +3036,176 @@ async fn dvr_prefetch_loop(
             continue;
         };
 
-        let next_seg: Option<IndexedSegment> = {
+        let next_video_seg: Option<IndexedSegment> = {
             let guard = inner.tracks.read().await;
             guard
                 .get(&v_key)
                 .and_then(|t| t.next_uncached_segment_in_window(cursor_ms, window_end_ms))
         };
 
-        let Some(seg) = next_seg else {
-            // Entire read-ahead window (or rest of video!) is already stored in the local DVR!
+        // If video already covers `[cursor_ms .. window_end_ms]`, also check companion audio across
+        // `[0 .. window_end_ms]` so seeking anywhere inside the DVR bar NEVER hits an audio miss!
+        let audio_gap_target: Option<(FormatTrackKey, StreamFormat, IndexedSegment)> =
+            if next_video_seg.is_none() {
+                if let Some(ref comp) = companion {
+                    if comp.has_audio && !comp.has_video {
+                        let comp_key = comp.track_cache_key();
+                        let guard = inner.tracks.read().await;
+                        guard
+                            .get(&comp_key)
+                            .and_then(|t| t.next_uncached_segment_in_window(0, window_end_ms))
+                            .map(|seg| (comp_key, comp.clone(), seg))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let Some(seg) = next_video_seg else {
+            if let Some((a_key, a_fmt, a_seg)) = audio_gap_target {
+                // Respect backoff & foreground priority before filling a tiny audio DVR gap.
+                if let Some(deadline) = backoff_until {
+                    if deadline > Instant::now() {
+                        inner.dvr_prefetching.store(false, Ordering::Release);
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            inner.dvr_notify.notified(),
+                        )
+                        .await;
+                        continue;
+                    }
+                }
+                let Ok(_gate) = inner.fetch_gate.try_lock() else {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(200),
+                        inner.dvr_notify.notified(),
+                    )
+                    .await;
+                    continue;
+                };
+                if inner.dvr_paused.load(Ordering::Acquire)
+                    || inner.foreground_waiters.load(Ordering::Acquire) > 0
+                    || inner
+                        .active_audio_stream
+                        .lock()
+                        .ok()
+                        .is_some_and(|g| g.is_some())
+                {
+                    continue;
+                }
+                let (init_ids, buffered_ranges) = {
+                    let guard = inner.tracks.read().await;
+                    let mut init_ids = Vec::with_capacity(1);
+                    if guard.get(&a_key).is_some_and(|t| t.has_init_header(&a_fmt)) {
+                        init_ids.push(SabrNetworkState::format_id_for(&a_fmt));
+                    }
+                    let ranges = vec![TrackBuffer::full_discard_buffered_range(
+                        SabrNetworkState::format_id_for(&v_fmt),
+                    )];
+                    (init_ids, ranges)
+                };
+                let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
+                let req_time_ms = a_seg.start_ms.clamp(0, max_ms);
+                let (url, encoded) = {
+                    let mut net = inner.net.lock().expect("sabr net lock");
+                    let abr_req = net.build_request(
+                        &a_fmt,
+                        req_time_ms,
+                        false,
+                        init_ids,
+                        buffered_ranges,
+                    );
+                    let encoded = abr_req.encode_to_vec();
+                    net.request_number = net.request_number.saturating_add(1);
+                    let url = if net.current_url.contains('?') {
+                        format!("{}&rn={}", net.current_url, net.request_number)
+                    } else {
+                        format!("{}?rn={}", net.current_url, net.request_number)
+                    };
+                    (url, encoded)
+                };
+                let mut req_builder = http
+                    .post(&url)
+                    .header(reqwest::header::USER_AGENT, &user_agent)
+                    .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                    .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
+                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                    .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+                    .header(reqwest::header::REFERER, "https://www.youtube.com/")
+                    .body(encoded);
+                if let Some(ref cookie) = cookie_header {
+                    req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
+                }
+                inner.dvr_prefetching.store(true, Ordering::Release);
+                let started = Instant::now();
+                let resp_opt = tokio::select! {
+                    biased;
+                    _ = inner.foreground_notify.notified() => None,
+                    res = req_builder.send() => Some(res),
+                };
+                let Ok(resp) = (match resp_opt {
+                    Some(Ok(r)) if r.status().is_success() => Ok(r),
+                    _ => Err(()),
+                }) else {
+                    inner.dvr_prefetching.store(false, Ordering::Release);
+                    drop(_gate);
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        inner.dvr_notify.notified(),
+                    )
+                    .await;
+                    continue;
+                };
+                let sid = inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+                let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
+                let waiters = Arc::new(AtomicUsize::new(0));
+                let join = tokio::spawn(drain_sabr_response(
+                    Arc::clone(&inner),
+                    sid,
+                    false,
+                    resp,
+                    started,
+                    Arc::clone(&progress),
+                    Arc::clone(&waiters),
+                    a_fmt.itag,
+                    a_key.clone(),
+                    Some(v_key.clone()),
+                    req_time_ms,
+                ));
+                let active = ActiveStream {
+                    id: sid,
+                    video_key: Some(v_key.clone()),
+                    audio_key: Some(a_key.clone()),
+                    includes_video: false,
+                    includes_audio: true,
+                    requested_time_ms: req_time_ms,
+                    need_video_init: false,
+                    need_audio_init: false,
+                    waiters,
+                    progress: Arc::clone(&progress),
+                    abort_handle: join.abort_handle(),
+                };
+                if let Ok(mut guard) = inner.active_audio_stream.lock() {
+                    *guard = Some(active);
+                }
+                inner.notify.notify_waiters();
+                drop(_gate);
+                loop {
+                    let done = progress.read().map(|p| p.finished).unwrap_or(true);
+                    if done {
+                        break;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_secs(2), inner.notify.notified())
+                        .await;
+                }
+                continue;
+            }
+
+            // Entire video + audio read-ahead window (or full video!) is cached in the local DVR!
             inner.dvr_prefetching.store(false, Ordering::Release);
             consecutive_stalls = 0;
             last_target = None;
@@ -2962,7 +3354,15 @@ async fn dvr_prefetch_loop(
             )
         };
 
-        let mut req_builder = http
+        let fresh_client = if use_fresh_client {
+            use_fresh_client = false;
+            build_fresh_sabr_client()
+        } else {
+            None
+        };
+        let active_http = fresh_client.as_ref().unwrap_or(&http);
+
+        let mut req_builder = active_http
             .post(&url)
             .header(reqwest::header::USER_AGENT, &user_agent)
             .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
@@ -3049,12 +3449,19 @@ async fn dvr_prefetch_loop(
 
         // Wait until this DVR drain finishes (or gets preempted by a foreground seek).
         loop {
-            let (done, got_backoff) = progress
+            let (done, got_backoff, collapsed) = progress
                 .read()
-                .map(|p| (p.finished, p.got_backoff_ms))
-                .unwrap_or((true, 0));
+                .map(|p| (p.finished, p.got_backoff_ms, p.throttled_collapse))
+                .unwrap_or((true, 0, false));
             if done {
-                if got_backoff > 0 {
+                if collapsed {
+                    use_fresh_client = true;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        inner.dvr_notify.notified(),
+                    )
+                    .await;
+                } else if got_backoff > 0 {
                     inner.dvr_prefetching.store(false, Ordering::Release);
                     let notified = inner.dvr_notify.notified();
                     let _ = tokio::time::timeout(DVR_BACKOFF_COOLDOWN, notified).await;
