@@ -31,10 +31,37 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 - Added an interactive **Clip Scrubber** bar on the Watch page with draggable In/Out handles, `I`/`O` Mark In/Out keyboard shortcuts, live clip preview, and frame-accurate clip timestamp alignment (`v0.4.1`).
 - Added headless `ot-cli download` and `ot-cli clip` subcommands with CDP BotGuard and `ffprobe` verification (`v0.5.0`).
 
-### 10. FreeTube-Style Player Overlay Settings Menu & Quality Persistence *(Implemented — v0.6.1–v0.7.1)*
+### 10. FreeTube-Style Player Overlay Settings Menu & Quality Persistence *(Implemented — v0.6.1–v0.8.2)*
 - Removed dark bottom shading over the video player controls (`v0.6.1`).
-- Added a FreeTube-style translucent frosted-glass settings menu overlayed directly on the video player (`v0.7.0`), triggered by a gear icon with red `HD`/`4K`/`8K` quality badge in the bottom-right control bar (`Captions (c)`, `Playback speed`, `Resolution`, and `Loop`), working seamlessly in normal, theater, and fullscreen modes and staying synced with toolbar dropdowns and keyboard shortcuts.
-- Preserved manually selected resolution across Watch **Reload** (`v0.7.1`) instead of reverting to the Settings default quality.
+- Added a FreeTube-style translucent frosted-glass settings menu overlayed directly on the video player (`v0.7.0`), triggered by a gear icon with red `HD`/`4K`/`8K` quality badge in the bottom-right control bar (`Captions (c)`, `Playback speed`, `Resolution`, `Rotation (r)`, and `Loop`), working seamlessly in normal, theater, and fullscreen modes and staying synced with toolbar dropdowns and keyboard shortcuts.
+- Preserved manually selected resolution, speed, captions, audio language, volume/mute, loop, audio-only, theater, and rotation overrides across Watch **Reload** (`v0.7.1`, `v0.8.2`, `v0.9.0`) while resetting cleanly on new videos.
+
+### 11. Multi-Language Audio, Audio-Only DASH & `exp=xpe` Captions *(Implemented — v0.8.0–v0.8.2)*
+- Exposed selectable multi-language audio tracks in the Watch toolbar & DASH MPD (`Role=main` vs `dub`), preferring Original audio by default over auto-dubbed tracks.
+- Routed **Audio-Only** mode through dedicated audio-only Shaka DASH MPDs with a clean thumbnail backdrop card.
+- Fixed PO-token `exp=xpe` caption requests with automatic mobile InnerTube fallback and normalized `json3`/XML/WebVTT subtitle conversion.
+- Tidied the Watch toolbar into two balanced rows and opened the main window directly at saved bounds without startup jump (`v0.8.1`).
+
+### 12. Linux WebKitGTK & HiDPI Hardening *(Implemented — v0.8.3–v0.8.5)*
+- Replaced blocked `window.confirm`/`window.prompt` calls with native in-app confirmation/input modals (`v0.8.3`).
+- Styled native `<select>` dropdowns for readability under Linux WebKitGTK (`v0.8.4`).
+- Persisted window bounds in logical units on Linux HiDPI displays (`v0.8.5`).
+
+### 13. Live 90° Video Rotation & Compile-Time About Build Timestamp *(Implemented — v0.9.0)*
+- Added 90° Left / Right video rotation during playback (`R` / `Shift+R`, player overlay & toolbar buttons, and Settings gear `Rotation (r)` submenu for `0°`, `90° Right`, `180°`, `90° Left (270°)`), with exact contain-fit scaling across Normal, Theater, Fullscreen, and portrait displays via `ResizeObserver` and upright rotated canvas screenshots.
+- Injected an automatic compile-time UTC build date & time (`apps/desktop/ui-wasm/build.rs` → `OPENTUBE_BUILD_TIMESTAMP`) displayed beside the version in **Settings → About**.
+
+### 14. Local RAM/Disk DVR Look-Ahead Buffer, 4K60 Stall Recovery & Live Download Telemetry *(Implemented — v0.8.6–v0.8.8, v0.10.0–v0.10.1)*
+- **Exact `sidx`/`Cues` Seek Indexing & Non-Blocking SABR Draining (`v0.8.6`–`v0.8.8`):** Parsed MP4 `sidx` and WebM `Cues` tables (`segment_index.rs`) for single-RTT seeks, split video and audio into independent active-stream slots, added dual-track companion audio co-fetching, and added atomic waiter-guarded coalescing so concurrent prefetch/audio requests never mutually abort.
+- **Proactive Local DVR Buffer (`v0.10.0`):** Added a disk-backed container (`dvr_store.rs`) and proactive background look-ahead worker (`dvr_prefetch_loop`) configurable under **Settings → Player → DVR Look-Ahead Buffer**:
+  - **RAM mode (default):** Zero disk writes, microsecond zero-copy reads, dynamic **Auto** sizing up to **50% of available free RAM (up to 64 GB)** via Win32 `GlobalMemoryStatusEx` / Linux `/proc/meminfo`, plus manual **2 GB–64 GB** presets and live detected RAM readout.
+  - **Disk mode:** Keeps 96 MiB hot RAM per track and spills segments into an ephemeral `.dvr` temp file (up to configured limit, automatically deleted on session drop and proxy startup).
+  - **Configurable Look-Ahead Window:** `Off`, `1m`, `3m` (default), `5m`, `10m`, `30m`, or `Full Video`.
+  - Tuned Shaka Player's browser MSE window (`bufferingGoal: 10`, `bufferBehind: 5`, `rebufferingGoal: 0.5`, `segmentPrefetchLimit: 1`) to stay safely inside Chromium's ~150 MiB `SourceBuffer` quota on 100+ Mbps 4K60 streams while Rust's DVR owns the deep buffer.
+- **Audio Gap Filling, Connection Recovery & Real-Time Telemetry (`v0.10.1`):**
+  - Extended `dvr_prefetch_loop` to fill any missing companion audio segments across the DVR window so seeking inside buffered video never stalls on an audio miss.
+  - Added activity-based stall timeouts and rolling throughput-collapse detection that drops poisoned/throttled HTTP/2 connections (`< 550 KB/s` on a proven `>= 4 MB/s` link) and reconnects cleanly on a fresh TCP/TLS socket.
+  - Added a live **DVR & Download Telemetry Pill** in the Watch toolbar (showing mode, live `MB/s`, active segment progress, `+ahead` time / `%`, total cached RAM/Disk, and `Reconnecting…` / `Backoff` status with a seek-bar legend tooltip) plus a crisp sky-blue DVR buffer layer on the seek bar.
 
 ### Upcoming Premiere Detection, Badges & Hide Toggle *(Implemented)*
 - Detect unviewable scheduled premieres across InnerTube `lockupViewModel`, `videoRenderer`, watch `LIVE_STREAM_OFFLINE` payloads, and low-view RSS subscription entries (enriched automatically via InnerTube).
