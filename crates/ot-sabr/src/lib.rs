@@ -3,6 +3,7 @@
 
 pub mod dash;
 pub mod downloader;
+pub mod dvr_store;
 pub mod error;
 pub mod protos;
 pub mod proxy;
@@ -16,7 +17,10 @@ pub use dash::{
 pub use downloader::{
     download_direct_url_to_file, download_sabr_tracks, DownloadProgressTick, SabrDownloadSpec,
 };
+pub use dvr_store::{DvrStore, DEFAULT_MAX_DVR_DISK_BYTES};
 pub use error::{Result, SabrError};
 pub use proxy::{MediaProxyServer, ProxyBackoffCallback, RegisteredSession};
-pub use sabr_stream::{decode_base64_flex, SabrBackoffCallback, SabrSessionConfig};
+pub use sabr_stream::{
+    decode_base64_flex, DvrStatusSnapshot, SabrBackoffCallback, SabrDvrOptions, SabrSessionConfig,
+};
 pub use ump::{UmpPart, UmpPartId};

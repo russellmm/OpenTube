@@ -285,6 +285,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            commands::get_system_memory_info,
             commands::get_settings,
             commands::save_settings,
             commands::list_subscriptions,

@@ -629,11 +629,18 @@ html, body {
   pointer-events: none;
 }
 
+.seek-dvr-range {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(147, 197, 253, 0.36);
+}
+
 .seek-buffered-range {
   position: absolute;
   top: 0;
   bottom: 0;
-  background: rgba(255, 255, 255, 0.45);
+  background: rgba(255, 255, 255, 0.48);
 }
 
 .seek-hover-bar {

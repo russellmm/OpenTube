@@ -56,6 +56,9 @@ extern "C" {
         degrees: i32,
     ) -> i32;
 
+    #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = fetchDvrStatus)]
+    fn js_fetch_dvr_status(url: &str) -> js_sys::Promise;
+
     #[wasm_bindgen(js_namespace = ["window", "otBridge"], js_name = captureScreenshot)]
     fn js_capture_screenshot(
         video_el: &HtmlVideoElement,
@@ -139,6 +142,8 @@ pub struct WatchSessionResponse {
     pub manifest_url: String,
     #[serde(default)]
     pub audio_manifest_url: String,
+    #[serde(default)]
+    pub dvr_status_url: String,
     pub muxed_stream_url: Option<String>,
     pub formats: Vec<ProxiedFormat>,
     #[serde(default)]
@@ -155,6 +160,34 @@ pub struct RemotePlaylistPage {
     pub summary: PlaylistSummary,
     pub videos: Vec<VideoSummary>,
     pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct DvrStatus {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub ranges: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub cached_bytes: u64,
+    #[serde(default)]
+    pub ram_bytes: u64,
+    #[serde(default)]
+    pub disk_bytes: u64,
+    #[serde(default)]
+    pub max_disk_bytes: u64,
+    #[serde(default)]
+    pub prefetching: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMemoryInfo {
+    pub total_mb: u64,
+    pub available_mb: u64,
+    pub auto_ram_dvr_mb: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -859,4 +892,22 @@ pub async fn open_downloaded_path(path: &str, reveal_folder: bool) -> Result<(),
         },
     )
     .await
+}
+
+pub async fn get_system_memory_info() -> Option<SystemMemoryInfo> {
+    invoke_no_args::<Option<SystemMemoryInfo>>("get_system_memory_info")
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn fetch_dvr_status(url: &str) -> Option<DvrStatus> {
+    if url.is_empty() {
+        return None;
+    }
+    let val = JsFuture::from(js_fetch_dvr_status(url)).await.ok()?;
+    if val.is_null() || val.is_undefined() {
+        return None;
+    }
+    serde_wasm_bindgen::from_value(val).ok()
 }

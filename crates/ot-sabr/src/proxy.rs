@@ -4,7 +4,7 @@
 //! WebView CORS restrictions, ensures consistent YouTube `Referer`/`Origin`/`Cookie`
 //! headers, and surfaces upstream HTTP 403/429 responses cleanly for fallback detection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
@@ -23,9 +23,11 @@ use uuid::Uuid;
 use ot_domain::{CaptionTrack, StreamFormat};
 
 use crate::dash::{build_dash_mpd_for_session, DashMpdOptions};
+use crate::dvr_store::DvrStore;
 use crate::error::Result;
 use crate::sabr_stream::{
-    parse_http_range, SabrBackoffCallback, SabrSessionConfig, SabrSessionState,
+    parse_http_range, DvrStatusSnapshot, SabrBackoffCallback, SabrDvrOptions, SabrSessionConfig,
+    SabrSessionState,
 };
 
 /// Callback invoked when a proxied SABR session waits on a server-imposed backoff timer
@@ -63,6 +65,7 @@ struct ProxyState {
     token: String,
     http: reqwest::Client,
     sessions: RwLock<HashMap<String, StoredSession>>,
+    session_order: RwLock<VecDeque<String>>,
     backoff_cb: StdRwLock<Option<ProxyBackoffCallback>>,
 }
 
@@ -94,6 +97,8 @@ pub struct MediaProxyServer {
 impl MediaProxyServer {
     /// Starts the proxy server on `127.0.0.1:0` with a fresh random access token.
     pub async fn start() -> Result<Self> {
+        DvrStore::cleanup_stale_files();
+
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let token = Uuid::new_v4().to_string();
@@ -109,6 +114,7 @@ impl MediaProxyServer {
             token: token.clone(),
             http,
             sessions: RwLock::new(HashMap::new()),
+            session_order: RwLock::new(VecDeque::new()),
             backoff_cb: StdRwLock::new(None),
         });
 
@@ -117,6 +123,7 @@ impl MediaProxyServer {
             .route("/manifest/:session_id", get(handle_manifest))
             .route("/stream/:session_id/:itag", get(handle_stream))
             .route("/caption/:session_id/:index", get(handle_caption))
+            .route("/dvr-status/:session_id", get(handle_dvr_status))
             .with_state(Arc::clone(&state));
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
@@ -156,8 +163,19 @@ impl MediaProxyServer {
         }
     }
 
-    /// Registers a playback session and returns its unique `session_id` and manifest URL.
+    /// Registers a playback session with default DVR options and returns `(session_id, manifest_url)`.
     pub async fn register_session(&self, session: RegisteredSession) -> (String, String) {
+        self.register_session_with_dvr(session, SabrDvrOptions::default())
+            .await
+    }
+
+    /// Registers a playback session with explicit RAM/Disk DVR buffer options and returns its
+    /// unique `session_id` and manifest URL.
+    pub async fn register_session_with_dvr(
+        &self,
+        session: RegisteredSession,
+        dvr_options: SabrDvrOptions,
+    ) -> (String, String) {
         let session_id = Uuid::new_v4().to_string();
         let state_for_cb = Arc::clone(&self.state);
         let vid_for_cb = session.video_id.clone();
@@ -172,17 +190,30 @@ impl MediaProxyServer {
             }
         });
         let sabr_state = session.sabr.clone().map(|cfg| {
-            Arc::new(SabrSessionState::with_backoff_callback(
+            Arc::new(SabrSessionState::with_options(
                 cfg,
+                dvr_options,
                 Some(session_backoff_cb),
             ))
         });
         {
             let mut guard = self.state.sessions.write().await;
-            // Keep memory bounded by retaining only the latest few active sessions.
-            if guard.len() >= 16 {
-                if let Some(oldest) = guard.keys().next().cloned() {
+            let mut order = self.state.session_order.write().await;
+            // Pause proactive DVR background prefetching on prior sessions so the newly opened
+            // video gets 100% of network bandwidth, and retain at most 2 recent sessions so
+            // large RAM buffers and ephemeral `.dvr` temp files are reclaimed promptly.
+            for existing in guard.values() {
+                if let Some(ref sabr) = existing.sabr_state {
+                    sabr.pause_dvr_prefetch();
+                }
+            }
+            while guard.len() >= 2 {
+                if let Some(oldest) = order.pop_front() {
                     guard.remove(&oldest);
+                } else if let Some(any_key) = guard.keys().next().cloned() {
+                    guard.remove(&any_key);
+                } else {
+                    break;
                 }
             }
             guard.insert(
@@ -193,6 +224,7 @@ impl MediaProxyServer {
                     caption_cache: Arc::new(RwLock::new(HashMap::new())),
                 },
             );
+            order.push_back(session_id.clone());
         }
         let manifest_url = format!(
             "{}/manifest/{session_id}?token={}",
@@ -204,6 +236,11 @@ impl MediaProxyServer {
 
     pub async fn remove_session(&self, session_id: &str) {
         self.state.sessions.write().await.remove(session_id);
+        self.state
+            .session_order
+            .write()
+            .await
+            .retain(|id| id != session_id);
     }
 
     pub async fn get_session(&self, session_id: &str) -> Option<RegisteredSession> {
@@ -242,6 +279,14 @@ impl MediaProxyServer {
     pub fn caption_url(&self, session_id: &str, index: usize) -> String {
         format!(
             "{}/caption/{session_id}/{index}?token={}",
+            self.base_url(),
+            self.token
+        )
+    }
+
+    pub fn dvr_status_url(&self, session_id: &str) -> String {
+        format!(
+            "{}/dvr-status/{session_id}?token={}",
             self.base_url(),
             self.token
         )
@@ -306,6 +351,34 @@ async fn handle_health(
         return cors_error(StatusCode::FORBIDDEN);
     }
     (StatusCode::OK, cors_headers(), "ok").into_response()
+}
+
+async fn handle_dvr_status(
+    State(state): State<Arc<ProxyState>>,
+    Path(session_id): Path<String>,
+    Query(q): Query<TokenQuery>,
+) -> Response {
+    if !authorize(&state, &q) {
+        return cors_error(StatusCode::FORBIDDEN);
+    }
+    let sabr_state = {
+        let guard = state.sessions.read().await;
+        match guard.get(&session_id) {
+            Some(s) => s.sabr_state.clone(),
+            None => return cors_error(StatusCode::NOT_FOUND),
+        }
+    };
+    let snapshot = match sabr_state {
+        Some(sabr) => sabr.dvr_status().await,
+        None => DvrStatusSnapshot::default(),
+    };
+    let body = serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string());
+    let mut headers = cors_headers();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    (StatusCode::OK, headers, body).into_response()
 }
 
 async fn handle_manifest(

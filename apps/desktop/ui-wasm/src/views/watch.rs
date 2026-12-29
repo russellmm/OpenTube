@@ -1446,12 +1446,14 @@ fn wire_player_controls(
     };
 
     let last_buffered_sig: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    let dvr_ranges: Rc<RefCell<Vec<(f64, f64)>>> = Rc::new(RefCell::new(Vec::new()));
 
-    // Helper: sync play button, time label, played bar/thumb, buffered ranges, and volume
+    // Helper: sync play button, time label, played bar/thumb, DVR + MSE buffered ranges, and volume
     let sync_ui = {
         let vid = video_el.clone();
         let drag = is_dragging.clone();
         let last_buf_sig = last_buffered_sig.clone();
+        let dvr_ranges_c = dvr_ranges.clone();
         Rc::new(move || {
             let dur = effective_duration(&vid, fallback_len);
             let cur = vid.current_time().max(0.0);
@@ -1495,8 +1497,18 @@ fn wire_player_controls(
 
             if dur > 0.0 {
                 if let Some(buf_el) = dom::by_id("seek-buffered") {
-                    let ranges = vid.buffered();
                     let mut html = String::new();
+                    for &(s, e) in dvr_ranges_c.borrow().iter() {
+                        if e > s {
+                            let left = ((s / dur) * 100.0).clamp(0.0, 100.0);
+                            let right = ((e / dur) * 100.0).clamp(left, 100.0);
+                            let width = (right - left).max(0.15);
+                            html.push_str(&format!(
+                                "<div class=\"seek-dvr-range\" style=\"left:{left:.2}%;width:{width:.2}%\"></div>"
+                            ));
+                        }
+                    }
+                    let ranges = vid.buffered();
                     for i in 0..ranges.length() {
                         if let (Ok(s), Ok(e)) = (ranges.start(i), ranges.end(i)) {
                             if e > s {
@@ -1517,6 +1529,57 @@ fn wire_player_controls(
             }
         })
     };
+
+    // Poll OpenTube's local DVR container buffer status every 1.5s so the seek bar visually shows
+    // deep read-ahead & retained DVR segments beyond the browser's MSE SourceBuffer.
+    {
+        thread_local! {
+            static DVR_POLL_INTERVAL: Cell<Option<i32>> = const { Cell::new(None) };
+        }
+        DVR_POLL_INTERVAL.with(|cell| {
+            if let Some(prev) = cell.take() {
+                dom::window().clear_interval_with_handle(prev);
+            }
+        });
+        if !watch.dvr_status_url.is_empty() {
+            let dvr_url = watch.dvr_status_url.clone();
+            let vid_id = watch.details.video_id.clone();
+            let dvr_ranges_poll = dvr_ranges.clone();
+            let sync_poll = sync_ui.clone();
+            let st_poll = store.clone();
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                let still_active = ACTIVE_VIDEO_ID.with(|id| *id.borrow() == vid_id)
+                    && dom::by_id("seek-buffered").is_some();
+                if !still_active {
+                    DVR_POLL_INTERVAL.with(|cell| {
+                        if let Some(id) = cell.take() {
+                            dom::window().clear_interval_with_handle(id);
+                        }
+                    });
+                    return;
+                }
+                if st_poll.borrow().using_fallback {
+                    return;
+                }
+                let url = dvr_url.clone();
+                let ranges_c = dvr_ranges_poll.clone();
+                let su = sync_poll.clone();
+                spawn_local(async move {
+                    if let Some(status) = tauri_ipc::fetch_dvr_status(&url).await {
+                        *ranges_c.borrow_mut() = status.ranges;
+                        su();
+                    }
+                });
+            });
+            if let Ok(id) = dom::window().set_interval_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                1500,
+            ) {
+                DVR_POLL_INTERVAL.with(|cell| cell.set(Some(id)));
+            }
+            cb.forget();
+        }
+    }
 
     // Debounced buffering overlay (200ms before spinner, 1.2s before quality label) so instant
     // local-cache seeks never flicker while slow/4K seeks give crisp feedback.

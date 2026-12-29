@@ -11,17 +11,17 @@ use tauri_plugin_opener::OpenerExt;
 use ot_domain::{
     AccountActionResult, AccountStatus, AppSettings, CachedChannelFeed, CachedVideoItem,
     ChannelAbout, ChannelDetails, ChannelHome, ChannelVideoSort, ClipRange, DownloadJob,
-    DownloadMode, DownloadOptionsResponse, DownloadTarget, FfmpegStatus, HistoryEntry, PlaylistVideo,
-    SearchFilters, SearchHistoryEntry, SearchResults, SponsorAction, SponsorCategory,
-    SponsorSegment, StartDownloadRequest, StreamFormat, Subscription, UserPlaylist, VideoDetails,
-    VideoSummary,
+    DownloadMode, DownloadOptionsResponse, DownloadTarget, DvrCacheMode, FfmpegStatus,
+    HistoryEntry, PlaylistVideo, SearchFilters, SearchHistoryEntry, SearchResults, SponsorAction,
+    SponsorCategory, SponsorSegment, StartDownloadRequest, StreamFormat, Subscription,
+    UserPlaylist, VideoDetails, VideoSummary,
 };
 use ot_download::{
     build_download_options, default_downloads_dir, resolve_unique_path, suggested_filename,
 };
 use ot_innertube::{AccountCredentials, PlaylistPage};
 use ot_ipc::ImportReport;
-use ot_sabr::{decode_base64_flex, RegisteredSession, SabrSessionConfig};
+use ot_sabr::{decode_base64_flex, RegisteredSession, SabrDvrOptions, SabrSessionConfig};
 use ot_sponsorblock::SponsorBlockClient;
 use ot_storage::csv_json_import::export_subscriptions_csv;
 use ot_storage::opml::{export_opml, parse_opml};
@@ -80,6 +80,7 @@ pub struct WatchSessionResponse {
     pub playability_reason: Option<String>,
     pub manifest_url: String,
     pub audio_manifest_url: String,
+    pub dvr_status_url: String,
     pub muxed_stream_url: Option<String>,
     pub formats: Vec<ProxiedFormat>,
     pub audio_tracks: Vec<ProxiedAudioTrack>,
@@ -99,6 +100,93 @@ fn now_millis() -> i64 {
 fn snapshot_creds(state: &AppState) -> AccountCredentials {
     let mut mgr = state.account.lock().expect("account lock");
     AccountCredentials::from_manager(&mut mgr)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemMemoryInfo {
+    pub total_mb: u64,
+    pub available_mb: u64,
+    pub auto_ram_dvr_mb: u64,
+}
+
+fn compute_auto_ram_dvr_bytes(available_bytes: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    // Use up to 50% of currently available RAM while leaving at least 2 GiB free for the OS.
+    let half = available_bytes / 2;
+    let safe_margin = available_bytes.saturating_sub(2 * GIB);
+    half.min(safe_margin).clamp(512 * MIB, 64 * GIB)
+}
+
+#[cfg(windows)]
+fn query_system_memory_bytes() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        Some((status.ull_total_phys, status.ull_avail_phys))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_system_memory_bytes() -> Option<(u64, u64)> {
+    let raw = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb: Option<u64> = None;
+    let mut avail_kb: Option<u64> = None;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            avail_kb = rest.split_whitespace().next().and_then(|v| v.parse().ok());
+        }
+    }
+    let total = total_kb?.saturating_mul(1024);
+    let avail = avail_kb.unwrap_or(total_kb? / 2).saturating_mul(1024);
+    Some((total, avail))
+}
+
+#[cfg(all(not(windows), not(target_os = "linux")))]
+fn query_system_memory_bytes() -> Option<(u64, u64)> {
+    None
+}
+
+#[tauri::command]
+pub fn get_system_memory_info() -> Option<SystemMemoryInfo> {
+    const MIB: u64 = 1024 * 1024;
+    let (total_bytes, avail_bytes) = query_system_memory_bytes()?;
+    let auto_bytes = compute_auto_ram_dvr_bytes(avail_bytes);
+    Some(SystemMemoryInfo {
+        total_mb: total_bytes / MIB,
+        available_mb: avail_bytes / MIB,
+        auto_ram_dvr_mb: auto_bytes / MIB,
+    })
 }
 
 // =============================================================================
@@ -688,27 +776,51 @@ pub async fn prepare_watch(
 
     let allow_sabr = sabr_config.is_some();
 
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let use_ram = settings.dvr_cache_mode == DvrCacheMode::Ram;
+    let max_bytes = if settings.dvr_cache_limit_mb == 0 {
+        if use_ram {
+            query_system_memory_bytes()
+                .map(|(_, avail)| compute_auto_ram_dvr_bytes(avail))
+                .unwrap_or(8 * GIB)
+        } else {
+            16 * GIB
+        }
+    } else {
+        u64::from(settings.dvr_cache_limit_mb.clamp(512, 65_536)) * MIB
+    };
+    let dvr_options = SabrDvrOptions {
+        use_ram,
+        max_bytes,
+        readahead_ms: i64::from(settings.dvr_readahead_seconds.min(86_400)) * 1000,
+    };
+
     let (session_id, manifest_url) = state
         .proxy
-        .register_session(RegisteredSession {
-            video_id: payload.details.video_id.clone(),
-            title: payload.details.title.clone(),
-            author: payload.details.author.clone(),
-            thumbnail_url: payload.details.thumbnail_url.clone(),
-            is_live: payload.details.is_live,
-            is_upcoming: payload.details.is_upcoming
-                || payload.playability_status == "LIVE_STREAM_OFFLINE",
-            duration_seconds: payload.details.length_seconds,
-            formats: payload.details.formats.clone(),
-            captions: payload.details.captions.clone(),
-            user_agent: stream_ua,
-            send_browser_headers: payload.send_browser_headers,
-            cookie_header: creds.cookie_header,
-            po_token: po_token_str,
-            sabr: sabr_config,
-        })
+        .register_session_with_dvr(
+            RegisteredSession {
+                video_id: payload.details.video_id.clone(),
+                title: payload.details.title.clone(),
+                author: payload.details.author.clone(),
+                thumbnail_url: payload.details.thumbnail_url.clone(),
+                is_live: payload.details.is_live,
+                is_upcoming: payload.details.is_upcoming
+                    || payload.playability_status == "LIVE_STREAM_OFFLINE",
+                duration_seconds: payload.details.length_seconds,
+                formats: payload.details.formats.clone(),
+                captions: payload.details.captions.clone(),
+                user_agent: stream_ua,
+                send_browser_headers: payload.send_browser_headers,
+                cookie_header: creds.cookie_header,
+                po_token: po_token_str,
+                sabr: sabr_config,
+            },
+            dvr_options,
+        )
         .await;
     let audio_manifest_url = state.proxy.audio_manifest_url(&session_id);
+    let dvr_status_url = state.proxy.dvr_status_url(&session_id);
 
     let formats: Vec<ProxiedFormat> = payload
         .details
@@ -802,6 +914,7 @@ pub async fn prepare_watch(
         playability_reason: payload.playability_reason,
         manifest_url,
         audio_manifest_url,
+        dvr_status_url,
         muxed_stream_url,
         formats,
         audio_tracks,

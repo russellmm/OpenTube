@@ -2,19 +2,26 @@
 //! General, Theme, Player, Subscription, Distraction Free, Privacy, SponsorBlock,
 //! YouTube Account, Data Migration & Backup, and About.
 
+use std::cell::RefCell;
+
 use wasm_bindgen_futures::spawn_local;
 
 use ot_domain::{
-    AppSettings, DefaultViewingMode, DownloadMode, FfmpegStatus, LandingPage, ScreenshotMode,
-    SponsorCategorySetting, VideoFormatPreference, VideoViewType, WatchedProgressSavingMode,
+    AppSettings, DefaultViewingMode, DownloadMode, DvrCacheMode, FfmpegStatus, LandingPage,
+    ScreenshotMode, SponsorCategorySetting, VideoFormatPreference, VideoViewType,
+    WatchedProgressSavingMode,
 };
 
 use crate::components::show_shortcuts_modal;
 use crate::dom;
 use crate::fmt::{escape_html, parse_sponsor_action, sponsor_action_str};
 use crate::state::{apply_appearance, update_account_pill, AppStore};
-use crate::tauri_ipc;
+use crate::tauri_ipc::{self, SystemMemoryInfo};
 use crate::views::subscriptions::{handle_import_file, handle_import_freetube};
+
+thread_local! {
+    static CACHED_SYS_MEM: RefCell<Option<SystemMemoryInfo>> = const { RefCell::new(None) };
+}
 
 const ACCENT_COLORS: &[&str] = &[
     "Red", "Pink", "Purple", "Indigo", "Blue", "Cyan", "Teal", "Green", "Amber", "Orange",
@@ -36,6 +43,8 @@ pub async fn render(store: &AppStore) {
     if let Ok(ff) = tauri_ipc::check_ffmpeg().await {
         store.borrow_mut().ffmpeg = ff;
     }
+    let mem_info = tauri_ipc::get_system_memory_info().await;
+    CACHED_SYS_MEM.with(|cell| *cell.borrow_mut() = mem_info);
 
     paint_settings(store);
 }
@@ -462,6 +471,58 @@ fn render_player_panel(s: &AppSettings) -> String {
         })
         .collect();
     let vol_pct = (s.default_volume * 100.0).round() as u32;
+    let mem_info = CACHED_SYS_MEM.with(|cell| cell.borrow().clone());
+    let auto_lbl = match &mem_info {
+        Some(m) => format!(
+            "Auto (50% of Free RAM: {:.1} GB / 16 GB Disk)",
+            m.auto_ram_dvr_mb as f64 / 1024.0
+        ),
+        None => "Auto (50% of Free RAM / 16 GB Disk)".to_string(),
+    };
+    let mem_banner = match &mem_info {
+        Some(m) => format!(
+            r#"<div class="video-meta" style="margin:0 0 10px">Detected System RAM: <strong>{:.1} GB free</strong> / {:.1} GB total &bull; Auto RAM budget: <strong>{:.1} GB</strong></div>"#,
+            m.available_mb as f64 / 1024.0,
+            m.total_mb as f64 / 1024.0,
+            m.auto_ram_dvr_mb as f64 / 1024.0,
+        ),
+        None => String::new(),
+    };
+    let dvr_limit_opts: String = [
+        (0u32, auto_lbl.as_str()),
+        (2048, "2 GB"),
+        (4096, "4 GB"),
+        (8192, "8 GB"),
+        (16384, "16 GB"),
+        (32768, "32 GB"),
+        (65536, "64 GB"),
+    ]
+    .iter()
+    .map(|(mb, lbl)| {
+        format!(
+            "<option value=\"{mb}\" {}>{}</option>",
+            if s.dvr_cache_limit_mb == *mb { "selected" } else { "" },
+            escape_html(lbl)
+        )
+    })
+    .collect();
+    let dvr_ahead_opts: String = [
+        (0u32, "Off (Reactive Only)"),
+        (60, "1 minute"),
+        (180, "3 minutes (Recommended)"),
+        (300, "5 minutes"),
+        (600, "10 minutes"),
+        (1800, "30 minutes"),
+        (86400, "Full Video (Entire Stream)"),
+    ]
+    .iter()
+    .map(|(secs, lbl)| {
+        format!(
+            "<option value=\"{secs}\" {}>{lbl}</option>",
+            if s.dvr_readahead_seconds == *secs { "selected" } else { "" }
+        )
+    })
+    .collect();
 
     format!(
         r#"<section class="card">
@@ -510,6 +571,26 @@ fn render_player_panel(s: &AppSettings) -> String {
   </div>
 </section>
 <section class="card">
+  <h2>DVR Look-Ahead Buffer</h2>
+  <p class="video-meta" style="margin:0 0 8px">Pre-fetches upcoming segments ahead of playback and retains watched sections so 4K/60fps playback and scrubbing never stall. Takes effect on the next video opened (or Reload).</p>
+  {mem_banner}
+  <div class="setting-row">
+    <label for="sel-dvr-mode">DVR Storage Location</label>
+    <select id="sel-dvr-mode">
+      <option value="ram" {dvr_ram}>RAM (In-Memory — zero disk writes, fastest scrubbing)</option>
+      <option value="disk" {dvr_disk}>Disk (Temporary .dvr file — low RAM usage)</option>
+    </select>
+  </div>
+  <div class="setting-row">
+    <label for="sel-dvr-limit">Maximum DVR Buffer Size (per video)</label>
+    <select id="sel-dvr-limit">{dvr_limit_opts}</select>
+  </div>
+  <div class="setting-row">
+    <label for="sel-dvr-ahead">Proactive Look-Ahead Window</label>
+    <select id="sel-dvr-ahead">{dvr_ahead_opts}</select>
+  </div>
+</section>
+<section class="card">
   <h2>Screenshots</h2>
   <div class="setting-row">
     <label for="chk-enable-ss">Enable Screenshot Button in Player</label>
@@ -555,6 +636,8 @@ fn render_player_panel(s: &AppSettings) -> String {
         vm_fs = sel_eq(s.default_viewing_mode == DefaultViewingMode::Fullscreen),
         skip = s.default_skip_interval,
         subs = chk(s.enable_subtitles_by_default),
+        dvr_ram = sel_eq(s.dvr_cache_mode == DvrCacheMode::Ram),
+        dvr_disk = sel_eq(s.dvr_cache_mode == DvrCacheMode::Disk),
         ss_en = chk(s.enable_screenshot),
         sm_p = sel_eq(s.screenshot_mode == ScreenshotMode::PromptFolder),
         sm_d = sel_eq(s.screenshot_mode == ScreenshotMode::DefaultFolder),
@@ -630,6 +713,35 @@ fn bind_player_panel(store: &AppStore) {
         }
     });
     bind_checkbox(store, "chk-def-subs", |s, v| s.enable_subtitles_by_default = v);
+    let st = store.clone();
+    dom::on_change_id("sel-dvr-mode", move |_| {
+        if let Some(sel) = dom::by_id_select("sel-dvr-mode") {
+            let mode = match sel.value().as_str() {
+                "ram" => DvrCacheMode::Ram,
+                _ => DvrCacheMode::Disk,
+            };
+            save_settings_mut(&st, move |s| s.dvr_cache_mode = mode);
+        }
+    });
+    let st = store.clone();
+    dom::on_change_id("sel-dvr-limit", move |_| {
+        if let Some(sel) = dom::by_id_select("sel-dvr-limit") {
+            let parsed = sel.value().parse::<u32>().unwrap_or(0);
+            let mb = if parsed == 0 {
+                0
+            } else {
+                parsed.clamp(512, 65_536)
+            };
+            save_settings_mut(&st, move |s| s.dvr_cache_limit_mb = mb);
+        }
+    });
+    let st = store.clone();
+    dom::on_change_id("sel-dvr-ahead", move |_| {
+        if let Some(sel) = dom::by_id_select("sel-dvr-ahead") {
+            let secs = sel.value().parse::<u32>().unwrap_or(180).min(86_400);
+            save_settings_mut(&st, move |s| s.dvr_readahead_seconds = secs);
+        }
+    });
     bind_checkbox(store, "chk-enable-ss", |s, v| s.enable_screenshot = v);
 
     let st = store.clone();

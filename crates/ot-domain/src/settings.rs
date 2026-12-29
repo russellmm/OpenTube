@@ -65,6 +65,18 @@ pub enum VideoFormatPreference {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum DvrCacheMode {
+    /// Store DVR look-ahead segments purely in RAM up to `dvr_cache_limit_mb` (or 50% of
+    /// available free RAM when set to `0` / Auto) — zero disk writes, fastest scrubbing.
+    #[default]
+    Ram,
+    /// Spill segments beyond a 96 MiB hot-RAM window into an ephemeral temporary `.dvr` file on
+    /// disk up to `dvr_cache_limit_mb` (low RAM usage).
+    Disk,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum WatchedProgressSavingMode {
     #[default]
     Auto,
@@ -146,6 +158,11 @@ pub struct AppSettings {
     pub default_video_format: VideoFormatPreference,
     pub default_viewing_mode: DefaultViewingMode,
     pub default_skip_interval: u32,
+    pub dvr_cache_mode: DvrCacheMode,
+    /// Maximum DVR buffer size in MiB (applies to RAM in `Ram` mode, or temp `.dvr` file in `Disk` mode).
+    pub dvr_cache_limit_mb: u32,
+    /// Proactive DVR look-ahead horizon in seconds (`0` disables background prefetching).
+    pub dvr_readahead_seconds: u32,
     pub enable_subtitles_by_default: bool,
     pub default_caption_settings: String,
     pub enable_screenshot: bool,
@@ -247,6 +264,9 @@ impl Default for AppSettings {
             default_video_format: VideoFormatPreference::Dash,
             default_viewing_mode: DefaultViewingMode::Default,
             default_skip_interval: 5,
+            dvr_cache_mode: DvrCacheMode::Ram,
+            dvr_cache_limit_mb: 0,
+            dvr_readahead_seconds: 180,
             enable_subtitles_by_default: false,
             default_caption_settings: "{}".to_string(),
             enable_screenshot: false,
@@ -351,6 +371,11 @@ impl AppSettings {
         if self.default_skip_interval == 0 {
             self.default_skip_interval = 5;
         }
+        // `0` = Auto (50% of available free RAM in RAM mode / 16 GB in Disk mode).
+        if self.dvr_cache_limit_mb != 0 {
+            self.dvr_cache_limit_mb = self.dvr_cache_limit_mb.clamp(512, 65_536);
+        }
+        self.dvr_readahead_seconds = self.dvr_readahead_seconds.min(86_400);
         if self.only_show_latest_from_channel_number == 0 {
             self.only_show_latest_from_channel_number = 1;
         }

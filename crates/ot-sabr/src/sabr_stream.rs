@@ -11,28 +11,33 @@
 //! - Dual-track video+audio co-fetching on startup and seeks when companion audio is unbuffered.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use prost::Message;
+use serde::Serialize;
 use tokio::sync::{Mutex as TokioMutex, Notify, RwLock};
 
 use ot_domain::StreamFormat;
 
+use crate::dvr_store::{DvrStore, DEFAULT_MAX_DVR_DISK_BYTES};
 use crate::error::{Result, SabrError};
 use crate::protos::{
     BufferedRange, ClientAbrState, ClientInfo, FormatId, MediaHeader, NextRequestPolicy,
     SabrContext, SabrContextSendingPolicy, SabrContextUpdate, SabrError as ProtoSabrError,
     SabrRedirect, StreamProtectionStatus, StreamerContext, TimeRange, VideoPlaybackAbrRequest,
 };
-use crate::segment_index::SegmentIndex;
+use crate::segment_index::{IndexedSegment, SegmentIndex};
 use crate::ump::{parse_parts, read_varint, IncrementalUmpParser, UmpPart, UmpPartId};
 
-/// Per-track in-memory cache ceiling (192 MiB) so high-bitrate 4K60 streams (~90+ Mbps) can hold
-/// multiple 30–55 MB clusters without evicting in-flight ranges.
-const MAX_TRACK_CACHE_BYTES: usize = 192 * 1024 * 1024;
+/// Per-track hot RAM cache ceiling (96 MiB) before segments spill into the per-session disk DVR
+/// container (`DvrStore`) while remaining 100% indexed and instantly readable.
+const MAX_HOT_RAM_BYTES: usize = 96 * 1024 * 1024;
+/// Fallback per-track RAM ceiling (192 MiB) used only if the temporary disk DVR container cannot
+/// be created.
+const MAX_RAM_ONLY_CACHE_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum single `NextRequestPolicy.backoff_time_ms` wait honored by the client.
 const MAX_SINGLE_BACKOFF_MS: u64 = 15_000;
 /// Maximum cumulative backoff sleep within a single byte-range fetch.
@@ -41,18 +46,32 @@ const MAX_TOTAL_BACKOFF_MS: u64 = 15_000;
 const MAX_TRANSIENT_HTTP_RETRIES: u32 = 2;
 /// Maximum SABR protocol round-trips per byte-range request (redirect + context + seek refine).
 const MAX_SABR_ATTEMPTS: usize = 10;
-/// Idle chunk timeout inside the background UMP drain task so stalled follow-on clusters never
-/// pin an active stream slot indefinitely.
+/// Idle chunk timeout inside the background UMP drain task when no foreground caller is waiting.
 const BACKGROUND_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle chunk timeout when an active foreground player request is waiting on a large 4K60 segment.
+const FOREGROUND_CHUNK_TIMEOUT: Duration = Duration::from_secs(18);
 /// Maximum forward time window within which concurrent prefetch requests (e.g. Shaka's
-/// `segmentPrefetchLimit: 2`) coalesce onto an active stream that already has live waiters
+/// `segmentPrefetchLimit`) coalesce onto an active stream that already has live waiters
 /// instead of aborting it. Requests farther ahead are treated as user seeks and preempt cleanly.
 const MAX_COALESCE_AHEAD_MS: i64 = 25_000;
 /// Companion audio readahead target (ms) below which video SABR requests piggyback companion
 /// audio in the same round-trip so audio stays buffered with zero extra POSTs.
 const COMPANION_AUDIO_BUFFER_GOAL_MS: i64 = 25_000;
-/// Maximum wait on a single active stream before re-evaluating/re-requesting.
-const STREAM_WAIT_TIMEOUT: Duration = Duration::from_secs(45);
+/// Stall timeout (zero bytes received) before aborting a hung stream and retrying.
+/// Unlike a fixed wall-clock limit, active 75+ MB 4K60 downloads are never killed mid-transfer.
+const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Absolute upper bound on waiting for a single upstream stream even if trickling slowly.
+const STREAM_MAX_TOTAL_WAIT: Duration = Duration::from_secs(180);
+/// Proactive DVR read-ahead window ahead of the active playhead (3 minutes).
+const DVR_READAHEAD_GOAL_MS: i64 = 180_000;
+/// Stop proactive DVR prefetching after 5 minutes with no player requests (e.g. abandoned tab).
+const DVR_IDLE_CUTOFF_MS: u64 = 300_000;
+/// Polite pacing delay between consecutive proactive DVR background fetches.
+const DVR_POST_PACING: Duration = Duration::from_millis(150);
+/// Cooldown applied to the proactive DVR worker after a server backoff or transient error.
+const DVR_BACKOFF_COOLDOWN: Duration = Duration::from_secs(10);
+/// Minimum remaining disk budget required before launching another proactive DVR prefetch.
+const DVR_PREFETCH_MIN_HEADROOM_BYTES: u64 = 96 * 1024 * 1024;
 
 const ENABLED_TRACK_VIDEO_AND_AUDIO: i32 = 0;
 const ENABLED_TRACK_AUDIO_ONLY: i32 = 1;
@@ -103,19 +122,98 @@ pub struct SabrByteSlice {
     pub is_partial: bool,
 }
 
+/// Configuration controlling OpenTube's per-session local DVR look-ahead buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SabrDvrOptions {
+    /// When `true`, retain the DVR buffer purely in RAM up to `max_bytes` (zero disk writes,
+    /// fastest zero-copy scrubbing). When `false`, spill segments beyond 96 MiB hot RAM into an
+    /// ephemeral temporary `.dvr` file on disk up to `max_bytes`.
+    pub use_ram: bool,
+    /// Maximum total byte budget for this session's DVR buffer.
+    pub max_bytes: u64,
+    /// Proactive read-ahead window ahead of the active playhead in milliseconds (`0` disables
+    /// background prefetching while still keeping already-fetched segments cached).
+    pub readahead_ms: i64,
+}
+
+impl Default for SabrDvrOptions {
+    fn default() -> Self {
+        Self {
+            use_ram: false,
+            max_bytes: DEFAULT_MAX_DVR_DISK_BYTES,
+            readahead_ms: DVR_READAHEAD_GOAL_MS,
+        }
+    }
+}
+
+/// Snapshot of a SABR session's local DVR container buffer state (exposed to the Watch seek bar).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DvrStatusSnapshot {
+    /// Active DVR storage mode (`"ram"` or `"disk"`).
+    pub mode: String,
+    /// Merged `(start_sec, end_sec)` time intervals cached in RAM or the local `.dvr` file
+    /// for the currently active video (or audio-only) track.
+    pub ranges: Vec<(f64, f64)>,
+    /// Total bytes cached across all tracks (RAM + local `.dvr` disk container).
+    pub cached_bytes: u64,
+    /// Bytes currently held in RAM across all tracks.
+    pub ram_bytes: u64,
+    /// Bytes currently persisted inside this session's temporary `.dvr` disk container (`0` in RAM mode).
+    pub disk_bytes: u64,
+    /// Maximum byte budget configured for this session's DVR buffer.
+    pub max_disk_bytes: u64,
+    /// True while the background DVR worker is actively pre-fetching future segments.
+    pub prefetching: bool,
+}
+
+#[derive(Debug, Clone)]
+enum ChunkStorage {
+    Memory(Bytes),
+    Disk { file_offset: u64, len: usize },
+}
+
+impl ChunkStorage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(b) => b.len(),
+            Self::Disk { len, .. } => *len,
+        }
+    }
+
+    fn is_memory(&self) -> bool {
+        matches!(self, Self::Memory(_))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum RangeReadPart {
+    Memory(Bytes),
+    Disk { file_offset: u64, len: usize },
+}
+
 #[derive(Debug, Clone)]
 struct CachedChunk {
-    bytes: Bytes,
+    storage: ChunkStorage,
     start_ms: Option<i64>,
     duration_ms: Option<i64>,
     sequence_number: Option<i64>,
     is_init: bool,
 }
 
-/// Cached byte chunks and parsed segment index for one itag/xtags track.
+impl CachedChunk {
+    fn len(&self) -> usize {
+        self.storage.len()
+    }
+}
+
+/// Cached byte chunks (hybrid hot RAM + disk DVR container) and parsed segment index for one track.
 #[derive(Debug, Default)]
 struct TrackBuffer {
     chunks: BTreeMap<u64, CachedChunk>,
+    /// Bytes currently resident in hot RAM (`ChunkStorage::Memory`).
+    ram_bytes: usize,
+    /// Total cached bytes across both hot RAM and the local `.dvr` disk container.
     total_bytes: usize,
     segment_index: Option<SegmentIndex>,
     index_parse_attempted: bool,
@@ -123,9 +221,9 @@ struct TrackBuffer {
 }
 
 impl TrackBuffer {
-    /// Inserts a complete decoded segment into the track cache without evicting existing entries.
-    /// Call [`Self::evict_to_cap`] after reading the requested slice so high-bitrate 4K batches
-    /// never evict the requested range before it can be served.
+    /// Inserts a complete decoded segment into hot RAM without evicting existing entries.
+    /// Call [`Self::collect_spill_candidates`] / [`Self::evict_to_cap`] after serving the active
+    /// slice so high-bitrate 4K batches never evict the requested range before it can be served.
     fn insert_segment(&mut self, seg: SabrMediaSegment) {
         if seg.data.is_empty() {
             return;
@@ -155,16 +253,21 @@ impl TrackBuffer {
         if let Some(prev) = self.chunks.insert(
             offset,
             CachedChunk {
-                bytes: seg.data,
+                storage: ChunkStorage::Memory(seg.data),
                 start_ms,
                 duration_ms,
                 sequence_number: seg.header.sequence_number,
                 is_init,
             },
         ) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes.len());
+            let prev_len = prev.len();
+            self.total_bytes = self.total_bytes.saturating_sub(prev_len);
+            if prev.storage.is_memory() {
+                self.ram_bytes = self.ram_bytes.saturating_sub(prev_len);
+            }
         }
         self.total_bytes = self.total_bytes.saturating_add(added);
+        self.ram_bytes = self.ram_bytes.saturating_add(added);
         if is_init {
             self.index_parse_attempted = false;
         }
@@ -184,7 +287,7 @@ impl TrackBuffer {
     }
 
     /// Lazily parses the exact MP4 `sidx` or WebM `Cues` byte->timestamp table from the cached
-    /// init+index bytes so subsequent seeks resolve to exact milliseconds on Attempt #1.
+    /// init+index bytes so subsequent seeks and proactive DVR prefetching resolve exact timestamps.
     fn ensure_segment_index(&mut self, fmt: &StreamFormat, duration_seconds: i64) {
         if self.segment_index.is_some() || self.index_parse_attempted {
             return;
@@ -204,6 +307,130 @@ impl TrackBuffer {
             fmt.content_length,
             duration_seconds,
         );
+    }
+
+    /// Returns the first uncached indexed segment whose media falls within `[start_ms..=end_ms]`.
+    fn next_uncached_segment_in_window(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Option<IndexedSegment> {
+        let idx = self.segment_index.as_ref()?;
+        for &seg in idx.segments() {
+            if seg.end_byte <= seg.start_byte {
+                continue;
+            }
+            let seg_end_ms = seg.start_ms.saturating_add(seg.duration_ms.max(1));
+            if seg_end_ms <= start_ms {
+                continue;
+            }
+            if seg.start_ms > end_ms {
+                break;
+            }
+            if self
+                .first_missing_offset(seg.start_byte, seg.end_byte.saturating_sub(1))
+                .is_some()
+            {
+                return Some(seg);
+            }
+        }
+        None
+    }
+
+    /// Returns sorted, merged `(start_sec, end_sec)` time intervals cached in RAM or Disk.
+    fn cached_time_ranges(&self) -> Vec<(f64, f64)> {
+        let mut raw: Vec<(i64, i64)> = self
+            .chunks
+            .values()
+            .filter_map(|c| {
+                if c.is_init {
+                    return None;
+                }
+                let s = c.start_ms?;
+                let d = c.duration_ms.filter(|&d| d > 0)?;
+                Some((s.max(0), s.max(0).saturating_add(d)))
+            })
+            .collect();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        raw.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(i64, i64)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(750) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+            .into_iter()
+            .map(|(s, e)| (s as f64 / 1000.0, e as f64 / 1000.0))
+            .collect()
+    }
+
+    /// Selects non-init hot-RAM chunks outside `[protect_start..=protect_end]` to spill into the
+    /// local `.dvr` disk container so `ram_bytes` stays below `max_ram_bytes` without losing data.
+    fn collect_spill_candidates(
+        &mut self,
+        max_ram_bytes: usize,
+        protect_start: u64,
+        protect_end: u64,
+    ) -> Vec<(u64, Bytes)> {
+        self.last_protect = (protect_start, protect_end);
+        if self.ram_bytes <= max_ram_bytes {
+            return Vec::new();
+        }
+        let mut candidates: Vec<(u8, u64, u64, Bytes)> = self
+            .chunks
+            .iter()
+            .filter_map(|(&k, c)| {
+                if c.is_init {
+                    return None;
+                }
+                let ChunkStorage::Memory(ref bytes) = c.storage else {
+                    return None;
+                };
+                let end = k.saturating_add(bytes.len() as u64);
+                let overlaps = k <= protect_end && end > protect_start;
+                if overlaps {
+                    return None;
+                }
+                let behind_tier = u8::from(end <= protect_start);
+                Some((behind_tier, k.abs_diff(protect_start), k, bytes.clone()))
+            })
+            .collect();
+        // Spill farthest behind-playhead chunks first, then farthest ahead.
+        candidates.sort_by_key(|a| std::cmp::Reverse((a.0, a.1)));
+
+        let mut projected_ram = self.ram_bytes;
+        let mut out = Vec::new();
+        for (_, _, offset, bytes) in candidates {
+            if projected_ram <= max_ram_bytes {
+                break;
+            }
+            projected_ram = projected_ram.saturating_sub(bytes.len());
+            out.push((offset, bytes));
+        }
+        out
+    }
+
+    /// Converts an already-persisted hot-RAM chunk at `offset` into a disk-backed DVR entry,
+    /// freeing its RAM while keeping it 100% cached for future playback and seeking.
+    fn commit_spilled_chunk(&mut self, offset: u64, expected_len: usize, file_offset: u64) {
+        if let Some(chunk) = self.chunks.get_mut(&offset) {
+            if let ChunkStorage::Memory(ref b) = chunk.storage {
+                if b.len() == expected_len {
+                    chunk.storage = ChunkStorage::Disk {
+                        file_offset,
+                        len: expected_len,
+                    };
+                    self.ram_bytes = self.ram_bytes.saturating_sub(expected_len);
+                }
+            }
+        }
     }
 
     /// Returns true if cached media chunks already cover `[time_ms..time_ms + min_ahead_ms]`.
@@ -240,25 +467,26 @@ impl TrackBuffer {
         false
     }
 
-    /// Evicts non-init chunks outside `[protect_start..=protect_end]` until `total_bytes <= max_bytes`,
-    /// preferring chunks strictly behind the current playback offset before evicting ahead chunks.
+    /// Evicts non-init hot-RAM chunks outside `[protect_start..=protect_end]` until
+    /// `ram_bytes <= max_bytes`, preferring chunks strictly behind the current playback offset.
+    /// Used as a fallback only when the disk DVR container is unavailable or full.
     fn evict_to_cap(&mut self, max_bytes: usize, protect_start: u64, protect_end: u64) {
         self.last_protect = (protect_start, protect_end);
-        while self.total_bytes > max_bytes {
+        while self.ram_bytes > max_bytes {
             let victim = self
                 .chunks
                 .iter()
                 .filter(|(&k, c)| {
-                    if c.is_init {
+                    if c.is_init || !c.storage.is_memory() {
                         return false;
                     }
-                    let end = k.saturating_add(c.bytes.len() as u64);
+                    let end = k.saturating_add(c.len() as u64);
                     // Protect any chunk overlapping the active requested range.
                     let overlaps = k <= protect_end && end > protect_start;
                     !overlaps
                 })
                 .max_by_key(|(&k, c)| {
-                    let end = k.saturating_add(c.bytes.len() as u64);
+                    let end = k.saturating_add(c.len() as u64);
                     // Tier 1: already-played chunks strictly behind `protect_start` (farthest first).
                     // Tier 0: future chunks ahead of `protect_end` (farthest first).
                     let behind_tier = u8::from(end <= protect_start);
@@ -269,20 +497,24 @@ impl TrackBuffer {
                 break;
             };
             if let Some(removed) = self.chunks.remove(&k) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+                let len = removed.len();
+                self.total_bytes = self.total_bytes.saturating_sub(len);
+                if removed.storage.is_memory() {
+                    self.ram_bytes = self.ram_bytes.saturating_sub(len);
+                }
             }
         }
     }
 
     /// Returns the first byte offset inside `[req_start..=req_end]` missing from the cache,
-    /// or `None` if the full range is already cached.
+    /// or `None` if the full range is already cached (in RAM or on Disk).
     fn first_missing_offset(&self, req_start: u64, req_end: u64) -> Option<u64> {
         if req_end < req_start {
             return None;
         }
         let mut cursor = req_start;
         for (&chunk_start, chunk) in &self.chunks {
-            let chunk_end = chunk_start.saturating_add(chunk.bytes.len() as u64);
+            let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
             if chunk_end <= cursor {
                 continue;
             }
@@ -312,7 +544,7 @@ impl TrackBuffer {
             if chunk.is_init {
                 continue;
             }
-            let chunk_end = chunk_start.saturating_add(chunk.bytes.len() as u64);
+            let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
             if chunk_end > req_start {
                 break;
             }
@@ -469,7 +701,7 @@ impl TrackBuffer {
             let Some(s_ms) = chunk.start_ms else {
                 continue;
             };
-            let end_byte = start_byte.saturating_add(chunk.bytes.len() as u64);
+            let end_byte = start_byte.saturating_add(chunk.len() as u64);
             let dur_ms = chunk.duration_ms.unwrap_or(5_000).max(1);
             if start_byte <= req_start {
                 prev_anchor = Some((start_byte, end_byte, s_ms, dur_ms));
@@ -509,7 +741,7 @@ impl TrackBuffer {
         0
     }
 
-    /// Attempts to read `[req_start..=req_end]` cleanly from cached contiguous chunks.
+    /// Attempts to read `[req_start..=req_end]` synchronously from hot-RAM chunks only.
     fn read_range(&self, req_start: u64, req_end: u64) -> Option<Bytes> {
         if req_end < req_start {
             return Some(Bytes::new());
@@ -519,7 +751,40 @@ impl TrackBuffer {
         let mut cursor = req_start;
 
         for (&chunk_start, chunk) in &self.chunks {
-            let chunk_end = chunk_start.saturating_add(chunk.bytes.len() as u64);
+            let chunk_len = chunk.len();
+            let chunk_end = chunk_start.saturating_add(chunk_len as u64);
+            if chunk_end <= cursor {
+                continue;
+            }
+            if chunk_start > cursor {
+                return None;
+            }
+            let ChunkStorage::Memory(ref bytes) = chunk.storage else {
+                return None;
+            };
+            let local_start = (cursor - chunk_start) as usize;
+            let take = ((req_end + 1 - cursor) as usize).min(chunk_len - local_start);
+            out.extend_from_slice(&bytes[local_start..local_start + take]);
+            cursor += take as u64;
+            if cursor > req_end {
+                return Some(out.freeze());
+            }
+        }
+        None
+    }
+
+    /// Builds a hybrid RAM+Disk read plan for `[req_start..=req_end]`, returning `None` if any
+    /// byte in the requested span is not cached in either RAM or the `.dvr` container.
+    fn plan_range_read(&self, req_start: u64, req_end: u64) -> Option<Vec<RangeReadPart>> {
+        if req_end < req_start {
+            return Some(Vec::new());
+        }
+        let mut parts = Vec::new();
+        let mut cursor = req_start;
+
+        for (&chunk_start, chunk) in &self.chunks {
+            let chunk_len = chunk.len();
+            let chunk_end = chunk_start.saturating_add(chunk_len as u64);
             if chunk_end <= cursor {
                 continue;
             }
@@ -527,11 +792,23 @@ impl TrackBuffer {
                 return None;
             }
             let local_start = (cursor - chunk_start) as usize;
-            let take = ((req_end + 1 - cursor) as usize).min(chunk.bytes.len() - local_start);
-            out.extend_from_slice(&chunk.bytes[local_start..local_start + take]);
+            let take = ((req_end + 1 - cursor) as usize).min(chunk_len - local_start);
+            match &chunk.storage {
+                ChunkStorage::Memory(bytes) => {
+                    parts.push(RangeReadPart::Memory(
+                        bytes.slice(local_start..local_start + take),
+                    ));
+                }
+                ChunkStorage::Disk { file_offset, .. } => {
+                    parts.push(RangeReadPart::Disk {
+                        file_offset: file_offset.saturating_add(local_start as u64),
+                        len: take,
+                    });
+                }
+            }
             cursor += take as u64;
             if cursor > req_end {
-                return Some(out.freeze());
+                return Some(parts);
             }
         }
         None
@@ -713,7 +990,7 @@ impl SabrNetworkState {
             .measured_bandwidth_bytes_per_sec
             .max(video_bytes_per_sec.saturating_mul(3) / 2)
             .max(min_bw_for_res)
-            .clamp(2_000_000, 35_000_000);
+            .clamp(2_000_000, 60_000_000);
 
         let mut sabr_contexts = Vec::new();
         let mut unsent_sabr_contexts = Vec::new();
@@ -775,7 +1052,7 @@ struct TrackStreamProgress {
 }
 
 /// Shared progress & outcome snapshot of one active background SABR UMP stream.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct StreamProgress {
     tracks: HashMap<FormatTrackKey, TrackStreamProgress>,
     finished: bool,
@@ -785,6 +1062,27 @@ struct StreamProgress {
     sabr_error: Option<String>,
     protection_rejected: bool,
     stream_error: Option<String>,
+    /// Monotonic timestamp of the most recent HTTP chunk received from YouTube so stall
+    /// detection only fires on true idle hangs, never mid-transfer on 75+ MB 4K60 segments.
+    last_activity: Instant,
+    bytes_received: u64,
+}
+
+impl Default for StreamProgress {
+    fn default() -> Self {
+        Self {
+            tracks: HashMap::new(),
+            finished: false,
+            total_segments: 0,
+            got_redirect: false,
+            got_backoff_ms: 0,
+            sabr_error: None,
+            protection_rejected: false,
+            stream_error: None,
+            last_activity: Instant::now(),
+            bytes_received: 0,
+        }
+    }
 }
 
 /// RAII guard tracking live callers waiting on an [`ActiveStream`] (even across task cancellation).
@@ -800,6 +1098,26 @@ impl WaiterGuard {
 impl Drop for WaiterGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// RAII guard signaling that a foreground player request (cache miss or seek) is active so the
+/// proactive DVR background worker yields immediately with zero delay.
+struct ForegroundDemandGuard(Arc<SabrInner>);
+
+impl ForegroundDemandGuard {
+    fn enter(inner: &Arc<SabrInner>) -> Self {
+        inner.foreground_waiters.fetch_add(1, Ordering::AcqRel);
+        inner.foreground_notify.notify_waiters();
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for ForegroundDemandGuard {
+    fn drop(&mut self) {
+        if self.0.foreground_waiters.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.dvr_notify.notify_one();
+        }
     }
 }
 
@@ -948,6 +1266,27 @@ struct SabrInner {
     next_stream_id: AtomicU64,
     notify: Notify,
     on_backoff: Option<SabrBackoffCallback>,
+    /// DVR storage configuration (RAM vs Disk, byte budget, look-ahead horizon).
+    dvr_options: SabrDvrOptions,
+    /// Ephemeral local disk-backed DVR container (present only when `dvr_options.use_ram == false`).
+    dvr_store: Option<Arc<DvrStore>>,
+    /// Most recently served video media timestamp (ms) used to anchor proactive DVR read-ahead.
+    playback_cursor_ms: AtomicI64,
+    /// Monotonic session-relative timestamp (ms) of the last player HTTP range request.
+    last_demand_ms: AtomicU64,
+    session_started: Instant,
+    /// Count of foreground player requests currently waiting on network I/O.
+    foreground_waiters: AtomicUsize,
+    /// Wakes/cancels any in-flight DVR background POST header wait the instant a seek arrives.
+    foreground_notify: Notify,
+    /// Wakes the proactive DVR worker when playback advances or a foreground stream finishes.
+    dvr_notify: Notify,
+    /// Set true when a newer playback session supersedes this one so old sessions stop prefetching.
+    dvr_paused: AtomicBool,
+    /// True while the proactive DVR worker is actively fetching future segments.
+    dvr_prefetching: AtomicBool,
+    /// Lazily spawned background DVR read-ahead task handle (aborted cleanly on session drop).
+    dvr_task_handle: StdMutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl std::fmt::Debug for SabrInner {
@@ -956,15 +1295,17 @@ impl std::fmt::Debug for SabrInner {
             .field("tracks", &self.tracks)
             .field("net", &self.net)
             .field("has_backoff_cb", &self.on_backoff.is_some())
+            .field("has_dvr_store", &self.dvr_store.is_some())
             .finish()
     }
 }
 
 /// Thread-safe per-session SABR state shared across concurrent Range requests for one video.
 ///
-/// Track cache reads use a fast `RwLock` so cached audio/video ranges return immediately even
-/// while a large 4K segment download is draining in the background. Dropping the session cleanly
-/// aborts any active background UMP streams.
+/// Track cache reads use a fast `RwLock` (hot RAM + local `.dvr` disk container) so cached
+/// audio/video ranges return immediately even while a large 4K segment download is draining
+/// in the background. Dropping the session cleanly aborts all background tasks and removes
+/// the temporary `.dvr` file.
 #[derive(Debug)]
 pub struct SabrSessionState {
     inner: Arc<SabrInner>,
@@ -972,6 +1313,12 @@ pub struct SabrSessionState {
 
 impl Drop for SabrSessionState {
     fn drop(&mut self) {
+        self.inner.dvr_paused.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.dvr_task_handle.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
         if let Ok(mut guard) = self.inner.active_video_stream.lock() {
             if let Some(active) = guard.take() {
                 active.abort_handle.abort();
@@ -987,11 +1334,19 @@ impl Drop for SabrSessionState {
 
 impl SabrSessionState {
     pub fn new(config: SabrSessionConfig) -> Self {
-        Self::with_backoff_callback(config, None)
+        Self::with_options(config, SabrDvrOptions::default(), None)
     }
 
     pub fn with_backoff_callback(
         config: SabrSessionConfig,
+        on_backoff: Option<SabrBackoffCallback>,
+    ) -> Self {
+        Self::with_options(config, SabrDvrOptions::default(), on_backoff)
+    }
+
+    pub fn with_options(
+        config: SabrSessionConfig,
+        dvr_options: SabrDvrOptions,
         on_backoff: Option<SabrBackoffCallback>,
     ) -> Self {
         let default_video = config
@@ -1006,6 +1361,20 @@ impl SabrSessionState {
             .filter(|f| f.has_audio && !f.has_video)
             .min_by_key(|f| (f.audio_track_priority(), std::cmp::Reverse(f.bitrate.unwrap_or(0))))
             .map(StreamFormat::track_cache_key);
+        let effective_max = dvr_options
+            .max_bytes
+            .clamp(256 * 1024 * 1024, 64 * 1024 * 1024 * 1024);
+        let sanitized_dvr = SabrDvrOptions {
+            use_ram: dvr_options.use_ram,
+            max_bytes: effective_max,
+            readahead_ms: dvr_options.readahead_ms.clamp(0, 86_400_000),
+        };
+        // In RAM mode, never create a temporary disk file at all.
+        let dvr_store = if sanitized_dvr.use_ram {
+            None
+        } else {
+            DvrStore::create(sanitized_dvr.max_bytes).ok().map(Arc::new)
+        };
 
         Self {
             inner: Arc::new(SabrInner {
@@ -1036,7 +1405,70 @@ impl SabrSessionState {
                 next_stream_id: AtomicU64::new(1),
                 notify: Notify::new(),
                 on_backoff,
+                dvr_options: sanitized_dvr,
+                dvr_store,
+                playback_cursor_ms: AtomicI64::new(0),
+                last_demand_ms: AtomicU64::new(0),
+                session_started: Instant::now(),
+                foreground_waiters: AtomicUsize::new(0),
+                foreground_notify: Notify::new(),
+                dvr_notify: Notify::new(),
+                dvr_paused: AtomicBool::new(false),
+                dvr_prefetching: AtomicBool::new(false),
+                dvr_task_handle: StdMutex::new(None),
             }),
+        }
+    }
+
+    /// Pauses proactive background DVR read-ahead on this session (called when a newer video
+    /// session starts so background bandwidth goes 100% to the active video).
+    pub fn pause_dvr_prefetch(&self) {
+        self.inner.dvr_paused.store(true, Ordering::Release);
+        self.inner.dvr_prefetching.store(false, Ordering::Release);
+        self.inner.foreground_notify.notify_waiters();
+        self.inner.dvr_notify.notify_waiters();
+    }
+
+    /// Returns a live snapshot of cached DVR time ranges and disk/RAM utilization for the seek bar.
+    pub async fn dvr_status(&self) -> DvrStatusSnapshot {
+        let (v_key, a_key) = {
+            let net = self.inner.net.lock().expect("sabr net lock");
+            (net.active_video_key.clone(), net.active_audio_key.clone())
+        };
+        let tracks = self.inner.tracks.read().await;
+        let ranges = v_key
+            .as_ref()
+            .and_then(|k| tracks.get(k))
+            .map(TrackBuffer::cached_time_ranges)
+            .filter(|r| !r.is_empty())
+            .or_else(|| {
+                a_key
+                    .as_ref()
+                    .and_then(|k| tracks.get(k))
+                    .map(TrackBuffer::cached_time_ranges)
+            })
+            .unwrap_or_default();
+        let cached_bytes: u64 = tracks.values().map(|t| t.total_bytes as u64).sum();
+        let ram_bytes: u64 = tracks.values().map(|t| t.ram_bytes as u64).sum();
+        let disk_bytes = self
+            .inner
+            .dvr_store
+            .as_ref()
+            .map(|d| d.bytes_written())
+            .unwrap_or(0);
+        let mode = if self.inner.dvr_options.use_ram {
+            "ram".to_string()
+        } else {
+            "disk".to_string()
+        };
+        DvrStatusSnapshot {
+            mode,
+            ranges,
+            cached_bytes,
+            ram_bytes,
+            disk_bytes,
+            max_disk_bytes: self.inner.dvr_options.max_bytes,
+            prefetching: self.inner.dvr_prefetching.load(Ordering::Acquire),
         }
     }
 
@@ -1046,25 +1478,64 @@ impl SabrSessionState {
         req_start: u64,
         clamped_end: u64,
     ) -> Option<Bytes> {
-        let guard = self.inner.tracks.read().await;
-        guard.get(track_key)?.read_range(req_start, clamped_end)
+        let parts = {
+            let guard = self.inner.tracks.read().await;
+            guard.get(track_key)?.plan_range_read(req_start, clamped_end)?
+        };
+        execute_read_plan(parts, self.inner.dvr_store.as_ref()).await
     }
 
-    /// Reads the requested slice from cache and evicts excess chunks outside `[req_start..=clamped_end]`.
+    /// Reads the requested slice from cache (hot RAM or local `.dvr` file) and spills excess
+    /// hot-RAM chunks outside `[req_start..=clamped_end]` to the `.dvr` disk container.
     async fn read_and_evict(
         &self,
         track_key: &FormatTrackKey,
         req_start: u64,
         clamped_end: u64,
     ) -> Option<Bytes> {
-        let mut guard = self.inner.tracks.write().await;
-        let hit = guard
-            .get(track_key)
-            .and_then(|track| track.read_range(req_start, clamped_end));
-        if let Some(track) = guard.get_mut(track_key) {
-            track.evict_to_cap(MAX_TRACK_CACHE_BYTES, req_start, clamped_end);
+        let parts = {
+            let mut guard = self.inner.tracks.write().await;
+            let track = guard.get_mut(track_key)?;
+            track.last_protect = (req_start, clamped_end);
+            track.plan_range_read(req_start, clamped_end)?
+        };
+        let bytes = execute_read_plan(parts, self.inner.dvr_store.as_ref()).await?;
+        spill_track_if_needed(&self.inner, track_key, req_start, clamped_end).await;
+        Some(bytes)
+    }
+
+    fn touch_demand_clock(&self) {
+        let elapsed = self.inner.session_started.elapsed().as_millis() as u64;
+        self.inner.last_demand_ms.store(elapsed, Ordering::Release);
+        self.inner.dvr_paused.store(false, Ordering::Release);
+    }
+
+    fn ensure_dvr_worker_started(
+        &self,
+        http: &reqwest::Client,
+        user_agent: &str,
+        cookie_header: Option<&str>,
+    ) {
+        if self.inner.dvr_options.readahead_ms <= 0 {
+            return;
         }
-        hit
+        if !self.inner.dvr_options.use_ram && self.inner.dvr_store.is_none() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.dvr_task_handle.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let http_bg = http.clone();
+        let ua_bg = user_agent.to_string();
+        let cookie_bg = cookie_header.map(ToString::to_string);
+        let join = tokio::spawn(async move {
+            dvr_prefetch_loop(weak, http_bg, ua_bg, cookie_bg).await;
+        });
+        *guard = Some(join.abort_handle());
     }
 
     /// Ensures the track's `sidx`/`Cues` index is parsed if its init+index header is cached,
@@ -1332,7 +1803,7 @@ impl SabrSessionState {
                 }));
             }
 
-            let (finished, off_target, snapshot) = {
+            let (finished, off_target, last_activity, snapshot) = {
                 let prog = progress.read().expect("stream progress lock");
                 let tp = prog.tracks.get(target_key).cloned();
                 let off = if !want_init {
@@ -1373,7 +1844,7 @@ impl SabrSessionState {
                     protection_rejected: prog.protection_rejected,
                     stream_error: prog.stream_error.clone(),
                 };
-                (prog.finished, off, snap)
+                (prog.finished, off, prog.last_activity, snap)
             };
 
             if off_target {
@@ -1399,23 +1870,27 @@ impl SabrSessionState {
                 return Ok(WaitStreamOutcome::Miss(snapshot));
             }
 
-            let remaining = STREAM_WAIT_TIMEOUT.saturating_sub(wait_started.elapsed());
-            if remaining.is_zero() {
+            let idle_remaining = STREAM_STALL_TIMEOUT.saturating_sub(last_activity.elapsed());
+            let total_remaining = STREAM_MAX_TOTAL_WAIT.saturating_sub(wait_started.elapsed());
+            if idle_remaining.is_zero() || total_remaining.is_zero() {
                 if abort_if_off_target {
                     self.abort_slot_stream(slot_is_video, Some(stream_id));
                 }
                 return Ok(WaitStreamOutcome::Miss(snapshot));
             }
 
-            let _ = tokio::time::timeout(remaining, notified).await;
+            let sleep_cap = idle_remaining
+                .min(total_remaining)
+                .min(Duration::from_secs(2));
+            let _ = tokio::time::timeout(sleep_cap, notified).await;
         }
     }
 
-    /// Fetches a requested HTTP byte range from the SABR endpoint (with lock-free cache hits,
-    /// exact MP4 `sidx` / WebM `Cues` seek indexing, asynchronous background UMP draining,
-    /// in-flight coalescing, instant seek cancellation, dual-track audio co-fetching,
-    /// `SabrContextUpdate`/`SabrContextSendingPolicy`, cross-request `NextRequestPolicy`
-    /// backoff/`playback_cookie`, `SabrRedirect`, and transient HTTP retries).
+    /// Fetches a requested HTTP byte range from the SABR endpoint (with lock-free RAM + local
+    /// `.dvr` disk cache hits, exact MP4 `sidx` / WebM `Cues` seek indexing, proactive background
+    /// DVR read-ahead, asynchronous UMP draining, in-flight coalescing, instant seek cancellation,
+    /// dual-track audio co-fetching, `SabrContextUpdate`/`SabrContextSendingPolicy`, cross-request
+    /// `NextRequestPolicy` backoff/`playback_cookie`, `SabrRedirect`, and transient HTTP retries).
     pub async fn fetch_byte_range(
         &self,
         http: &reqwest::Client,
@@ -1438,21 +1913,11 @@ impl SabrSessionState {
         let is_partial = range.is_some()
             || total_len.is_some_and(|len| clamped_end.saturating_add(1) < len);
 
-        // Fast path: serve directly from track cache without waiting on any network lock.
-        if let Some(hit) = self
-            .read_cached_range(&target_key, req_start, clamped_end)
-            .await
-        {
-            return Ok(SabrByteSlice {
-                bytes: hit,
-                start: req_start,
-                total_length: total_len,
-                is_partial,
-            });
-        }
-
         let is_audio_only_req = fmt.has_audio && !fmt.has_video;
         let slot_is_video = !is_audio_only_req;
+
+        self.touch_demand_clock();
+        self.ensure_dvr_worker_started(http, user_agent, cookie_header);
 
         let duration_seconds = {
             let mut net = self.inner.net.lock().expect("sabr net lock");
@@ -1470,6 +1935,32 @@ impl SabrSessionState {
             .or_else(|| fmt.init_range.map(|(_, e)| e))
             .unwrap_or(2048);
 
+        // Fast path: serve directly from hot RAM or local `.dvr` disk container without waiting
+        // on any network lock! Also advance the DVR read-ahead cursor for video media hits.
+        if let Some(hit) = self
+            .read_cached_range(&target_key, req_start, clamped_end)
+            .await
+        {
+            if fmt.has_video && !fmt.has_audio && req_start > index_end {
+                let cursor_ms = self
+                    .resolve_target_ms(&target_key, fmt, req_start, duration_seconds)
+                    .await;
+                self.inner
+                    .playback_cursor_ms
+                    .store(cursor_ms, Ordering::Release);
+                self.inner.dvr_notify.notify_one();
+            }
+            return Ok(SabrByteSlice {
+                bytes: hit,
+                start: req_start,
+                total_length: total_len,
+                is_partial,
+            });
+        }
+
+        // Signal foreground demand so the proactive DVR worker yields/cancels immediately (< 1ms).
+        let _fg_guard = ForegroundDemandGuard::enter(&self.inner);
+
         let initial_missing = {
             let guard = self.inner.tracks.read().await;
             guard
@@ -1482,6 +1973,11 @@ impl SabrSessionState {
         let mut target_ms = self
             .resolve_target_ms(&target_key, fmt, initial_missing, duration_seconds)
             .await;
+        if fmt.has_video && !fmt.has_audio && req_start > index_end {
+            self.inner
+                .playback_cursor_ms
+                .store(target_ms, Ordering::Release);
+        }
 
         // Fast coalescing path BEFORE touching `fetch_gate`: if an active background UMP drain is
         // already delivering this exact segment (or sequentially draining toward it / co-fetching
@@ -1684,6 +2180,7 @@ impl SabrSessionState {
                     let waiter_guard = WaiterGuard::enter(&waiters);
                     let inner_bg = Arc::clone(&self.inner);
                     let progress_bg = Arc::clone(&progress);
+                    let waiters_bg = Arc::clone(&waiters);
                     let default_itag = fmt.itag;
                     let default_target_key = target_key.clone();
                     let companion_key = companion.as_ref().map(StreamFormat::track_cache_key);
@@ -1697,6 +2194,7 @@ impl SabrSessionState {
                             resp,
                             started,
                             progress_bg,
+                            waiters_bg,
                             default_itag,
                             default_target_key,
                             companion_key,
@@ -1904,8 +2402,8 @@ fn resolve_segment_key(
 
 /// Continuously drains one upstream SABR UMP HTTP response in the background, inserting each
 /// completed segment into `inner.tracks`, applying control directives (`NextRequestPolicy`,
-/// `SabrContextUpdate`, `SabrRedirect`) immediately as they arrive, and waking waiting HTTP
-/// range callers via `inner.notify`.
+/// `SabrContextUpdate`, `SabrRedirect`) immediately as they arrive, spilling excess hot-RAM
+/// segments to the local `.dvr` container, and waking waiting HTTP range callers via `inner.notify`.
 #[allow(clippy::too_many_arguments)]
 async fn drain_sabr_response(
     inner: Arc<SabrInner>,
@@ -1914,6 +2412,7 @@ async fn drain_sabr_response(
     mut resp: reqwest::Response,
     started: Instant,
     progress: Arc<StdRwLock<StreamProgress>>,
+    waiters: Arc<AtomicUsize>,
     default_itag: u32,
     default_target_key: FormatTrackKey,
     companion_key: Option<FormatTrackKey>,
@@ -1926,9 +2425,18 @@ async fn drain_sabr_response(
     let mut timed_out = false;
 
     loop {
-        match tokio::time::timeout(BACKGROUND_CHUNK_TIMEOUT, resp.chunk()).await {
+        let chunk_timeout = if waiters.load(Ordering::Acquire) > 0 {
+            FOREGROUND_CHUNK_TIMEOUT
+        } else {
+            BACKGROUND_CHUNK_TIMEOUT
+        };
+        match tokio::time::timeout(chunk_timeout, resp.chunk()).await {
             Ok(Ok(Some(chunk))) => {
                 received_bytes = received_bytes.saturating_add(chunk.len());
+                if let Ok(mut prog) = progress.write() {
+                    prog.last_activity = Instant::now();
+                    prog.bytes_received = prog.bytes_received.saturating_add(chunk.len() as u64);
+                }
                 match parser.push(&chunk) {
                     Ok(parts) => {
                         for part in parts {
@@ -1986,6 +2494,7 @@ async fn drain_sabr_response(
                     )
                     .await;
                     inner.notify.notify_waiters();
+                    spill_all_tracks_if_needed(&inner).await;
                 }
             }
             Ok(Ok(None)) => break,
@@ -2021,16 +2530,9 @@ async fn drain_sabr_response(
         .await;
     }
 
-    // Keep track cache bounded after background drain completes, protecting the last served range.
-    {
-        let mut tracks = inner.tracks.write().await;
-        for track in tracks.values_mut() {
-            if track.total_bytes > MAX_TRACK_CACHE_BYTES {
-                let (ps, pe) = track.last_protect;
-                track.evict_to_cap(MAX_TRACK_CACHE_BYTES, ps, pe);
-            }
-        }
-    }
+    // Spill excess hot-RAM segments into the local `.dvr` container so RAM stays bounded while
+    // retaining multi-gigabyte 4K60 streams on disk.
+    spill_all_tracks_if_needed(&inner).await;
 
     if let Ok(mut prog) = progress.write() {
         if let Some(err) = stream_err {
@@ -2051,6 +2553,545 @@ async fn drain_sabr_response(
     }
 
     inner.notify.notify_waiters();
+    if slot_is_video {
+        inner.dvr_notify.notify_one();
+    }
+}
+
+/// Executes a hybrid RAM + local `.dvr` disk read plan outside any `tracks` lock.
+async fn execute_read_plan(
+    parts: Vec<RangeReadPart>,
+    dvr_store: Option<&Arc<DvrStore>>,
+) -> Option<Bytes> {
+    if parts.is_empty() {
+        return Some(Bytes::new());
+    }
+    let has_disk = parts.iter().any(|p| matches!(p, RangeReadPart::Disk { .. }));
+    if !has_disk {
+        if parts.len() == 1 && matches!(&parts[0], RangeReadPart::Memory(_)) {
+            if let Some(RangeReadPart::Memory(b)) = parts.into_iter().next() {
+                return Some(b);
+            }
+            return None;
+        }
+        let total: usize = parts
+            .iter()
+            .map(|p| match p {
+                RangeReadPart::Memory(b) => b.len(),
+                RangeReadPart::Disk { len, .. } => *len,
+            })
+            .sum();
+        let mut out = BytesMut::with_capacity(total);
+        for p in parts {
+            if let RangeReadPart::Memory(b) = p {
+                out.extend_from_slice(&b);
+            }
+        }
+        return Some(out.freeze());
+    }
+
+    let store = Arc::clone(dvr_store?);
+    tokio::task::spawn_blocking(move || {
+        let total: usize = parts
+            .iter()
+            .map(|p| match p {
+                RangeReadPart::Memory(b) => b.len(),
+                RangeReadPart::Disk { len, .. } => *len,
+            })
+            .sum();
+        let mut out = BytesMut::with_capacity(total);
+        for part in parts {
+            match part {
+                RangeReadPart::Memory(b) => out.extend_from_slice(&b),
+                RangeReadPart::Disk { file_offset, len } => {
+                    let disk_bytes = store.read_exact_at(file_offset, len).ok()?;
+                    out.extend_from_slice(&disk_bytes);
+                }
+            }
+        }
+        Some(out.freeze())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn ram_cap_bytes_for_inner(inner: &SabrInner) -> usize {
+    if inner.dvr_options.use_ram {
+        usize::try_from(inner.dvr_options.max_bytes)
+            .unwrap_or(usize::MAX)
+            .max(MAX_RAM_ONLY_CACHE_BYTES)
+    } else if inner.dvr_store.is_some() {
+        MAX_HOT_RAM_BYTES
+    } else {
+        MAX_RAM_ONLY_CACHE_BYTES
+    }
+}
+
+/// Spills excess hot-RAM chunks for `track_key` into the session's `.dvr` container file (outside
+/// the `tracks` write lock), or enforces the configured in-RAM DVR ceiling in RAM mode.
+async fn spill_track_if_needed(
+    inner: &Arc<SabrInner>,
+    track_key: &FormatTrackKey,
+    protect_start: u64,
+    protect_end: u64,
+) {
+    let Some(store) = inner.dvr_store.as_ref().map(Arc::clone) else {
+        let cap = ram_cap_bytes_for_inner(inner);
+        let mut guard = inner.tracks.write().await;
+        if let Some(track) = guard.get_mut(track_key) {
+            track.evict_to_cap(cap, protect_start, protect_end);
+        }
+        return;
+    };
+
+    let candidates = {
+        let mut guard = inner.tracks.write().await;
+        let Some(track) = guard.get_mut(track_key) else {
+            return;
+        };
+        track.collect_spill_candidates(MAX_HOT_RAM_BYTES, protect_start, protect_end)
+    };
+    if candidates.is_empty() {
+        return;
+    }
+
+    let store_bg = Arc::clone(&store);
+    let spilled = tokio::task::spawn_blocking(move || {
+        let mut results: Vec<(u64, usize, u64)> = Vec::with_capacity(candidates.len());
+        let mut disk_full = false;
+        for (offset, bytes) in candidates {
+            match store_bg.append(&bytes) {
+                Ok(Some(file_offset)) => results.push((offset, bytes.len(), file_offset)),
+                Ok(None) | Err(_) => {
+                    disk_full = true;
+                    break;
+                }
+            }
+        }
+        (results, disk_full)
+    })
+    .await;
+
+    if let Ok((results, disk_full)) = spilled {
+        let mut guard = inner.tracks.write().await;
+        if let Some(track) = guard.get_mut(track_key) {
+            for (offset, len, file_offset) in results {
+                track.commit_spilled_chunk(offset, len, file_offset);
+            }
+            if disk_full {
+                track.evict_to_cap(MAX_RAM_ONLY_CACHE_BYTES, protect_start, protect_end);
+            }
+        }
+    }
+}
+
+/// Spills (in Disk mode) or enforces the RAM cap (in RAM mode) on any track exceeding its ceiling.
+async fn spill_all_tracks_if_needed(inner: &Arc<SabrInner>) {
+    let cap = ram_cap_bytes_for_inner(inner);
+    let over_cap: Vec<(FormatTrackKey, u64, u64)> = {
+        let guard = inner.tracks.read().await;
+        guard
+            .iter()
+            .filter(|(_, t)| t.ram_bytes > cap)
+            .map(|(k, t)| (k.clone(), t.last_protect.0, t.last_protect.1))
+            .collect()
+    };
+    for (key, ps, pe) in over_cap {
+        spill_track_if_needed(inner, &key, ps, pe).await;
+    }
+}
+
+/// Proactive background DVR read-ahead worker.
+///
+/// Continuously inspects the active video track's parsed `sidx`/`Cues` index and quietly fetches
+/// upcoming segments up to [`DVR_READAHEAD_GOAL_MS`] ahead of `playback_cursor_ms` (alongside
+/// companion audio) into the session's disk-backed `.dvr` container.
+///
+/// Yields immediately (< 1 ms) whenever any foreground player request or user seek arrives.
+async fn dvr_prefetch_loop(
+    weak: Weak<SabrInner>,
+    http: reqwest::Client,
+    user_agent: String,
+    cookie_header: Option<String>,
+) {
+    let mut last_target: Option<(FormatTrackKey, u64)> = None;
+    let mut consecutive_stalls = 0u32;
+
+    loop {
+        let Some(inner) = weak.upgrade() else {
+            return;
+        };
+
+        if inner.dvr_paused.load(Ordering::Acquire) {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_secs(5), inner.dvr_notify.notified()).await;
+            continue;
+        }
+
+        // Never compete with active foreground player requests (cache misses or seeks).
+        if inner.foreground_waiters.load(Ordering::Acquire) > 0 {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_millis(250), inner.dvr_notify.notified())
+                .await;
+            continue;
+        }
+
+        // Wait if an active video stream is already draining (either foreground or prior DVR).
+        let active_progress = inner
+            .active_video_stream
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| Arc::clone(&a.progress)));
+        if let Some(prog) = active_progress {
+            let is_done = prog.read().map(|p| p.finished).unwrap_or(true);
+            if !is_done {
+                let _ = tokio::time::timeout(Duration::from_millis(400), inner.notify.notified())
+                    .await;
+                continue;
+            }
+        }
+
+        // Pause automatically if the tab has been completely idle for > 5 minutes.
+        let now_ms = inner.session_started.elapsed().as_millis() as u64;
+        let last_demand = inner.last_demand_ms.load(Ordering::Acquire);
+        if now_ms.saturating_sub(last_demand) > DVR_IDLE_CUTOFF_MS {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ =
+                tokio::time::timeout(Duration::from_secs(10), inner.dvr_notify.notified()).await;
+            continue;
+        }
+
+        // Ensure sufficient RAM or Disk DVR budget remains before proactively downloading ahead.
+        let min_headroom = (inner.dvr_options.max_bytes / 20)
+            .clamp(16 * 1024 * 1024, DVR_PREFETCH_MIN_HEADROOM_BYTES);
+        let has_budget_headroom = if inner.dvr_options.use_ram {
+            let total_ram: u64 = {
+                let guard = inner.tracks.read().await;
+                guard.values().map(|t| t.ram_bytes as u64).sum()
+            };
+            total_ram.saturating_add(min_headroom) <= inner.dvr_options.max_bytes
+        } else {
+            inner
+                .dvr_store
+                .as_ref()
+                .is_some_and(|d| d.remaining_bytes() >= min_headroom)
+        };
+        if !has_budget_headroom {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ =
+                tokio::time::timeout(Duration::from_secs(15), inner.dvr_notify.notified()).await;
+            continue;
+        }
+
+        // Find the next uncached video segment within [cursor_ms .. cursor_ms + readahead_ms].
+        let cursor_ms = inner.playback_cursor_ms.load(Ordering::Acquire).max(0);
+        let window_end_ms = cursor_ms.saturating_add(inner.dvr_options.readahead_ms);
+
+        let (v_key, v_fmt, companion, duration_seconds, backoff_until) = {
+            let net = inner.net.lock().expect("sabr net lock");
+            let v_key = net.active_video_key.clone();
+            let v_fmt = v_key.as_ref().and_then(|k| net.find_by_key(k)).cloned();
+            let companion = v_fmt
+                .as_ref()
+                .and_then(|f| net.companion_format(f))
+                .cloned();
+            (v_key, v_fmt, companion, net.duration_seconds, net.backoff_until)
+        };
+
+        let (Some(v_key), Some(v_fmt)) = (v_key, v_fmt) else {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_secs(2), inner.dvr_notify.notified()).await;
+            continue;
+        };
+
+        let next_seg: Option<IndexedSegment> = {
+            let guard = inner.tracks.read().await;
+            guard
+                .get(&v_key)
+                .and_then(|t| t.next_uncached_segment_in_window(cursor_ms, window_end_ms))
+        };
+
+        let Some(seg) = next_seg else {
+            // Entire read-ahead window (or rest of video!) is already stored in the local DVR!
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            consecutive_stalls = 0;
+            last_target = None;
+            let _ = tokio::time::timeout(Duration::from_secs(5), inner.dvr_notify.notified()).await;
+            continue;
+        };
+
+        // Respect any server-imposed backoff cleanly before issuing a DVR background request.
+        if let Some(deadline) = backoff_until {
+            let now = Instant::now();
+            if deadline > now {
+                inner.dvr_prefetching.store(false, Ordering::Release);
+                let wait = deadline.saturating_duration_since(now) + Duration::from_secs(1);
+                let _ = tokio::time::timeout(
+                    wait.min(Duration::from_secs(20)),
+                    inner.dvr_notify.notified(),
+                )
+                .await;
+                continue;
+            }
+        }
+
+        // Polite pacing (instantly cancelled if a foreground request/seek arrives).
+        {
+            let fg = inner.foreground_notify.notified();
+            tokio::select! {
+                _ = fg => continue,
+                _ = tokio::time::sleep(DVR_POST_PACING) => {}
+            }
+        }
+
+        if inner.dvr_paused.load(Ordering::Acquire)
+            || inner.foreground_waiters.load(Ordering::Acquire) > 0
+        {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            continue;
+        }
+
+        // Acquire `fetch_gate` non-blockingly so DVR NEVER queues ahead of a foreground seek.
+        let Ok(_gate) = inner.fetch_gate.try_lock() else {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_millis(200), inner.dvr_notify.notified())
+                .await;
+            continue;
+        };
+
+        // Double-check state under `fetch_gate`.
+        if inner.dvr_paused.load(Ordering::Acquire)
+            || inner.foreground_waiters.load(Ordering::Acquire) > 0
+            || inner
+                .active_video_stream
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+        {
+            inner.dvr_prefetching.store(false, Ordering::Release);
+            continue;
+        }
+
+        // Re-check that the segment wasn't just filled.
+        let still_missing = {
+            let guard = inner.tracks.read().await;
+            guard.get(&v_key).is_some_and(|t| {
+                t.first_missing_offset(seg.start_byte, seg.end_byte.saturating_sub(1))
+                    .is_some()
+            })
+        };
+        if !still_missing {
+            continue;
+        }
+
+        // Build request hints (including companion audio if audio isn't buffered at `seg.start_ms`).
+        let (include_companion_audio, companion_audio_needs_init, init_ids, buffered_ranges) = {
+            let guard = inner.tracks.read().await;
+            let mut init_ids = Vec::with_capacity(2);
+            let mut ranges = Vec::with_capacity(2);
+
+            if let Some(track) = guard.get(&v_key) {
+                if track.has_init_header(&v_fmt) {
+                    init_ids.push(SabrNetworkState::format_id_for(&v_fmt));
+                }
+                // Deliberately omit target-track `BufferedRange` for DVR read-ahead requests:
+                // reporting a large already-buffered span causes YouTube's SABR server to engage
+                // slow real-time trickle pacing instead of full-speed burst delivery!
+            }
+
+            let mut inc_audio = false;
+            let mut audio_needs_init = false;
+            if let Some(ref comp) = companion {
+                if comp.has_audio && !comp.has_video {
+                    let comp_key = comp.track_cache_key();
+                    let audio_track = guard.get(&comp_key);
+                    let audio_has_init = audio_track.is_some_and(|t| t.has_init_header(comp));
+                    let audio_ok = audio_has_init
+                        && audio_track.is_some_and(|t| {
+                            t.has_media_near_time(seg.start_ms, COMPANION_AUDIO_BUFFER_GOAL_MS)
+                        });
+                    if !audio_ok {
+                        inc_audio = true;
+                        audio_needs_init = !audio_has_init;
+                        if let Some(at) = audio_track {
+                            if audio_has_init {
+                                init_ids.push(SabrNetworkState::format_id_for(comp));
+                            }
+                            if let Some(abr) = at.buffered_range_before_time(
+                                SabrNetworkState::format_id_for(comp),
+                                seg.start_ms,
+                            ) {
+                                ranges.push(abr);
+                            }
+                        }
+                    } else {
+                        ranges.push(TrackBuffer::full_discard_buffered_range(
+                            SabrNetworkState::format_id_for(comp),
+                        ));
+                    }
+                }
+            }
+            (inc_audio, audio_needs_init, init_ids, ranges)
+        };
+
+        let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
+        let req_time_ms = seg.start_ms.clamp(0, max_ms);
+
+        let (url, encoded, audio_key, includes_audio) = {
+            let mut net = inner.net.lock().expect("sabr net lock");
+            let abr_req = net.build_request(
+                &v_fmt,
+                req_time_ms,
+                include_companion_audio,
+                init_ids,
+                buffered_ranges,
+            );
+            let encoded = abr_req.encode_to_vec();
+            net.request_number = net.request_number.saturating_add(1);
+            let url = if net.current_url.contains('?') {
+                format!("{}&rn={}", net.current_url, net.request_number)
+            } else {
+                format!("{}?rn={}", net.current_url, net.request_number)
+            };
+            (
+                url,
+                encoded,
+                companion.as_ref().map(StreamFormat::track_cache_key),
+                include_companion_audio && companion.is_some(),
+            )
+        };
+
+        let mut req_builder = http
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, &user_agent)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
+            .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+            .header(reqwest::header::REFERER, "https://www.youtube.com/")
+            .body(encoded);
+        if let Some(ref cookie) = cookie_header {
+            req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
+        }
+
+        inner.dvr_prefetching.store(true, Ordering::Release);
+        let started = Instant::now();
+
+        // Cancel the HTTP header wait instantaneously (< 1 ms) if a foreground seek arrives!
+        let resp_opt = tokio::select! {
+            biased;
+            _ = inner.foreground_notify.notified() => None,
+            res = req_builder.send() => Some(res),
+        };
+
+        let resp = match resp_opt {
+            None => {
+                inner.dvr_prefetching.store(false, Ordering::Release);
+                continue;
+            }
+            Some(Ok(r)) if r.status().is_success() => r,
+            Some(_) => {
+                inner.dvr_prefetching.store(false, Ordering::Release);
+                consecutive_stalls = consecutive_stalls.saturating_add(1);
+                drop(_gate);
+                let _ = tokio::time::timeout(DVR_BACKOFF_COOLDOWN, inner.dvr_notify.notified())
+                    .await;
+                continue;
+            }
+        };
+
+        let sid = inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+        let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
+        let waiters = Arc::new(AtomicUsize::new(0));
+        let inner_bg = Arc::clone(&inner);
+        let progress_bg = Arc::clone(&progress);
+        let waiters_bg = Arc::clone(&waiters);
+        let default_itag = v_fmt.itag;
+        let default_target_key = v_key.clone();
+        let companion_key = audio_key.clone();
+
+        let join = tokio::spawn(async move {
+            drain_sabr_response(
+                inner_bg,
+                sid,
+                true,
+                resp,
+                started,
+                progress_bg,
+                waiters_bg,
+                default_itag,
+                default_target_key,
+                companion_key,
+                req_time_ms,
+            )
+            .await;
+        });
+
+        let active = ActiveStream {
+            id: sid,
+            video_key: Some(v_key.clone()),
+            audio_key,
+            includes_video: true,
+            includes_audio,
+            requested_time_ms: req_time_ms,
+            need_video_init: false,
+            need_audio_init: includes_audio && companion_audio_needs_init,
+            waiters,
+            progress: Arc::clone(&progress),
+            abort_handle: join.abort_handle(),
+        };
+        if let Ok(mut guard) = inner.active_video_stream.lock() {
+            *guard = Some(active);
+        }
+        inner.notify.notify_waiters();
+        drop(_gate);
+
+        // Wait until this DVR drain finishes (or gets preempted by a foreground seek).
+        loop {
+            let (done, got_backoff) = progress
+                .read()
+                .map(|p| (p.finished, p.got_backoff_ms))
+                .unwrap_or((true, 0));
+            if done {
+                if got_backoff > 0 {
+                    inner.dvr_prefetching.store(false, Ordering::Release);
+                    let notified = inner.dvr_notify.notified();
+                    let _ = tokio::time::timeout(DVR_BACKOFF_COOLDOWN, notified).await;
+                }
+                break;
+            }
+            let notified = inner.notify.notified();
+            let _ = tokio::time::timeout(Duration::from_secs(2), notified).await;
+        }
+
+        // Guard against spinning on an unfillable target (e.g. truncated end-of-stream).
+        let target_id = (v_key.clone(), seg.start_byte);
+        let still_missing_after = {
+            let guard = inner.tracks.read().await;
+            guard.get(&v_key).is_some_and(|t| {
+                t.first_missing_offset(seg.start_byte, seg.end_byte.saturating_sub(1))
+                    .is_some()
+            })
+        };
+        if still_missing_after && last_target.as_ref() == Some(&target_id) {
+            consecutive_stalls = consecutive_stalls.saturating_add(1);
+            if consecutive_stalls >= 3 {
+                inner.dvr_prefetching.store(false, Ordering::Release);
+                let cooldown = if consecutive_stalls >= 5 {
+                    Duration::from_secs(30)
+                } else {
+                    DVR_BACKOFF_COOLDOWN
+                };
+                let _ = tokio::time::timeout(cooldown, inner.dvr_notify.notified()).await;
+            }
+        } else {
+            last_target = Some(target_id);
+            if !still_missing_after {
+                consecutive_stalls = 0;
+            }
+        }
+    }
 }
 
 fn apply_control_directives(
@@ -3236,6 +4277,376 @@ mod tests {
             1,
             "All 4 concurrent prefetch+audio requests must coalesce into 1 SABR POST"
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn dvr_disk_spill_retains_evicted_ram_chunks_for_instant_replay() {
+        let dir = std::env::temp_dir().join(format!("ot-sabr-spill-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(DvrStore::create_in(&dir, 64 * 1024).expect("create dvr store"));
+        let store_path = store.path().to_path_buf();
+
+        let mut tb = TrackBuffer::default();
+        let make_seg = |offset: i64, seq: i64, start_ms: i64, byte: u8, len: usize, is_init: bool| {
+            SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(1),
+                    video_id: None,
+                    itag: Some(315),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(offset),
+                    is_init_seg: Some(is_init),
+                    sequence_number: Some(seq),
+                    start_ms: Some(start_ms),
+                    duration_ms: Some(5_000),
+                    format_id: None,
+                    content_length: Some(len as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(vec![byte; len]),
+            }
+        };
+
+        tb.insert_segment(make_seg(0, 0, 0, 0x01, 100, true));
+        tb.insert_segment(make_seg(100, 1, 0, 0x11, 200, false));
+        tb.insert_segment(make_seg(300, 2, 5_000, 0x22, 200, false));
+        tb.insert_segment(make_seg(500, 3, 10_000, 0x33, 200, false));
+
+        // Spill chunks outside [500..=699] to keep hot RAM <= 300 bytes while preserving all data.
+        let candidates = tb.collect_spill_candidates(300, 500, 699);
+        assert_eq!(candidates.len(), 2);
+        for (offset, bytes) in candidates {
+            let file_off = store.append(&bytes).unwrap().expect("fits in dvr store");
+            tb.commit_spilled_chunk(offset, bytes.len(), file_off);
+        }
+        assert!(tb.ram_bytes <= 300, "hot RAM must stay under cap, got {}", tb.ram_bytes);
+        assert_eq!(tb.total_bytes, 700, "total cached bytes (RAM + Disk) must be preserved");
+        assert_eq!(tb.cached_time_ranges(), vec![(0.0, 15.0)]);
+
+        // Reading back the spilled segment at [100..=299] must succeed via execute_read_plan!
+        let plan_old = tb.plan_range_read(100, 299).expect("spilled seg1 still indexed");
+        let bytes_old = execute_read_plan(plan_old, Some(&store))
+            .await
+            .expect("disk read seg1");
+        assert_eq!(bytes_old.as_ref(), vec![0x11; 200].as_slice());
+
+        // Cross-boundary read spanning Disk (seg2) + RAM (seg3) must reassemble seamlessly!
+        let plan_span = tb.plan_range_read(450, 549).expect("mixed disk+ram plan");
+        let bytes_span = execute_read_plan(plan_span, Some(&store))
+            .await
+            .expect("mixed disk+ram read");
+        let mut expected = vec![0x22; 50];
+        expected.extend_from_slice(&[0x33; 50]);
+        assert_eq!(bytes_span.as_ref(), expected.as_slice());
+
+        drop(store);
+        assert!(!store_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn proactive_dvr_prefetcher_fills_future_segments_in_background() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Build an fMP4 header with a 3-segment sidx (10 bytes per segment, 5s each).
+        let mut init_hdr = vec![0u8; 100];
+        let idx_start = init_hdr.len();
+        let refs = [(10u32, 450_000u32), (10, 450_000), (10, 450_000)];
+        let box_size = 8 + 4 + 4 + 4 + 4 + 4 + 4 + refs.len() * 12;
+        init_hdr.extend_from_slice(&(box_size as u32).to_be_bytes());
+        init_hdr.extend_from_slice(b"sidx");
+        init_hdr.extend_from_slice(&[0, 0, 0, 0]);
+        init_hdr.extend_from_slice(&1u32.to_be_bytes());
+        init_hdr.extend_from_slice(&90_000u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u16.to_be_bytes());
+        init_hdr.extend_from_slice(&(refs.len() as u16).to_be_bytes());
+        for (sz, dur) in refs {
+            init_hdr.extend_from_slice(&sz.to_be_bytes());
+            init_hdr.extend_from_slice(&dur.to_be_bytes());
+            init_hdr.extend_from_slice(&0x9000_0000u32.to_be_bytes());
+        }
+        let idx_end = (init_hdr.len() - 1) as u64;
+        let seg1_start = idx_end + 1;
+        let seg2_start = seg1_start + 10;
+        let seg3_start = seg2_start + 10;
+
+        let seg1_ump = make_ump_segment(1, 401, seg1_start as i64, false, 1, 0, 5_000, b"DVR_SEG_01");
+        let seg2_ump = make_ump_segment(2, 401, seg2_start as i64, false, 2, 5_000, 5_000, b"DVR_SEG_02");
+        let seg3_ump = make_ump_segment(3, 401, seg3_start as i64, false, 3, 10_000, 5_000, b"DVR_SEG_03");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                let mut raw = vec![0u8; 8192];
+                let n = sock.read(&mut raw).await.unwrap_or(0);
+                let mut req_ms = 0i64;
+                if let Some(body_pos) = raw[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(req) = VideoPlaybackAbrRequest::decode(&raw[body_pos + 4..n]) {
+                        req_ms = req
+                            .client_abr_state
+                            .and_then(|s| s.player_time_ms)
+                            .unwrap_or(0);
+                    }
+                }
+                let body = if req_ms >= 9_000 {
+                    seg3_ump.clone()
+                } else if req_ms >= 4_000 {
+                    seg2_ump.clone()
+                } else {
+                    seg1_ump.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut fmt = sample_video_format(401, 3840, 2160, 12_000_000);
+        fmt.mime_type = "video/mp4; codecs=\"av01.0.12M.08\"".into();
+        fmt.init_range = Some((0, (idx_start - 1) as u64));
+        fmt.index_range = Some((idx_start as u64, idx_end));
+        fmt.content_length = Some(seg3_start + 10);
+
+        let state = SabrSessionState::new(SabrSessionConfig {
+            server_abr_streaming_url: format!("http://{addr}/sabr"),
+            ustreamer_config: None,
+            po_token: None,
+            client_version: "2.20261216.00.00".into(),
+            duration_seconds: 15,
+            formats: vec![fmt.clone()],
+        });
+
+        // Pre-seed cached init+sidx header so SegmentIndex parses on first request.
+        {
+            let mut tracks = state.inner.tracks.write().await;
+            let track = tracks.entry(fmt.track_cache_key()).or_default();
+            track.insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(0),
+                    video_id: None,
+                    itag: Some(401),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(0),
+                    is_init_seg: Some(true),
+                    sequence_number: Some(0),
+                    start_ms: Some(0),
+                    duration_ms: Some(0),
+                    format_id: None,
+                    content_length: Some(init_hdr.len() as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(init_hdr),
+            });
+            track.ensure_segment_index(&fmt, 15);
+        }
+
+        let http = reqwest::Client::new();
+        // Fetch ONLY seg1; the proactive DVR worker should automatically fetch seg2 & seg3!
+        let s1 = state
+            .fetch_byte_range(&http, &fmt, Some((seg1_start, Some(seg1_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg1");
+        assert_eq!(s1.bytes.as_ref(), b"DVR_SEG_01");
+
+        // Wait up to 2s for proactive DVR worker to fill seg2 and seg3 in the background.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let status = state.dvr_status().await;
+            if status.ranges.first().is_some_and(|&(s, e)| s <= 0.1 && e >= 14.5) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let status = state.dvr_status().await;
+        assert_eq!(status.ranges, vec![(0.0, 15.0)], "DVR worker must prefill all 3 segments");
+
+        // Now requesting seg2 and seg3 must be instant local cache hits with ZERO additional POSTs!
+        let posts_before = requests_seen.load(Ordering::SeqCst);
+        let s2 = state
+            .fetch_byte_range(&http, &fmt, Some((seg2_start, Some(seg2_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg2 hit");
+        let s3 = state
+            .fetch_byte_range(&http, &fmt, Some((seg3_start, Some(seg3_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg3 hit");
+        assert_eq!(s2.bytes.as_ref(), b"DVR_SEG_02");
+        assert_eq!(s3.bytes.as_ref(), b"DVR_SEG_03");
+        assert_eq!(
+            requests_seen.load(Ordering::SeqCst),
+            posts_before,
+            "seg2 and seg3 must be served from the local DVR cache with zero network requests"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ram_dvr_mode_prefetches_and_retains_without_creating_disk_file() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let mut init_hdr = vec![0u8; 100];
+        let idx_start = init_hdr.len();
+        let refs = [(10u32, 450_000u32), (10, 450_000)];
+        let box_size = 8 + 4 + 4 + 4 + 4 + 4 + 4 + refs.len() * 12;
+        init_hdr.extend_from_slice(&(box_size as u32).to_be_bytes());
+        init_hdr.extend_from_slice(b"sidx");
+        init_hdr.extend_from_slice(&[0, 0, 0, 0]);
+        init_hdr.extend_from_slice(&1u32.to_be_bytes());
+        init_hdr.extend_from_slice(&90_000u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u32.to_be_bytes());
+        init_hdr.extend_from_slice(&0u16.to_be_bytes());
+        init_hdr.extend_from_slice(&(refs.len() as u16).to_be_bytes());
+        for (sz, dur) in refs {
+            init_hdr.extend_from_slice(&sz.to_be_bytes());
+            init_hdr.extend_from_slice(&dur.to_be_bytes());
+            init_hdr.extend_from_slice(&0x9000_0000u32.to_be_bytes());
+        }
+        let idx_end = (init_hdr.len() - 1) as u64;
+        let seg1_start = idx_end + 1;
+        let seg2_start = seg1_start + 10;
+
+        let seg1_ump = make_ump_segment(1, 401, seg1_start as i64, false, 1, 0, 5_000, b"RAM_SEG_01");
+        let seg2_ump = make_ump_segment(2, 401, seg2_start as i64, false, 2, 5_000, 5_000, b"RAM_SEG_02");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let requests_seen = Arc::new(AtomicUsize::new(0));
+        let req_counter = Arc::clone(&requests_seen);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                let mut raw = vec![0u8; 8192];
+                let n = sock.read(&mut raw).await.unwrap_or(0);
+                let mut req_ms = 0i64;
+                if let Some(body_pos) = raw[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(req) = VideoPlaybackAbrRequest::decode(&raw[body_pos + 4..n]) {
+                        req_ms = req
+                            .client_abr_state
+                            .and_then(|s| s.player_time_ms)
+                            .unwrap_or(0);
+                    }
+                }
+                let body = if req_ms >= 4_000 {
+                    seg2_ump.clone()
+                } else {
+                    seg1_ump.clone()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut fmt = sample_video_format(401, 3840, 2160, 12_000_000);
+        fmt.mime_type = "video/mp4; codecs=\"av01.0.12M.08\"".into();
+        fmt.init_range = Some((0, (idx_start - 1) as u64));
+        fmt.index_range = Some((idx_start as u64, idx_end));
+        fmt.content_length = Some(seg2_start + 10);
+
+        let state = SabrSessionState::with_options(
+            SabrSessionConfig {
+                server_abr_streaming_url: format!("http://{addr}/sabr"),
+                ustreamer_config: None,
+                po_token: None,
+                client_version: "2.20261216.00.00".into(),
+                duration_seconds: 10,
+                formats: vec![fmt.clone()],
+            },
+            SabrDvrOptions {
+                use_ram: true,
+                max_bytes: 16 * 1024 * 1024 * 1024,
+                readahead_ms: 86_400_000,
+            },
+            None,
+        );
+        assert!(
+            state.inner.dvr_store.is_none(),
+            "RAM DVR mode must never create a disk file"
+        );
+
+        {
+            let mut tracks = state.inner.tracks.write().await;
+            let track = tracks.entry(fmt.track_cache_key()).or_default();
+            track.insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(0),
+                    video_id: None,
+                    itag: Some(401),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(0),
+                    is_init_seg: Some(true),
+                    sequence_number: Some(0),
+                    start_ms: Some(0),
+                    duration_ms: Some(0),
+                    format_id: None,
+                    content_length: Some(init_hdr.len() as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(init_hdr),
+            });
+            track.ensure_segment_index(&fmt, 10);
+        }
+
+        let http = reqwest::Client::new();
+        let s1 = state
+            .fetch_byte_range(&http, &fmt, Some((seg1_start, Some(seg1_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg1");
+        assert_eq!(s1.bytes.as_ref(), b"RAM_SEG_01");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let status = state.dvr_status().await;
+            if status.ranges.first().is_some_and(|&(s, e)| s <= 0.1 && e >= 9.5) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let status = state.dvr_status().await;
+        assert_eq!(status.mode, "ram");
+        assert_eq!(status.disk_bytes, 0);
+        assert!(status.ram_bytes >= 20);
+        assert_eq!(status.ranges, vec![(0.0, 10.0)]);
+
+        let posts_before = requests_seen.load(Ordering::SeqCst);
+        let s2 = state
+            .fetch_byte_range(&http, &fmt, Some((seg2_start, Some(seg2_start + 9))), "OpenTube", None)
+            .await
+            .expect("seg2 hit");
+        assert_eq!(s2.bytes.as_ref(), b"RAM_SEG_02");
+        assert_eq!(requests_seen.load(Ordering::SeqCst), posts_before);
         server.abort();
     }
 }
