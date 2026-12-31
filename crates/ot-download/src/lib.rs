@@ -75,9 +75,14 @@ where
                 .find(|f| f.itag == *video_itag)
                 .ok_or_else(|| DownloadError::FormatNotFound(format!("video itag {video_itag}")))?;
 
+            let exact_cut = params.clip.is_some_and(|c| c.exact_cut);
+            let dl_max_pct: f64 = if exact_cut { 60.0 } else { 96.0 };
             let is_already_muxed = *video_itag == *audio_itag && vfmt.has_video && vfmt.has_audio;
             if is_already_muxed {
                 let raw_path = work_dir.path().join("muxed.part");
+                let mut last_bytes = 0u64;
+                let mut last_total = vfmt.content_length;
+                let muxed_max_pct: f64 = if exact_cut { 60.0 } else { 99.0 };
                 if let Some(sabr) = &params.session.sabr {
                     let spec = SabrDownloadSpec {
                         video: None,
@@ -87,12 +92,17 @@ where
                         cookie_header: params.session.cookie_header.as_deref(),
                     };
                     download_sabr_tracks(http, sabr, spec, cancel, |tick| {
+                        last_bytes = tick.bytes_downloaded;
+                        last_total = tick.total_bytes;
                         let elapsed = started.elapsed().as_secs_f64().max(0.1);
                         let speed = (tick.bytes_downloaded as f64 / elapsed) as u64;
                         let pct = tick
                             .total_bytes
                             .filter(|&t| t > 0)
-                            .map(|t| ((tick.bytes_downloaded as f64 / t as f64) * 100.0).clamp(0.0, 99.0) as f32)
+                            .map(|t| {
+                                ((tick.bytes_downloaded as f64 / t as f64) * muxed_max_pct)
+                                    .clamp(0.0, muxed_max_pct) as f32
+                            })
                             .unwrap_or(0.0);
                         on_update(DownloadUpdate {
                             status: DownloadStatus::Downloading,
@@ -106,7 +116,7 @@ where
                     .await
                     .map_err(|e| map_cancel(e, cancel))?;
                 } else {
-                    download_direct_url_to_file(
+                    last_bytes = download_direct_url_to_file(
                         http,
                         &vfmt.url,
                         &raw_path,
@@ -114,11 +124,15 @@ where
                         params.session.cookie_header.as_deref(),
                         cancel,
                         |got, tot| {
+                            last_total = tot;
                             let elapsed = started.elapsed().as_secs_f64().max(0.1);
                             let speed = (got as f64 / elapsed) as u64;
                             let pct = tot
                                 .filter(|&t| t > 0)
-                                .map(|t| ((got as f64 / t as f64) * 100.0).clamp(0.0, 99.0) as f32)
+                                .map(|t| {
+                                    ((got as f64 / t as f64) * muxed_max_pct)
+                                        .clamp(0.0, muxed_max_pct) as f32
+                                })
                                 .unwrap_or(0.0);
                             on_update(DownloadUpdate {
                                 status: DownloadStatus::Downloading,
@@ -134,6 +148,28 @@ where
                     .map_err(|e| map_cancel(e, cancel))?;
                 }
                 if let Some(c) = params.clip {
+                    if c.exact_cut {
+                        on_update(DownloadUpdate {
+                            status: DownloadStatus::Reencoding,
+                            phase_text: "Re-encoding exact clip (0%)...".to_string(),
+                            bytes_downloaded: last_bytes,
+                            total_bytes: last_total,
+                            percent: 60.0,
+                            speed_bps: 0,
+                        });
+                    } else {
+                        on_update(DownloadUpdate {
+                            status: DownloadStatus::Muxing,
+                            phase_text: format!(
+                                "Trimming {} (lossless)...",
+                                container.to_ascii_uppercase()
+                            ),
+                            bytes_downloaded: last_bytes,
+                            total_bytes: last_total,
+                            percent: 97.0,
+                            speed_bps: 0,
+                        });
+                    }
                     ffmpeg::clip_single_stream(
                         params.ffmpeg_bin,
                         &raw_path,
@@ -143,6 +179,22 @@ where
                         params.author,
                         c,
                         cancel,
+                        |enc_pct| {
+                            if c.exact_cut {
+                                let overall = (60.0 + enc_pct * 0.39).clamp(60.0, 99.0);
+                                on_update(DownloadUpdate {
+                                    status: DownloadStatus::Reencoding,
+                                    phase_text: format!(
+                                        "Re-encoding exact clip ({:.0}%)...",
+                                        enc_pct
+                                    ),
+                                    bytes_downloaded: last_bytes,
+                                    total_bytes: last_total,
+                                    percent: overall,
+                                    speed_bps: 0,
+                                });
+                            }
+                        },
                     )
                     .await?;
                 } else {
@@ -182,7 +234,10 @@ where
                     let pct = tick
                         .total_bytes
                         .filter(|&t| t > 0)
-                        .map(|t| ((tick.bytes_downloaded as f64 / t as f64) * 96.0).clamp(0.0, 96.0) as f32)
+                        .map(|t| {
+                            ((tick.bytes_downloaded as f64 / t as f64) * dl_max_pct)
+                                .clamp(0.0, dl_max_pct) as f32
+                        })
                         .unwrap_or(0.0);
                     on_update(DownloadUpdate {
                         status: DownloadStatus::Downloading,
@@ -209,9 +264,10 @@ where
                     |got, _| {
                         let elapsed = started.elapsed().as_secs_f64().max(0.1);
                         let speed = (got as f64 / elapsed) as u64;
+                        let cap = (dl_max_pct * 0.94).min(dl_max_pct);
                         let pct = est_total
                             .filter(|&t| t > 0)
-                            .map(|t| ((got as f64 / t as f64) * 96.0).clamp(0.0, 90.0) as f32)
+                            .map(|t| ((got as f64 / t as f64) * dl_max_pct).clamp(0.0, cap) as f32)
                             .unwrap_or(0.0);
                         on_update(DownloadUpdate {
                             status: DownloadStatus::Downloading,
@@ -239,8 +295,10 @@ where
                         let speed = (sum as f64 / elapsed) as u64;
                         let pct = est_total
                             .filter(|&t| t > 0)
-                            .map(|t| ((sum as f64 / t as f64) * 96.0).clamp(0.0, 96.0) as f32)
-                            .unwrap_or(92.0);
+                            .map(|t| {
+                                ((sum as f64 / t as f64) * dl_max_pct).clamp(0.0, dl_max_pct) as f32
+                            })
+                            .unwrap_or((dl_max_pct * 0.95) as f32);
                         on_update(DownloadUpdate {
                             status: DownloadStatus::Downloading,
                             phase_text: "Downloading audio stream...".to_string(),
@@ -257,18 +315,32 @@ where
                 last_total = est_total.or(Some(last_bytes));
             }
 
-            on_update(DownloadUpdate {
-                status: DownloadStatus::Muxing,
-                phase_text: if params.clip.is_some() {
-                    format!("Trimming & muxing {} (lossless)...", container.to_ascii_uppercase())
-                } else {
-                    format!("Muxing {} (lossless)...", container.to_ascii_uppercase())
-                },
-                bytes_downloaded: last_bytes,
-                total_bytes: last_total,
-                percent: 97.0,
-                speed_bps: 0,
-            });
+            if exact_cut {
+                on_update(DownloadUpdate {
+                    status: DownloadStatus::Reencoding,
+                    phase_text: "Re-encoding exact clip (0%)...".to_string(),
+                    bytes_downloaded: last_bytes,
+                    total_bytes: last_total,
+                    percent: 60.0,
+                    speed_bps: 0,
+                });
+            } else {
+                on_update(DownloadUpdate {
+                    status: DownloadStatus::Muxing,
+                    phase_text: if params.clip.is_some() {
+                        format!(
+                            "Trimming & muxing {} (lossless)...",
+                            container.to_ascii_uppercase()
+                        )
+                    } else {
+                        format!("Muxing {} (lossless)...", container.to_ascii_uppercase())
+                    },
+                    bytes_downloaded: last_bytes,
+                    total_bytes: last_total,
+                    percent: 97.0,
+                    speed_bps: 0,
+                });
+            }
 
             ffmpeg::mux_video_and_audio(
                 params.ffmpeg_bin,
@@ -280,6 +352,19 @@ where
                 params.author,
                 params.clip,
                 cancel,
+                |enc_pct| {
+                    if exact_cut {
+                        let overall = (60.0 + enc_pct * 0.39).clamp(60.0, 99.0);
+                        on_update(DownloadUpdate {
+                            status: DownloadStatus::Reencoding,
+                            phase_text: format!("Re-encoding exact clip ({:.0}%)...", enc_pct),
+                            bytes_downloaded: last_bytes,
+                            total_bytes: last_total,
+                            percent: overall,
+                            speed_bps: 0,
+                        });
+                    }
+                },
             )
             .await?;
 

@@ -191,6 +191,11 @@ impl DownloadManager {
             }
         };
         let format_label = match clip {
+            Some(c) if c.exact_cut && matches!(target, DownloadTarget::Video { .. }) => format!(
+                "{base_label} · Clip {}–{} (Exact)",
+                format_clock(c.start_seconds),
+                format_clock(c.end_seconds)
+            ),
             Some(c) => format!(
                 "{base_label} · Clip {}–{}",
                 format_clock(c.start_seconds),

@@ -70,7 +70,7 @@ Usage:
   ot-cli channel <channel-id-or-handle> [--sort newest|popular|oldest] [--data-dir <dir>]
   ot-cli watch <video-id> [--data-dir <dir>]
   ot-cli download <video-id-or-url> [--quality 1080p|2160p|720p|best|mp3] [--bitrate 192] [--out <file>] [--dir <dir>] [--ffmpeg <path>] [--list-formats] [--data-dir <dir>]
-  ot-cli clip <video-id-or-url> --in <time> --out-time <time> [--quality 1080p|2160p|720p|best|mp3] [--bitrate 192] [--out <file>] [--dir <dir>] [--ffmpeg <path>] [--data-dir <dir>]
+  ot-cli clip <video-id-or-url> --in <time> --out-time <time> [--exact-cut] [--quality 1080p|2160p|720p|best|mp3] [--bitrate 192] [--out <file>] [--dir <dir>] [--ffmpeg <path>] [--data-dir <dir>]
   ot-cli sponsorblock <video-id>"
     );
 }

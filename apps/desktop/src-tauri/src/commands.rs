@@ -1745,6 +1745,7 @@ pub async fn start_download(
             Some(ClipRange {
                 start_seconds: c.start_seconds,
                 end_seconds: end,
+                exact_cut: c.exact_cut,
             })
         }
     } else {

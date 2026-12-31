@@ -133,6 +133,7 @@ pub async fn handle_download_or_clip(args: &[String], require_clip: bool) -> Res
         .transpose()?
         .unwrap_or(192);
     let embed_metadata = !has_flag(args, "--no-metadata");
+    let exact_cut = has_flag(args, "--exact-cut") || has_flag(args, "--exact");
     let custom_ffmpeg = parse_flag_value(args, "--ffmpeg").unwrap_or_default();
     let data_dir = parse_flag_value(args, "--data-dir")
         .map(PathBuf::from)
@@ -157,6 +158,7 @@ pub async fn handle_download_or_clip(args: &[String], require_clip: bool) -> Res
             Some(ClipRange {
                 start_seconds,
                 end_seconds,
+                exact_cut,
             })
         }
         (None, None) if !require_clip => None,
@@ -262,11 +264,17 @@ pub async fn handle_download_or_clip(args: &[String], require_clip: bool) -> Res
     };
 
     if let Some(c) = clip {
+        let mode_str = if c.exact_cut && matches!(target, DownloadTarget::Video { .. }) {
+            "exact cut (re-encode)"
+        } else {
+            "lossless keyframe copy"
+        };
         println!(
-            "Clipping {} -> {} ({}s requested) as {} -> {}",
+            "Clipping {} -> {} ({}s requested, {}) as {} -> {}",
             format_secs(c.start_seconds),
             format_secs(c.end_seconds),
             c.duration_seconds(),
+            mode_str,
             quality_tag,
             out_path.display()
         );

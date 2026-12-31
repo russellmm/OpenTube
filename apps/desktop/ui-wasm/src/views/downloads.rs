@@ -142,7 +142,7 @@ fn paint_downloads_view(store: &AppStore) {
 </div>
 <div style="margin-bottom:14px">{ffmpeg_bar}</div>
 {list_html}
-<p class="video-meta" style="margin-top:16px">Downloads are tracked for the current session only. Video files are muxed losslessly (MP4/MKV, no video re-encoding).</p>"#
+<p class="video-meta" style="margin-top:16px">Downloads are tracked for the current session only. Full downloads and default clips are muxed losslessly (MP4/MKV, no re-encoding); clips with Exact Cut enabled are re-encoded for exact start/end points.</p>"#
     ));
 
     let st_ff = store.clone();
@@ -223,6 +223,7 @@ fn render_download_card(job: &DownloadJob) -> String {
         DownloadStatus::Preparing => ("dl-badge-active", "Preparing"),
         DownloadStatus::Downloading => ("dl-badge-active", "Downloading"),
         DownloadStatus::Muxing => ("dl-badge-active", "Muxing"),
+        DownloadStatus::Reencoding => ("dl-badge-active", "Re-encoding"),
         DownloadStatus::ConvertingMp3 => ("dl-badge-active", "Converting MP3"),
         DownloadStatus::Completed => ("dl-badge-done", "Completed"),
         DownloadStatus::Failed => ("dl-badge-failed", "Failed"),
@@ -508,7 +509,7 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
 
   <div id="panel-dl-video" class="dl-mode-panel">
     <div id="dl-video-list" class="dl-opt-list">{video_panel_body}</div>
-    <div class="video-meta" style="margin-top:8px">Stream copy (<code>-c copy</code>) — zero video re-encoding.</div>
+    <div id="dl-video-mode-note" class="video-meta" style="margin-top:8px">Stream copy (<code>-c copy</code>) — zero video re-encoding.</div>
   </div>
 
   <div id="panel-dl-mp3" class="dl-mode-panel hidden">
@@ -545,6 +546,10 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
           </div>
         </div>
       </div>
+      <label id="dl-clip-exact-row" class="dl-clip-exact-toggle" title="By default clips snap to the nearest keyframe losslessly. Enable this override to re-encode the clip so it starts and ends at your exact Mark In and Mark Out points.">
+        <input id="chk-dl-clip-exact" type="checkbox" />
+        <span>Exact cut points (allow re-encoding — slower, frame-accurate)</span>
+      </label>
       <div id="dl-clip-summary" class="dl-clip-summary"></div>
       <div id="dl-clip-note" class="video-meta"></div>
     </div>
@@ -629,6 +634,13 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
     let m_out = mode_is_mp3.clone();
     dom::on_input_id("inp-dl-clip-out", move |_| {
         update_clip_feedback(&st_out, &vid_out, total_secs, m_out.get());
+    });
+
+    let st_ex = store.clone();
+    let vid_ex = opts_rc.video_id.clone();
+    let m_ex = mode_is_mp3.clone();
+    dom::on_change_id("chk-dl-clip-exact", move |_| {
+        update_clip_feedback(&st_ex, &vid_ex, total_secs, m_ex.get());
     });
 
     if let Some(cur) = current_player_secs {
@@ -732,9 +744,14 @@ fn paint_download_modal(store: &AppStore, opts: DownloadOptionsResponse) {
                     dom::toast("Mark Out must be later than Mark In.");
                     return;
                 }
+                let exact_cut = !m_s.get()
+                    && dom::by_id_input("chk-dl-clip-exact")
+                        .map(|i| i.checked())
+                        .unwrap_or(false);
                 Some(ClipRange {
                     start_seconds: start_s,
                     end_seconds: end_s,
+                    exact_cut,
                 })
             } else {
                 None
@@ -893,11 +910,32 @@ fn update_clip_feedback(store: &AppStore, video_id: &str, total_secs: u64, is_mp
         }
     }
 
+    let exact_cut = !is_mp3
+        && dom::by_id_input("chk-dl-clip-exact")
+            .map(|i| i.checked())
+            .unwrap_or(false);
+
+    if let Some(exact_row) = dom::by_id("dl-clip-exact-row") {
+        let _ = exact_row.class_list().toggle_with_force("hidden", is_mp3);
+    }
+
+    if let Some(vnote) = dom::by_id("dl-video-mode-note") {
+        if enabled && exact_cut {
+            vnote.set_text_content(Some(
+                "Exact cut override active — clip will re-encode with H.264 + AAC for exact start/end points.",
+            ));
+        } else {
+            vnote.set_inner_html("Stream copy (<code>-c copy</code>) — zero video re-encoding.");
+        }
+    }
+
     if let Some(note) = dom::by_id("dl-clip-note") {
         note.set_text_content(Some(if is_mp3 {
             "MP3 clips trim to the exact second and keep ID3 tags & album art."
+        } else if exact_cut {
+            "Exact cut override enabled — re-encodes with H.264 (CRF 18) + AAC 192 kbps so the clip starts and ends at your exact Mark In / Mark Out timestamps."
         } else {
-            "Lossless stream copy (-c copy) with keyframe-aligned input seek — stutter-free playback, zero re-encoding (start snaps to nearest keyframe)."
+            "Default: lossless stream copy (-c copy) with keyframe-aligned seek — instant, zero re-encoding (start snaps to nearest keyframe)."
         }));
     }
 }

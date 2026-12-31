@@ -102,6 +102,10 @@ pub enum DownloadTarget {
 pub struct ClipRange {
     pub start_seconds: u64,
     pub end_seconds: u64,
+    /// When `false` (default), clips losslessly (`-c copy`) snapped to the nearest keyframe.
+    /// When `true`, re-encodes the clip so it starts and ends at the exact Mark In / Mark Out points.
+    #[serde(default)]
+    pub exact_cut: bool,
 }
 
 impl ClipRange {
@@ -136,6 +140,7 @@ pub enum DownloadStatus {
     Preparing,
     Downloading,
     Muxing,
+    Reencoding,
     ConvertingMp3,
     Completed,
     Failed,
@@ -150,6 +155,7 @@ impl DownloadStatus {
                 | Self::Preparing
                 | Self::Downloading
                 | Self::Muxing
+                | Self::Reencoding
                 | Self::ConvertingMp3
         )
     }

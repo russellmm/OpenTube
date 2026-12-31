@@ -394,20 +394,23 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     }
 }
 
-/// Losslessly muxes a video stream and audio stream into `.mp4` or `.mkv` using `-c copy`
-/// (zero video or audio re-encoding).
+/// Muxes a video stream and audio stream into `.mp4` or `.mkv`.
 ///
-/// When `clip` is provided, uses a 2-step StreamCut-style **input-side keyframe seek**:
+/// By default (full downloads and clips with `exact_cut == false`), uses lossless stream copy
+/// (`-c copy`, zero video or audio re-encoding).
+///
+/// When `clip` is provided, uses a 2-step pipeline:
 /// 1. Muxes the downloaded SABR clip window into a temp `.mp4`/`.mkv` preserving original
 ///    timestamps (`-copyts -c copy`), which builds a clean keyframe seek index and preserves
 ///    exact sub-millisecond timebases.
-/// 2. Cuts using `-seek_timestamp 1 -ss <start> -to <end> -i <window> -c copy -avoid_negative_ts make_zero`.
-///    Passing `-seek_timestamp 1` is critical: SABR clip windows begin at non-zero timestamps
-///    (e.g. `120s`), and without it FFmpeg adds `start_time + ss`, seeking past the clip window.
-///    With it, frame 0 is guaranteed to be the exact IDR keyframe at/before Mark In, aligned
-///    with audio at `0:00`, and both streams end cleanly together at Mark Out.
+/// 2. Cuts using `-seek_timestamp 1 -ss <start>` before `-i <window>`:
+///    - If `clip.exact_cut == false` (default): `-to <end> -c copy -avoid_negative_ts make_zero`
+///      (lossless StreamCut-style keyframe seek, frame 0 is the IDR keyframe at/before Mark In).
+///    - If `clip.exact_cut == true` (opt-in override): decodes from the preceding keyframe and
+///      re-encodes with `libx264` (CRF 18, `fast`) + `aac` (192k) for `-t <duration>` so the clip
+///      begins and ends at the exact Mark In / Mark Out points, emitting live progress via `on_percent`.
 #[allow(clippy::too_many_arguments)]
-pub async fn mux_video_and_audio(
+pub async fn mux_video_and_audio<F>(
     ffmpeg_bin: &Path,
     video_path: &Path,
     audio_path: &Path,
@@ -417,7 +420,11 @@ pub async fn mux_video_and_audio(
     author: &str,
     clip: Option<ClipRange>,
     cancel: &AtomicBool,
-) -> Result<()> {
+    mut on_percent: F,
+) -> Result<()>
+where
+    F: FnMut(f32),
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadError::Cancelled);
     }
@@ -467,35 +474,59 @@ pub async fn mux_video_and_audio(
             }
         }
 
-        // Step B: StreamCut-style input-side absolute keyframe seek (-seek_timestamp 1 -ss -to BEFORE -i).
-        // `-seek_timestamp 1` ensures FFmpeg interprets `-ss`/`-to` against the preserved original
-        // video timeline (not relative to `tmp_window`'s non-zero `start_time`).
+        // Step B: Cut from the preserved original timeline (`-seek_timestamp 1` ensures `-ss` is
+        // interpreted against `tmp_window`'s absolute timestamps rather than adding `start_time`).
         let mut cut_cmd = Command::new(ffmpeg_bin);
-        cut_cmd
-            .args([
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-seek_timestamp",
-                "1",
-            ])
-            .arg("-ss")
-            .arg(c.start_seconds.to_string())
-            .arg("-to")
-            .arg(c.end_seconds.to_string())
-            .arg("-i")
-            .arg(&tmp_window)
-            .args([
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a:0",
-                "-c",
-                "copy",
-                "-avoid_negative_ts",
-                "make_zero",
-            ]);
+        cut_cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        if c.exact_cut {
+            cut_cmd
+                .args(["-progress", "pipe:1", "-seek_timestamp", "1"])
+                .arg("-ss")
+                .arg(c.start_seconds.to_string())
+                .arg("-i")
+                .arg(&tmp_window)
+                .arg("-t")
+                .arg(c.duration_seconds().max(1).to_string())
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-vf",
+                    "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "18",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                ]);
+        } else {
+            cut_cmd
+                .args(["-seek_timestamp", "1"])
+                .arg("-ss")
+                .arg(c.start_seconds.to_string())
+                .arg("-to")
+                .arg(c.end_seconds.to_string())
+                .arg("-i")
+                .arg(&tmp_window)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "0:a:0",
+                    "-c",
+                    "copy",
+                    "-avoid_negative_ts",
+                    "make_zero",
+                ]);
+        }
         if !title.trim().is_empty() {
             cut_cmd
                 .arg("-metadata")
@@ -512,12 +543,27 @@ pub async fn mux_video_and_audio(
         cut_cmd
             .arg(&tmp_output)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(if c.exact_cut {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stderr(Stdio::piped());
         apply_no_window_tokio(&mut cut_cmd);
 
-        let mut cut_child = cut_cmd.spawn()?;
-        let cut_res = wait_child_cancellable(&mut cut_child, cancel).await;
+        let cut_res = if c.exact_cut {
+            let cut_child = cut_cmd.spawn()?;
+            wait_child_with_progress(
+                cut_child,
+                c.duration_seconds().max(1) as f64,
+                cancel,
+                &mut on_percent,
+            )
+            .await
+        } else {
+            let mut cut_child = cut_cmd.spawn()?;
+            wait_child_cancellable(&mut cut_child, cancel).await
+        };
         let _ = std::fs::remove_file(&tmp_window);
         return match cut_res {
             Ok(Ok(())) => {
@@ -525,6 +571,9 @@ pub async fn mux_video_and_audio(
                     let _ = std::fs::remove_file(output_path);
                 }
                 std::fs::rename(&tmp_output, output_path)?;
+                if c.exact_cut {
+                    on_percent(100.0);
+                }
                 Ok(())
             }
             Ok(Err(stderr_msg)) => {
@@ -583,10 +632,12 @@ pub async fn mux_video_and_audio(
     }
 }
 
-/// Losslessly clips a single pre-muxed input stream (`-c copy`) using StreamCut-style
-/// input-side keyframe seek (`-ss` before `-i`).
+/// Clips a single pre-muxed input stream.
+///
+/// Uses lossless keyframe stream copy (`-c copy`) by default, or re-encodes with H.264/AAC
+/// for frame-accurate start/end boundaries when `clip.exact_cut` is enabled.
 #[allow(clippy::too_many_arguments)]
-pub async fn clip_single_stream(
+pub async fn clip_single_stream<F>(
     ffmpeg_bin: &Path,
     input_path: &Path,
     output_path: &Path,
@@ -595,7 +646,11 @@ pub async fn clip_single_stream(
     author: &str,
     clip: ClipRange,
     cancel: &AtomicBool,
-) -> Result<()> {
+    mut on_percent: F,
+) -> Result<()>
+where
+    F: FnMut(f32),
+{
     if cancel.load(Ordering::Relaxed) {
         return Err(DownloadError::Cancelled);
     }
@@ -610,21 +665,41 @@ pub async fn clip_single_stream(
     let tmp_output = parent.join(format!(".opentube_clip_{}.{ext}", uuid::Uuid::new_v4()));
 
     let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-seek_timestamp",
-        "1",
-    ])
-    .arg("-ss")
-    .arg(clip.start_seconds.to_string())
-    .arg("-to")
-    .arg(clip.end_seconds.to_string())
-    .arg("-i")
-    .arg(input_path)
-    .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if clip.exact_cut {
+        cmd.args(["-progress", "pipe:1", "-seek_timestamp", "1"])
+            .arg("-ss")
+            .arg(clip.start_seconds.to_string())
+            .arg("-i")
+            .arg(input_path)
+            .arg("-t")
+            .arg(clip.duration_seconds().max(1).to_string())
+            .args([
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ]);
+    } else {
+        cmd.args(["-seek_timestamp", "1"])
+            .arg("-ss")
+            .arg(clip.start_seconds.to_string())
+            .arg("-to")
+            .arg(clip.end_seconds.to_string())
+            .arg("-i")
+            .arg(input_path)
+            .args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+    }
 
     if !title.trim().is_empty() {
         cmd.arg("-metadata").arg(format!("title={}", title.trim()));
@@ -638,18 +713,36 @@ pub async fn clip_single_stream(
     }
     cmd.arg(&tmp_output)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(if clip.exact_cut {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped());
     apply_no_window_tokio(&mut cmd);
 
-    let mut child = cmd.spawn()?;
-    let res = wait_child_cancellable(&mut child, cancel).await;
+    let res = if clip.exact_cut {
+        let child = cmd.spawn()?;
+        wait_child_with_progress(
+            child,
+            clip.duration_seconds().max(1) as f64,
+            cancel,
+            &mut on_percent,
+        )
+        .await
+    } else {
+        let mut child = cmd.spawn()?;
+        wait_child_cancellable(&mut child, cancel).await
+    };
     match res {
         Ok(Ok(())) => {
             if output_path.exists() {
                 let _ = std::fs::remove_file(output_path);
             }
             std::fs::rename(&tmp_output, output_path)?;
+            if clip.exact_cut {
+                on_percent(100.0);
+            }
             Ok(())
         }
         Ok(Err(stderr_msg)) => {
@@ -761,12 +854,42 @@ where
         .stderr(Stdio::piped());
     apply_no_window_tokio(&mut cmd);
 
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take();
+    let child = cmd.spawn()?;
     let expected_secs = clip
         .map(|c| c.duration_seconds().max(1) as f64)
         .unwrap_or_else(|| duration_seconds.max(1) as f64);
-    let total_us = expected_secs * 1_000_000.0;
+
+    match wait_child_with_progress(child, expected_secs, cancel, &mut on_percent).await {
+        Ok(Ok(())) => {
+            if output_path.exists() {
+                let _ = std::fs::remove_file(output_path);
+            }
+            std::fs::rename(&tmp_output, output_path)?;
+            on_percent(100.0);
+            Ok(())
+        }
+        Ok(Err(stderr_msg)) => {
+            let _ = std::fs::remove_file(&tmp_output);
+            Err(DownloadError::FfmpegFailed(stderr_msg))
+        }
+        Err(cancel_err) => {
+            let _ = std::fs::remove_file(&tmp_output);
+            Err(cancel_err)
+        }
+    }
+}
+
+async fn wait_child_with_progress<F>(
+    mut child: tokio::process::Child,
+    expected_secs: f64,
+    cancel: &AtomicBool,
+    on_percent: &mut F,
+) -> Result<std::result::Result<(), String>>
+where
+    F: FnMut(f32),
+{
+    let stdout = child.stdout.take();
+    let total_us = expected_secs.max(1.0) * 1_000_000.0;
 
     if let Some(out_stream) = stdout {
         let mut lines = BufReader::new(out_stream).lines();
@@ -774,7 +897,6 @@ where
             if cancel.load(Ordering::Relaxed) {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                let _ = std::fs::remove_file(&tmp_output);
                 return Err(DownloadError::Cancelled);
             }
             match tokio::time::timeout(Duration::from_millis(150), lines.next_line()).await {
@@ -800,21 +922,14 @@ where
 
     let output = child.wait_with_output().await?;
     if !output.status.success() {
-        let _ = std::fs::remove_file(&tmp_output);
         let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(DownloadError::FfmpegFailed(if err_msg.is_empty() {
+        return Ok(Err(if err_msg.is_empty() {
             format!("FFmpeg exited with status {}", output.status)
         } else {
             err_msg
         }));
     }
-
-    if output_path.exists() {
-        let _ = std::fs::remove_file(output_path);
-    }
-    std::fs::rename(&tmp_output, output_path)?;
-    on_percent(100.0);
-    Ok(())
+    Ok(Ok(()))
 }
 
 async fn wait_child_cancellable(
@@ -876,4 +991,214 @@ pub async fn fetch_cover_art(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_range_defaults_to_lossless_keyframe_copy() {
+        let parsed: ClipRange =
+            serde_json::from_str(r#"{"startSeconds":10,"endSeconds":25}"#).expect("parse clip");
+        assert_eq!(parsed.start_seconds, 10);
+        assert_eq!(parsed.end_seconds, 25);
+        assert!(!parsed.exact_cut);
+
+        let exact: ClipRange = serde_json::from_str(
+            r#"{"startSeconds":10,"endSeconds":25,"exactCut":true}"#,
+        )
+        .expect("parse exact clip");
+        assert!(exact.exact_cut);
+    }
+
+    #[tokio::test]
+    async fn lossless_vs_exact_cut_clip_behavior() {
+        let Some(ffmpeg_bin) = find_in_system_path() else {
+            return;
+        };
+        #[cfg(windows)]
+        let ffprobe_name = "ffprobe.exe";
+        #[cfg(not(windows))]
+        let ffprobe_name = "ffprobe";
+        let Some(ffprobe_bin) = ffmpeg_bin
+            .parent()
+            .map(|d| d.join(ffprobe_name))
+            .filter(|p| p.is_file())
+        else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vid_in = dir.path().join("video_win.mp4");
+        let aud_in = dir.path().join("audio_win.m4a");
+        let muxed_in = dir.path().join("muxed_win.mp4");
+
+        // Build synthetic 20s video (keyframes every 5s: 100, 105, 110, 115) & audio shifted to +100s PTS.
+        let mut gen_v = std::process::Command::new(&ffmpeg_bin);
+        gen_v
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=20:size=160x90:rate=30,setpts=PTS+100/TB",
+                "-c:v",
+                "libx264",
+                "-g",
+                "150",
+                "-keyint_min",
+                "150",
+                "-sc_threshold",
+                "0",
+                "-copyts",
+            ])
+            .arg(&vid_in);
+        apply_no_window_std(&mut gen_v);
+        if !gen_v.status().map(|s| s.success()).unwrap_or(false) {
+            return;
+        }
+
+        let mut gen_a = std::process::Command::new(&ffmpeg_bin);
+        gen_a
+            .args([
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=20,asetpts=PTS+100/TB",
+                "-c:a",
+                "aac",
+                "-copyts",
+            ])
+            .arg(&aud_in);
+        apply_no_window_std(&mut gen_a);
+        assert!(gen_a.status().expect("gen audio").success());
+
+        let cancel = AtomicBool::new(false);
+
+        // 1. Default lossless clip 107..113 snaps back to keyframe at 105 (~8s).
+        let out_lossless = dir.path().join("lossless.mp4");
+        mux_video_and_audio(
+            &ffmpeg_bin,
+            &vid_in,
+            &aud_in,
+            &out_lossless,
+            "mp4",
+            "Test",
+            "OpenTube",
+            Some(ClipRange {
+                start_seconds: 107,
+                end_seconds: 113,
+                exact_cut: false,
+            }),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("lossless clip");
+
+        let lossless_dur = probe_duration(&ffprobe_bin, &out_lossless);
+        assert!(
+            lossless_dur >= 7.5,
+            "expected keyframe-snapped lossless clip >= 7.5s, got {lossless_dur}"
+        );
+
+        // 2. Exact-cut override 107..113 re-encodes to exact 6.00s and emits progress.
+        let out_exact = dir.path().join("exact.mp4");
+        let mut saw_progress = false;
+        mux_video_and_audio(
+            &ffmpeg_bin,
+            &vid_in,
+            &aud_in,
+            &out_exact,
+            "mp4",
+            "Test",
+            "OpenTube",
+            Some(ClipRange {
+                start_seconds: 107,
+                end_seconds: 113,
+                exact_cut: true,
+            }),
+            &cancel,
+            |p| {
+                if p > 0.0 {
+                    saw_progress = true;
+                }
+            },
+        )
+        .await
+        .expect("exact clip");
+
+        let exact_dur = probe_duration(&ffprobe_bin, &out_exact);
+        assert!(
+            (exact_dur - 6.0).abs() <= 0.1,
+            "expected exact-cut clip ~6.0s, got {exact_dur}"
+        );
+        assert!(saw_progress, "expected exact-cut progress callback");
+
+        // 3. Single-stream exact cut also produces exact 6.00s.
+        let mut gen_m = std::process::Command::new(&ffmpeg_bin);
+        gen_m
+            .args(["-y", "-hide_banner", "-loglevel", "error", "-copyts"])
+            .arg("-i")
+            .arg(&vid_in)
+            .arg("-i")
+            .arg(&aud_in)
+            .args(["-c", "copy"])
+            .arg(&muxed_in);
+        apply_no_window_std(&mut gen_m);
+        assert!(gen_m.status().expect("gen muxed").success());
+
+        let out_single = dir.path().join("exact_single.mp4");
+        clip_single_stream(
+            &ffmpeg_bin,
+            &muxed_in,
+            &out_single,
+            "mp4",
+            "Test",
+            "OpenTube",
+            ClipRange {
+                start_seconds: 107,
+                end_seconds: 113,
+                exact_cut: true,
+            },
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("single-stream exact clip");
+
+        let single_dur = probe_duration(&ffprobe_bin, &out_single);
+        assert!(
+            (single_dur - 6.0).abs() <= 0.1,
+            "expected single-stream exact-cut clip ~6.0s, got {single_dur}"
+        );
+    }
+
+    fn probe_duration(ffprobe_bin: &Path, media_path: &Path) -> f64 {
+        let mut cmd = std::process::Command::new(ffprobe_bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(media_path);
+        apply_no_window_std(&mut cmd);
+        let out = cmd.output().expect("ffprobe");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<f64>()
+            .expect("parse duration")
+    }
 }
