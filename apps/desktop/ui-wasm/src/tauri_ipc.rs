@@ -151,6 +151,8 @@ pub struct WatchSessionResponse {
     pub captions: Vec<ProxiedCaption>,
     pub sponsor_segments: Vec<SponsorSegment>,
     pub should_fallback: bool,
+    #[serde(default)]
+    pub is_age_restricted: bool,
     pub uses_account: bool,
 }
 
@@ -549,6 +551,10 @@ pub async fn prepare_watch(video_id: &str) -> Result<WatchSessionResponse, Strin
 
 pub async fn list_history() -> Result<Vec<HistoryEntry>, String> {
     invoke_no_args("list_history").await
+}
+
+pub async fn list_age_restricted_videos() -> Result<Vec<String>, String> {
+    invoke_no_args("list_age_restricted_videos").await
 }
 
 pub async fn record_watch_history(entry: &HistoryEntry) -> Result<(), String> {

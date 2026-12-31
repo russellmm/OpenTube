@@ -643,6 +643,38 @@ impl OpenTubeStore {
     }
 
     // -------------------------------------------------------------------------
+    // Age-Restricted Video Cache
+    // -------------------------------------------------------------------------
+
+    pub fn list_age_restricted_videos(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT video_id FROM age_restricted_videos")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        Ok(ids)
+    }
+
+    pub fn mark_video_age_restricted(&self, video_id: &str) -> Result<()> {
+        if video_id.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            r#"
+            INSERT INTO age_restricted_videos (video_id, detected_at)
+            VALUES (?1, ?2)
+            ON CONFLICT(video_id) DO UPDATE SET
+                detected_at = excluded.detected_at
+            "#,
+            params![video_id, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
     // Portable OpenTube Backup Export / Import
     // -------------------------------------------------------------------------
 

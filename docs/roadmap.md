@@ -28,7 +28,7 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 
 ### 9. Lossless Video/Audio Downloads & Interactive Clip Scrubber *(Implemented — v0.4.x–v0.5.0)*
 - Added `ot-download` and disk-backed SABR track/clip spooling (`ot-sabr::downloader`) using external FFmpeg (`ffmpeg -c copy` into `.mp4`/`.mkv`, never re-encoding video, plus `.mp3` audio-only) with one-click managed FFmpeg installation under `<data_dir>/tools/`.
-- Added an interactive **Clip Scrubber** bar on the Watch page with draggable In/Out handles, `I`/`O` Mark In/Out keyboard shortcuts, live clip preview, and frame-accurate clip timestamp alignment (`v0.4.1`).
+- Added an interactive **Clip Scrubber** bar on the Watch page with draggable In/Out handles, `I`/`O` Mark In/Out keyboard shortcuts, live clip preview, and frame-accurate clip timestamp alignment (`v0.4.1`), plus an opt-in **Exact cut points** re-encoding override (`H.264 CRF 18 + AAC 192 kbps`, `--exact-cut` in `ot-cli`) while keeping keyframe-snapped `-c copy` as the lossless default (`v0.10.2`).
 - Added headless `ot-cli download` and `ot-cli clip` subcommands with CDP BotGuard and `ffprobe` verification (`v0.5.0`).
 
 ### 10. FreeTube-Style Player Overlay Settings Menu & Quality Persistence *(Implemented — v0.6.1–v0.8.2)*
@@ -69,6 +69,10 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 - Provide a one-click **`Hide Premieres`** toggle in Subscriptions (synced with **Settings → Distraction Free → Hide Upcoming Premieres (Not Yet Viewable)**, filtering Subscriptions, Channels, and Search, and applying per-channel video limits *after* hiding premieres).
 - Display a clean **Upcoming Premiere • Not Yet Viewable** slate on the Watch page instead of mounting a broken player or marking it watched.
 
+### Age-Restricted Video Slate & Persistent Card Badges *(Implemented — v0.10.3)*
+- Detect YouTube age-restriction responses (`LOGIN_REQUIRED` / `"Sign in to confirm your age"`) when opening a video while signed out and display a clear **`18+ Age-Restricted • Sign In Required`** watch-page slate with direct **Sign In (Settings → Account)** and **Open on YouTube** actions instead of a blank player or marking the video as watched.
+- Persist discovered age-restricted video IDs in SQLite (`age_restricted_videos`, schema v3) so affected video cards across Subscriptions, Channels, Search, and Playlists display an **`18+ Age-Restricted`** badge and `"Sign in required"` hint with zero extra startup/feed network requests.
+
 ### Watched Video Indicator *(Implemented)*
 - Visually mark videos that have already been watched (recorded in local SQLite watch history) across Subscriptions, Channel pages, Search results, and Playlists:
   - Dim the video thumbnail and title text (brightening slightly on hover).
@@ -102,3 +106,7 @@ This document tracks post-Phase-6 features and enhancements for **OpenTube**.
 
 ### 3. Local Playlist Reordering & Watch-in-Playlist Queue *(Backlog)*
 - Reorder items within local playlists and add Next/Previous queue playback controls on the Watch page when playing from a playlist.
+
+### 15. Proactive Background Age-Restriction Probing for Video Cards *(Possible Enhancement)*
+- Because YouTube's RSS, Channel browse, Search, and oEmbed endpoints omit age-restriction flags, `v0.10.3` remembers age-restricted videos once encountered (`age_restricted_videos` SQLite cache) to avoid adding latency to initial card rendering.
+- As a possible future opt-in enhancement, add a lightweight, rate-limited background `/youtubei/v1/player` probe (cached permanently in SQLite per `video_id`, only when signed out and strictly after initial cards finish rendering) to surface `18+ Age-Restricted` badges before a video is opened.

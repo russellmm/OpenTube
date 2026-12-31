@@ -302,6 +302,7 @@ fn main() {
             commands::get_playlist,
             commands::prepare_watch,
             commands::list_history,
+            commands::list_age_restricted_videos,
             commands::record_watch_history,
             commands::update_watch_progress,
             commands::remove_history_item,

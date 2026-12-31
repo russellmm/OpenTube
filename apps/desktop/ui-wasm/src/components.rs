@@ -45,9 +45,14 @@ pub fn render_video_collection(
     if videos.is_empty() {
         return r#"<div class="empty-state">No videos to display.</div>"#.to_string();
     }
-    let (s, watched_map) = {
+    let (s, watched_map, age_restricted_set, signed_in_active) = {
         let st = store.borrow();
-        (st.settings.clone(), st.watched_videos.clone())
+        (
+            st.settings.clone(),
+            st.watched_videos.clone(),
+            st.age_restricted_videos.clone(),
+            st.account.signed_in && st.account.enabled,
+        )
     };
     let visible_videos: Vec<&VideoSummary> = videos
         .iter()
@@ -64,6 +69,7 @@ pub fn render_video_collection(
     for v in visible_videos {
         let dur = format_duration(v.length_seconds);
         let thumb = thumbnail_url_for(&v.video_id, v.thumbnail_url.as_deref(), &s.thumbnail_preference);
+        let is_age_restricted = !v.is_upcoming && age_restricted_set.contains(&v.video_id);
         let watched_progress = watched_map.get(&v.video_id).copied();
         let is_watched = watched_progress.is_some();
         let progress = opts
@@ -74,7 +80,7 @@ pub fn render_video_collection(
             Some(p) if v.length_seconds > 0 && p > 0.0 => {
                 ((p / v.length_seconds as f64) * 100.0).round().clamp(4.0, 100.0) as u32
             }
-            Some(_) if is_watched => 8,
+            Some(_) if is_watched && !is_age_restricted => 8,
             _ => 0,
         };
         let resume_attr = match progress {
@@ -127,6 +133,13 @@ pub fn render_video_collection(
             }
         }
 
+        if is_age_restricted && !signed_in_active {
+            meta_parts.push(
+                r#"<span class="age-restricted-meta-text" title="YouTube requires signing in to confirm your age to stream this video">Sign in required</span>"#
+                    .to_string(),
+            );
+        }
+
         let remove_btn = if let Some(attr) = opts.remove_attr {
             format!(
                 "<button type=\"button\" class=\"card-remove-btn\" {attr}=\"{}\" title=\"{}\">✕</button>",
@@ -137,7 +150,7 @@ pub fn render_video_collection(
             String::new()
         };
 
-        let show_watched = is_watched && opts.dim_watched && !v.is_upcoming;
+        let show_watched = is_watched && opts.dim_watched && !v.is_upcoming && !is_age_restricted;
         let mut classes = vec!["video-card"];
         if is_list {
             classes.push("video-card-list");
@@ -147,10 +160,14 @@ pub fn render_video_collection(
         }
         if v.is_upcoming {
             classes.push("video-card-upcoming");
+        } else if is_age_restricted {
+            classes.push("video-card-age-restricted");
         }
         let card_class = classes.join(" ");
         let top_left_badge = if v.is_upcoming {
             r#"<span class="upcoming-badge">Premiere</span>"#
+        } else if is_age_restricted {
+            r#"<span class="age-restricted-badge" title="Age-restricted on YouTube — sign in via Settings → Account to stream">18+ Age-Restricted</span>"#
         } else if show_watched {
             r#"<span class="watched-badge">Watched</span>"#
         } else {

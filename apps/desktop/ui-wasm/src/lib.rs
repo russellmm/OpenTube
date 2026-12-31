@@ -45,6 +45,9 @@ pub fn start() {
                 if let Ok(hist) = tauri_ipc::list_history().await {
                     sync_watched_from_history(&st_boot, &hist);
                 }
+                if let Ok(restricted) = tauri_ipc::list_age_restricted_videos().await {
+                    st_boot.borrow_mut().age_restricted_videos = restricted.into_iter().collect();
+                }
                 if refresh_on_startup && landing == Route::Subscriptions {
                     // Let the initial Subscriptions view itself execute the forced refresh
                     // (same single code path as clicking "Refresh Feed", zero race condition).

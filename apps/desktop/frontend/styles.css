@@ -2140,6 +2140,39 @@ kbd {
   max-width: 600px;
 }
 
+/* Age-Restricted Video Cards & Watch Slate */
+.video-card-age-restricted {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.06), var(--bg-elev));
+}
+
+.age-restricted-badge {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  background: rgba(220, 38, 38, 0.92);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: 4px;
+  z-index: 2;
+}
+
+.age-restricted-meta-text {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.age-restricted-slate-sub {
+  font-size: 13.5px;
+  color: rgba(255, 255, 255, 0.78);
+  max-width: 540px;
+  line-height: 1.45;
+}
+
 
 /* ============================================================================
  * Video & MP3 Downloads (Sidebar badge, Modal, Queue Cards, FFmpeg banners)

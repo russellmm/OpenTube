@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::error::Result;
 use ot_domain::FAVORITES_PLAYLIST_ID;
 
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 /// Initializes pragmas, runs pending schema migrations, and seeds default records.
 pub fn initialize(conn: &Connection) -> Result<()> {
@@ -34,6 +34,22 @@ pub fn initialize(conn: &Connection) -> Result<()> {
         // v2: Clear legacy subscription_cache entries that may contain mixed YouTube Shorts
         // so feeds re-populate cleanly from UULF long-form RSS feeds.
         conn.execute("DELETE FROM subscription_cache", [])?;
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+            rusqlite::params![now_millis()],
+        )?;
+    }
+    if current < 3 {
+        // v3: Remember age-restricted video IDs once encountered so video cards can show
+        // an 18+ Age-Restricted badge with zero extra YouTube API traffic on feed load.
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS age_restricted_videos (
+                video_id TEXT PRIMARY KEY,
+                detected_at INTEGER NOT NULL
+            );
+            "#,
+        )?;
         conn.execute(
             "INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             rusqlite::params![CURRENT_SCHEMA_VERSION, now_millis()],

@@ -70,7 +70,14 @@ pub async fn render(store: &AppStore, video_id: String, start_time: f64) {
     if let Ok(subs) = tauri_ipc::list_subscriptions().await {
         store.borrow_mut().subscriptions = subs;
     }
-    store.borrow_mut().watch = Some(watch.clone());
+    {
+        let mut st = store.borrow_mut();
+        if watch.is_age_restricted {
+            st.age_restricted_videos
+                .insert(watch.details.video_id.clone());
+        }
+        st.watch = Some(watch.clone());
+    }
 
     // Automatically resume from saved watch progress if no explicit start_time was supplied.
     let effective_start_time = if start_time > 0.0 {
@@ -276,6 +283,7 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
 
     let is_upcoming_premiere =
         watch.details.is_upcoming || watch.playability_status == "LIVE_STREAM_OFFLINE";
+    let is_age_restricted = watch.is_age_restricted;
 
     let initial_volume = saved_manual_volume(&watch.details.video_id)
         .unwrap_or(s.default_volume)
@@ -327,6 +335,28 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
         <span class="upcoming-badge premiere-slate-pill">Upcoming Premiere • Not Yet Viewable</span>
         <div class="premiere-slate-reason">{reason}</div>
         <button type="button" id="btn-premiere-open-yt" class="btn-primary">Open Premiere on YouTube</button>
+      </div>
+    </div>"#,
+            thumb = escape_html(&thumb_url),
+            reason = escape_html(reason),
+        )
+    } else if is_age_restricted {
+        let reason = watch
+            .playability_reason
+            .as_deref()
+            .filter(|r| !r.is_empty())
+            .unwrap_or("Sign in to confirm your age.");
+        format!(
+            r#"<div class="premiere-slate">
+      <img class="premiere-slate-bg" src="{thumb}" alt="" />
+      <div class="premiere-slate-overlay">
+        <span class="age-restricted-badge premiere-slate-pill">18+ Age-Restricted • Sign In Required</span>
+        <div class="premiere-slate-reason">{reason}</div>
+        <div class="age-restricted-slate-sub">YouTube blocks unauthenticated streams for age-restricted videos. Sign in under Settings → Account to play in OpenTube.</div>
+        <div class="btn-row" style="justify-content:center">
+          <button type="button" id="btn-age-sign-in" class="btn-primary">Sign In (Settings → Account)</button>
+          <button type="button" id="btn-age-open-yt" class="btn">Open on YouTube</button>
+        </div>
       </div>
     </div>"#,
             thumb = escape_html(&thumb_url),
@@ -401,11 +431,15 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
 
     let download_disabled = if watch.details.is_live || is_upcoming_premiere {
         " disabled title=\"Live streams and upcoming premieres cannot be downloaded\""
+    } else if is_age_restricted {
+        " disabled title=\"Sign in via Settings → Account to download age-restricted videos\""
     } else {
         " title=\"Download full video (MP4/MKV) or audio only (MP3)\""
     };
     let clip_disabled = if watch.details.is_live || is_upcoming_premiere {
         " disabled title=\"Live streams and upcoming premieres cannot be clipped\""
+    } else if is_age_restricted {
+        " disabled title=\"Sign in via Settings → Account to clip age-restricted videos\""
     } else {
         " title=\"Open interactive Clip Scrubber (Mark In / Mark Out — keys I / O)\""
     };
@@ -509,6 +543,21 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     if is_upcoming_premiere {
         let yt_url = format!("https://www.youtube.com/watch?v={}", watch.details.video_id);
         dom::on_click_id("btn-premiere-open-yt", move |_| {
+            let u = yt_url.clone();
+            spawn_local(async move {
+                if let Err(e) = tauri_ipc::open_external_url(&u).await {
+                    dom::toast(&format!("Could not open URL: {e}"));
+                }
+            });
+        });
+    } else if is_age_restricted {
+        let st_acc = store.clone();
+        dom::on_click_id("btn-age-sign-in", move |_| {
+            st_acc.borrow_mut().settings_tab = "account".to_string();
+            navigate(&st_acc, Route::Settings);
+        });
+        let yt_url = format!("https://www.youtube.com/watch?v={}", watch.details.video_id);
+        dom::on_click_id("btn-age-open-yt", move |_| {
             let u = yt_url.clone();
             spawn_local(async move {
                 if let Err(e) = tauri_ipc::open_external_url(&u).await {
@@ -988,7 +1037,11 @@ async fn paint_watch(store: &AppStore, watch: &WatchSessionResponse, start_time:
     });
 
     // Auto-switch immediately if InnerTube reported unplayable and fallback is enabled
-    if !is_upcoming_premiere && watch.should_fallback && s.use_youtube_player_fallback {
+    if !is_upcoming_premiere
+        && !is_age_restricted
+        && watch.should_fallback
+        && s.use_youtube_player_fallback
+    {
         dom::toast("Switching to YouTube's player (fallback).");
         toggle_youtube_fallback(store, true, start_time.max(0.0) as u32).await;
     }

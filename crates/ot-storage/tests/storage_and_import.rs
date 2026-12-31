@@ -118,6 +118,13 @@ fn crud_round_trip_across_all_tables() {
 
     assert!(store.update_watch_progress("vid-1", 120.0).unwrap());
     let history = store.list_history().unwrap();
+
+    // Age-restricted video cache
+    assert!(store.list_age_restricted_videos().unwrap().is_empty());
+    store.mark_video_age_restricted("UbdUdPY2JBM").unwrap();
+    store.mark_video_age_restricted("UbdUdPY2JBM").unwrap(); // idempotent upsert
+    let restricted = store.list_age_restricted_videos().unwrap();
+    assert_eq!(restricted, vec!["UbdUdPY2JBM".to_string()]);
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].watch_progress, 120.0);
 

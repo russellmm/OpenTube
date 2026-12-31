@@ -87,6 +87,7 @@ pub struct WatchSessionResponse {
     pub captions: Vec<ProxiedCaption>,
     pub sponsor_segments: Vec<SponsorSegment>,
     pub should_fallback: bool,
+    pub is_age_restricted: bool,
     pub uses_account: bool,
 }
 
@@ -903,7 +904,18 @@ pub async fn prepare_watch(
 
     let is_upcoming_premiere =
         payload.details.is_upcoming || payload.playability_status == "LIVE_STREAM_OFFLINE";
+    let is_age_restricted = payload.playability_status == "LOGIN_REQUIRED"
+        && payload.playability_reason.as_deref().is_some_and(|r| {
+            let lower = r.to_ascii_lowercase();
+            lower.contains("age") || lower.contains("inappropriate")
+        });
+    if is_age_restricted {
+        if let Ok(store) = state.store.lock() {
+            let _ = store.mark_video_age_restricted(&payload.details.video_id);
+        }
+    }
     let should_fallback = !is_upcoming_premiere
+        && !is_age_restricted
         && (payload.playability_status != "OK"
             || (muxed_stream_url.is_none() && formats.is_empty()));
 
@@ -921,6 +933,7 @@ pub async fn prepare_watch(
         captions,
         sponsor_segments,
         should_fallback,
+        is_age_restricted,
         uses_account,
     })
 }
@@ -992,6 +1005,14 @@ async fn fetch_sponsorblock_if_enabled(
 pub fn list_history(state: State<'_, AppState>) -> Result<Vec<HistoryEntry>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     store.list_history().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_age_restricted_videos(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .list_age_restricted_videos()
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
