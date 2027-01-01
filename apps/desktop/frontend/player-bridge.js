@@ -247,6 +247,39 @@
     }
   }
 
+  // Target MSE SourceBuffer byte budget (~72 MiB, safely under Chromium/WebView2's ~150 MiB
+  // and WebKitGTK's ~300 MiB quotas) so normal 720p/1080p/1440p streams keep a deep 30-90s
+  // instant-seek MSE buffer from Rust's RAM DVR while 100+ Mbps 4K60 stays lean (10s/5s).
+  const MSE_TARGET_BUFFER_BYTES = 72 * 1024 * 1024;
+
+  function computeAdaptiveMseBuffer(bandwidthBps) {
+    const bps = Number(bandwidthBps);
+    const bytesPerSec = Math.max((Number.isFinite(bps) && bps > 0 ? bps : 4_000_000) / 8, 125_000);
+    const totalSecs = Math.floor(MSE_TARGET_BUFFER_BYTES / bytesPerSec);
+    const bufferingGoal = Math.max(10, Math.min(90, Math.round(totalSecs * 0.78)));
+    const bufferBehind = Math.max(5, Math.min(30, Math.round(totalSecs * 0.22)));
+    const segmentPrefetchLimit = bufferingGoal >= 20 ? 2 : 1;
+    return { bufferingGoal, bufferBehind, segmentPrefetchLimit };
+  }
+
+  function applyAdaptiveMseBuffer(player, fallbackBps) {
+    if (!player) return;
+    const active = player.getVariantTracks().find((t) => t.active);
+    const trackBps = active
+      ? (active.videoBandwidth || 0) + (active.audioBandwidth || 0) || active.bandwidth || 0
+      : 0;
+    const next = computeAdaptiveMseBuffer(trackBps || fallbackBps);
+    const cur = player.getConfiguration()?.streaming;
+    if (
+      !cur ||
+      cur.bufferingGoal !== next.bufferingGoal ||
+      cur.bufferBehind !== next.bufferBehind ||
+      cur.segmentPrefetchLimit !== next.segmentPrefetchLimit
+    ) {
+      player.configure({ streaming: next });
+    }
+  }
+
   async function mountDash(
     videoEl,
     manifestUrl,
@@ -278,6 +311,8 @@
                 ? 4_000_000
                 : 2_000_000;
 
+      const initialMse = computeAdaptiveMseBuffer(initialBwEstimate);
+
       const cfg = {
         abr: {
           defaultBandwidthEstimate: initialBwEstimate,
@@ -293,18 +328,16 @@
           },
         },
         streaming: {
-          // Keep a small 0.5s rebuffer cushion after seeks/stalls so playback does not immediately
-          // starve and loop into gap-jumps on 1-frame readiness.
-          rebufferingGoal: 0.5,
-          // Keep Chromium/WebView2's MSE SourceBuffer lean (10s ahead / 5s behind) so 100+ Mbps
-          // 4K60 clusters (50-78 MB each) stay safely inside the browser's ~150 MiB SourceBuffer
-          // quota without QuotaExceededError stalls. Deep multi-minute read-ahead and full DVR
-          // retention live in OpenTube's local RAM/Disk DVR container in Rust.
-          bufferingGoal: 10,
-          bufferBehind: 5,
-          // Limit MSE-side prefetch to 1 segment while Rust's proactive DVR worker streams future
-          // segments into the local container ahead of the playhead.
-          segmentPrefetchLimit: 1,
+          // Keep a compact 0.25s rebuffer cushion after seeks/stalls so playback does not starve
+          // on 1-frame readiness while minimizing extra segment fetches when seeking near a
+          // segment tail inside the local RAM/Disk DVR buffer.
+          rebufferingGoal: 0.25,
+          // Dynamically sized from the active stream bitrate (10s..90s ahead / 5s..30s behind)
+          // to stay well within MSE SourceBuffer quotas (~72 MiB target) while giving instant
+          // zero-refetch scrubbing on 720p/1080p/1440p and safe lean buffering on 100+ Mbps 4K60.
+          bufferingGoal: initialMse.bufferingGoal,
+          bufferBehind: initialMse.bufferBehind,
+          segmentPrefetchLimit: initialMse.segmentPrefetchLimit,
           gapDetectionThreshold: 0.5,
           gapJumpTimerTime: 0.25,
           stallEnabled: true,
@@ -344,6 +377,7 @@
       currentAudioRole = preferredAudioRole || "";
 
       const notifyQuality = () => {
+        applyAdaptiveMseBuffer(player, initialBwEstimate);
         if (activeVideoEl) {
           activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
         }
@@ -411,6 +445,7 @@
         }
       }
 
+      applyAdaptiveMseBuffer(player, initialBwEstimate);
       return { ok: true, heights, selectedHeight };
     } catch (err) {
       console.warn("Shaka DASH mount failed:", err);
@@ -439,8 +474,11 @@
         changed = true;
       }
     }
-    if (changed && activeVideoEl) {
-      activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
+    if (changed) {
+      applyAdaptiveMseBuffer(activeShaka);
+      if (activeVideoEl) {
+        activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
+      }
     }
     return changed;
   }
@@ -478,6 +516,7 @@
       }
     }
 
+    applyAdaptiveMseBuffer(activeShaka);
     if (activeVideoEl) {
       activeVideoEl.dispatchEvent(new Event("ot-quality-change"));
     }

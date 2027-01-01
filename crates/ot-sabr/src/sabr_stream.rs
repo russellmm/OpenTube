@@ -1523,18 +1523,25 @@ impl SabrSessionState {
             )
         };
         let tracks = self.inner.tracks.read().await;
-        let ranges = v_key
+        let v_ranges = v_key
             .as_ref()
             .and_then(|k| tracks.get(k))
             .map(TrackBuffer::cached_time_ranges)
-            .filter(|r| !r.is_empty())
-            .or_else(|| {
-                a_key
-                    .as_ref()
-                    .and_then(|k| tracks.get(k))
-                    .map(TrackBuffer::cached_time_ranges)
-            })
             .unwrap_or_default();
+        let a_ranges = a_key
+            .as_ref()
+            .and_then(|k| tracks.get(k))
+            .map(TrackBuffer::cached_time_ranges)
+            .unwrap_or_default();
+        let ranges = if v_key.is_some() && a_key.is_some() && v_key != a_key {
+            // Only report spans where BOTH video and companion audio are cached locally so the
+            // blue DVR seek bar never advertises an audio hole as locally ready.
+            intersect_time_ranges(&v_ranges, &a_ranges)
+        } else if !v_ranges.is_empty() {
+            v_ranges
+        } else {
+            a_ranges
+        };
         let cached_bytes: u64 = tracks.values().map(|t| t.total_bytes as u64).sum();
         let ram_bytes: u64 = tracks.values().map(|t| t.ram_bytes as u64).sum();
         let disk_bytes = self
@@ -1673,6 +1680,16 @@ impl SabrSessionState {
             .unwrap_or(2048);
         if missing_start <= index_end {
             return 0;
+        }
+        // Fast read-only path: avoid taking a write lock on every RAM cache hit once the
+        // segment index is already parsed (or parse was already attempted).
+        {
+            let guard = self.inner.tracks.read().await;
+            if let Some(track) = guard.get(target_key) {
+                if track.segment_index.is_some() || track.index_parse_attempted {
+                    return track.estimate_time_ms(missing_start, fmt, duration_seconds);
+                }
+            }
         }
         let mut guard = self.inner.tracks.write().await;
         if let Some(track) = guard.get_mut(target_key) {
@@ -2932,6 +2949,33 @@ async fn spill_all_tracks_if_needed(inner: &Arc<SabrInner>) {
     }
 }
 
+/// Computes the intersection of two sorted, merged `(start_sec, end_sec)` time-range lists.
+fn intersect_time_ranges(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let start = a[i].0.max(b[j].0);
+        let end = a[i].1.min(b[j].1);
+        if end - start >= 0.05 {
+            if let Some(last) = out.last_mut() {
+                if start <= last.1 + 0.75 {
+                    last.1 = last.1.max(end);
+                } else {
+                    out.push((start, end));
+                }
+            } else {
+                out.push((start, end));
+            }
+        }
+        if a[i].1 < b[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 /// Proactive background DVR read-ahead worker.
 ///
 /// Continuously inspects the active video track's parsed `sidx`/`Cues` index and quietly fetches
@@ -2947,6 +2991,8 @@ async fn dvr_prefetch_loop(
 ) {
     let mut last_target: Option<(FormatTrackKey, u64)> = None;
     let mut consecutive_stalls = 0u32;
+    let mut last_audio_target: Option<(FormatTrackKey, u64)> = None;
+    let mut consecutive_audio_stalls = 0u32;
     let mut use_fresh_client = false;
 
     loop {
@@ -3036,6 +3082,38 @@ async fn dvr_prefetch_loop(
             continue;
         };
 
+        // Ensure `sidx`/`Cues` segment indices are parsed for both active video and companion
+        // audio tracks whenever their init+index bytes are cached.
+        {
+            let needs_parse = {
+                let guard = inner.tracks.read().await;
+                let v_needs = guard
+                    .get(&v_key)
+                    .is_some_and(|t| t.segment_index.is_none() && !t.index_parse_attempted);
+                let a_needs = companion.as_ref().is_some_and(|comp| {
+                    comp.has_audio
+                        && !comp.has_video
+                        && guard
+                            .get(&comp.track_cache_key())
+                            .is_some_and(|t| t.segment_index.is_none() && !t.index_parse_attempted)
+                });
+                v_needs || a_needs
+            };
+            if needs_parse {
+                let mut guard = inner.tracks.write().await;
+                if let Some(vt) = guard.get_mut(&v_key) {
+                    vt.ensure_segment_index(&v_fmt, duration_seconds);
+                }
+                if let Some(ref comp) = companion {
+                    if comp.has_audio && !comp.has_video {
+                        if let Some(at) = guard.get_mut(&comp.track_cache_key()) {
+                            at.ensure_segment_index(comp, duration_seconds);
+                        }
+                    }
+                }
+            }
+        }
+
         let next_video_seg: Option<IndexedSegment> = {
             let guard = inner.tracks.read().await;
             guard
@@ -3043,17 +3121,37 @@ async fn dvr_prefetch_loop(
                 .and_then(|t| t.next_uncached_segment_in_window(cursor_ms, window_end_ms))
         };
 
-        // If video already covers `[cursor_ms .. window_end_ms]`, also check companion audio across
-        // `[0 .. window_end_ms]` so seeking anywhere inside the DVR bar NEVER hits an audio miss!
+        // Keep companion audio strictly caught up with already-cached video BEFORE advancing
+        // video further ahead! YouTube SABR bursts often pack more video duration than audio
+        // duration per POST; filling tiny audio holes immediately (~16 KB/s, 100x smaller than
+        // video) guarantees every seek inside the blue DVR bar hits RAM for BOTH video and audio.
         let audio_gap_target: Option<(FormatTrackKey, StreamFormat, IndexedSegment)> =
-            if next_video_seg.is_none() {
-                if let Some(ref comp) = companion {
-                    if comp.has_audio && !comp.has_video {
-                        let comp_key = comp.track_cache_key();
+            if let Some(ref comp) = companion {
+                if comp.has_audio && !comp.has_video {
+                    let comp_key = comp.track_cache_key();
+                    let (audio_search_start, audio_search_end) = match next_video_seg {
+                        Some(vseg) if vseg.start_ms > cursor_ms => {
+                            (cursor_ms, vseg.start_ms.saturating_sub(1))
+                        }
+                        None => (0, window_end_ms),
+                        _ => (0, -1),
+                    };
+                    if audio_search_end >= audio_search_start {
                         let guard = inner.tracks.read().await;
                         guard
                             .get(&comp_key)
-                            .and_then(|t| t.next_uncached_segment_in_window(0, window_end_ms))
+                            .and_then(|t| {
+                                t.next_uncached_segment_in_window(
+                                    audio_search_start,
+                                    audio_search_end,
+                                )
+                            })
+                            .filter(|seg| {
+                                // Do not starve video prefetch on a repeatedly unfillable audio edge.
+                                !(consecutive_audio_stalls >= 2
+                                    && last_audio_target.as_ref()
+                                        == Some(&(comp_key.clone(), seg.start_byte)))
+                            })
                             .map(|seg| (comp_key, comp.clone(), seg))
                     } else {
                         None
@@ -3065,150 +3163,177 @@ async fn dvr_prefetch_loop(
                 None
             };
 
-        let Some(seg) = next_video_seg else {
-            if let Some((a_key, a_fmt, a_seg)) = audio_gap_target {
-                // Respect backoff & foreground priority before filling a tiny audio DVR gap.
-                if let Some(deadline) = backoff_until {
-                    if deadline > Instant::now() {
-                        inner.dvr_prefetching.store(false, Ordering::Release);
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            inner.dvr_notify.notified(),
-                        )
-                        .await;
-                        continue;
-                    }
-                }
-                let Ok(_gate) = inner.fetch_gate.try_lock() else {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        inner.dvr_notify.notified(),
-                    )
-                    .await;
-                    continue;
-                };
-                if inner.dvr_paused.load(Ordering::Acquire)
-                    || inner.foreground_waiters.load(Ordering::Acquire) > 0
-                    || inner
-                        .active_audio_stream
-                        .lock()
-                        .ok()
-                        .is_some_and(|g| g.is_some())
-                {
-                    continue;
-                }
-                let (init_ids, buffered_ranges) = {
-                    let guard = inner.tracks.read().await;
-                    let mut init_ids = Vec::with_capacity(1);
-                    if guard.get(&a_key).is_some_and(|t| t.has_init_header(&a_fmt)) {
-                        init_ids.push(SabrNetworkState::format_id_for(&a_fmt));
-                    }
-                    let ranges = vec![TrackBuffer::full_discard_buffered_range(
-                        SabrNetworkState::format_id_for(&v_fmt),
-                    )];
-                    (init_ids, ranges)
-                };
-                let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
-                let req_time_ms = a_seg.start_ms.clamp(0, max_ms);
-                let (url, encoded) = {
-                    let mut net = inner.net.lock().expect("sabr net lock");
-                    let abr_req = net.build_request(
-                        &a_fmt,
-                        req_time_ms,
-                        false,
-                        init_ids,
-                        buffered_ranges,
-                    );
-                    let encoded = abr_req.encode_to_vec();
-                    net.request_number = net.request_number.saturating_add(1);
-                    let url = if net.current_url.contains('?') {
-                        format!("{}&rn={}", net.current_url, net.request_number)
-                    } else {
-                        format!("{}?rn={}", net.current_url, net.request_number)
-                    };
-                    (url, encoded)
-                };
-                let mut req_builder = http
-                    .post(&url)
-                    .header(reqwest::header::USER_AGENT, &user_agent)
-                    .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
-                    .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
-                    .header(reqwest::header::ACCEPT_ENCODING, "identity")
-                    .header(reqwest::header::ORIGIN, "https://www.youtube.com")
-                    .header(reqwest::header::REFERER, "https://www.youtube.com/")
-                    .body(encoded);
-                if let Some(ref cookie) = cookie_header {
-                    req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
-                }
-                inner.dvr_prefetching.store(true, Ordering::Release);
-                let started = Instant::now();
-                let resp_opt = tokio::select! {
-                    biased;
-                    _ = inner.foreground_notify.notified() => None,
-                    res = req_builder.send() => Some(res),
-                };
-                let Ok(resp) = (match resp_opt {
-                    Some(Ok(r)) if r.status().is_success() => Ok(r),
-                    _ => Err(()),
-                }) else {
+        if let Some((a_key, a_fmt, a_seg)) = audio_gap_target {
+            // Respect backoff & foreground priority before filling a tiny audio DVR gap.
+            if let Some(deadline) = backoff_until {
+                if deadline > Instant::now() {
                     inner.dvr_prefetching.store(false, Ordering::Release);
-                    drop(_gate);
                     let _ = tokio::time::timeout(
-                        Duration::from_secs(3),
+                        Duration::from_secs(5),
                         inner.dvr_notify.notified(),
                     )
                     .await;
                     continue;
-                };
-                let sid = inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
-                let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
-                let waiters = Arc::new(AtomicUsize::new(0));
-                let join = tokio::spawn(drain_sabr_response(
-                    Arc::clone(&inner),
-                    sid,
-                    false,
-                    resp,
-                    started,
-                    Arc::clone(&progress),
-                    Arc::clone(&waiters),
-                    a_fmt.itag,
-                    a_key.clone(),
-                    Some(v_key.clone()),
-                    req_time_ms,
-                ));
-                let active = ActiveStream {
-                    id: sid,
-                    video_key: Some(v_key.clone()),
-                    audio_key: Some(a_key.clone()),
-                    includes_video: false,
-                    includes_audio: true,
-                    requested_time_ms: req_time_ms,
-                    need_video_init: false,
-                    need_audio_init: false,
-                    waiters,
-                    progress: Arc::clone(&progress),
-                    abort_handle: join.abort_handle(),
-                };
-                if let Ok(mut guard) = inner.active_audio_stream.lock() {
-                    *guard = Some(active);
                 }
-                inner.notify.notify_waiters();
-                drop(_gate);
-                loop {
-                    let done = progress.read().map(|p| p.finished).unwrap_or(true);
-                    if done {
-                        break;
-                    }
-                    let _ = tokio::time::timeout(Duration::from_secs(2), inner.notify.notified())
-                        .await;
-                }
+            }
+            let Ok(_gate) = inner.fetch_gate.try_lock() else {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    inner.dvr_notify.notified(),
+                )
+                .await;
+                continue;
+            };
+            if inner.dvr_paused.load(Ordering::Acquire)
+                || inner.foreground_waiters.load(Ordering::Acquire) > 0
+            {
                 continue;
             }
+            if inner
+                .active_audio_stream
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some())
+            {
+                drop(_gate);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    inner.notify.notified(),
+                )
+                .await;
+                continue;
+            }
+            let (init_ids, buffered_ranges) = {
+                let guard = inner.tracks.read().await;
+                let mut init_ids = Vec::with_capacity(1);
+                if guard.get(&a_key).is_some_and(|t| t.has_init_header(&a_fmt)) {
+                    init_ids.push(SabrNetworkState::format_id_for(&a_fmt));
+                }
+                let ranges = vec![TrackBuffer::full_discard_buffered_range(
+                    SabrNetworkState::format_id_for(&v_fmt),
+                )];
+                (init_ids, ranges)
+            };
+            let max_ms = (duration_seconds.max(1) * 1000).saturating_sub(500);
+            let req_time_ms = a_seg.start_ms.clamp(0, max_ms);
+            let (url, encoded) = {
+                let mut net = inner.net.lock().expect("sabr net lock");
+                let abr_req = net.build_request(
+                    &a_fmt,
+                    req_time_ms,
+                    false,
+                    init_ids,
+                    buffered_ranges,
+                );
+                let encoded = abr_req.encode_to_vec();
+                net.request_number = net.request_number.saturating_add(1);
+                let url = if net.current_url.contains('?') {
+                    format!("{}&rn={}", net.current_url, net.request_number)
+                } else {
+                    format!("{}?rn={}", net.current_url, net.request_number)
+                };
+                (url, encoded)
+            };
+            let mut req_builder = http
+                .post(&url)
+                .header(reqwest::header::USER_AGENT, &user_agent)
+                .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+                .header(reqwest::header::ACCEPT, "application/vnd.yt-ump")
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header(reqwest::header::ORIGIN, "https://www.youtube.com")
+                .header(reqwest::header::REFERER, "https://www.youtube.com/")
+                .body(encoded);
+            if let Some(ref cookie) = cookie_header {
+                req_builder = req_builder.header(reqwest::header::COOKIE, cookie);
+            }
+            inner.dvr_prefetching.store(true, Ordering::Release);
+            let started = Instant::now();
+            let resp_opt = tokio::select! {
+                biased;
+                _ = inner.foreground_notify.notified() => None,
+                res = req_builder.send() => Some(res),
+            };
+            let Ok(resp) = (match resp_opt {
+                Some(Ok(r)) if r.status().is_success() => Ok(r),
+                _ => Err(()),
+            }) else {
+                inner.dvr_prefetching.store(false, Ordering::Release);
+                drop(_gate);
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    inner.dvr_notify.notified(),
+                )
+                .await;
+                continue;
+            };
+            let sid = inner.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            let progress = Arc::new(StdRwLock::new(StreamProgress::default()));
+            let waiters = Arc::new(AtomicUsize::new(0));
+            let join = tokio::spawn(drain_sabr_response(
+                Arc::clone(&inner),
+                sid,
+                false,
+                resp,
+                started,
+                Arc::clone(&progress),
+                Arc::clone(&waiters),
+                a_fmt.itag,
+                a_key.clone(),
+                Some(v_key.clone()),
+                req_time_ms,
+            ));
+            let active = ActiveStream {
+                id: sid,
+                video_key: Some(v_key.clone()),
+                audio_key: Some(a_key.clone()),
+                includes_video: false,
+                includes_audio: true,
+                requested_time_ms: req_time_ms,
+                need_video_init: false,
+                need_audio_init: false,
+                waiters,
+                progress: Arc::clone(&progress),
+                abort_handle: join.abort_handle(),
+            };
+            if let Ok(mut guard) = inner.active_audio_stream.lock() {
+                *guard = Some(active);
+            }
+            inner.notify.notify_waiters();
+            drop(_gate);
+            loop {
+                let done = progress.read().map(|p| p.finished).unwrap_or(true);
+                if done {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(2), inner.notify.notified())
+                    .await;
+            }
+            let audio_target_id = (a_key.clone(), a_seg.start_byte);
+            let audio_still_missing = {
+                let guard = inner.tracks.read().await;
+                guard.get(&a_key).is_some_and(|t| {
+                    t.first_missing_offset(a_seg.start_byte, a_seg.end_byte.saturating_sub(1))
+                        .is_some()
+                })
+            };
+            if audio_still_missing && last_audio_target.as_ref() == Some(&audio_target_id) {
+                consecutive_audio_stalls = consecutive_audio_stalls.saturating_add(1);
+            } else {
+                last_audio_target = Some(audio_target_id);
+                if !audio_still_missing {
+                    consecutive_audio_stalls = 0;
+                }
+            }
+            continue;
+        }
 
+        let Some(seg) = next_video_seg else {
             // Entire video + audio read-ahead window (or full video!) is cached in the local DVR!
             inner.dvr_prefetching.store(false, Ordering::Release);
             consecutive_stalls = 0;
             last_target = None;
+            consecutive_audio_stalls = 0;
+            last_audio_target = None;
             let _ = tokio::time::timeout(Duration::from_secs(5), inner.dvr_notify.notified()).await;
             continue;
         };
@@ -5054,6 +5179,265 @@ mod tests {
             .expect("seg2 hit");
         assert_eq!(s2.bytes.as_ref(), b"RAM_SEG_02");
         assert_eq!(requests_seen.load(Ordering::SeqCst), posts_before);
+        server.abort();
+    }
+
+    #[test]
+    fn intersect_time_ranges_excludes_audio_holes() {
+        let video = vec![(0.0, 120.0)];
+        let audio = vec![(0.0, 30.0), (50.0, 120.0)];
+        assert_eq!(
+            intersect_time_ranges(&video, &audio),
+            vec![(0.0, 30.0), (50.0, 120.0)]
+        );
+        assert_eq!(
+            intersect_time_ranges(&[(0.0, 60.0)], &[(0.0, 60.0)]),
+            vec![(0.0, 60.0)]
+        );
+        assert!(intersect_time_ranges(&[(0.0, 30.0)], &[(40.0, 60.0)]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn dvr_worker_backfills_audio_gap_behind_video_frontier_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let build_sidx_header = |count: usize, seg_size: u32, dur_ticks: u32| -> (Vec<u8>, usize, u64) {
+            let mut hdr = vec![0u8; 100];
+            let idx_start = hdr.len();
+            let box_size = 8 + 4 + 4 + 4 + 4 + 4 + 4 + count * 12;
+            hdr.extend_from_slice(&(box_size as u32).to_be_bytes());
+            hdr.extend_from_slice(b"sidx");
+            hdr.extend_from_slice(&[0, 0, 0, 0]);
+            hdr.extend_from_slice(&1u32.to_be_bytes());
+            hdr.extend_from_slice(&90_000u32.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&0u16.to_be_bytes());
+            hdr.extend_from_slice(&(count as u16).to_be_bytes());
+            for _ in 0..count {
+                hdr.extend_from_slice(&seg_size.to_be_bytes());
+                hdr.extend_from_slice(&dur_ticks.to_be_bytes());
+                hdr.extend_from_slice(&0x9000_0000u32.to_be_bytes());
+            }
+            let idx_end = (hdr.len() - 1) as u64;
+            (hdr, idx_start, idx_end)
+        };
+
+        // 4 segments (0..20s, 5s each) for both video and audio.
+        let (v_hdr, v_idx_start, v_idx_end) = build_sidx_header(4, 10, 450_000);
+        let (a_hdr, a_idx_start, a_idx_end) = build_sidx_header(4, 8, 450_000);
+        let v_seg_start = |i: u64| v_idx_end + 1 + i * 10;
+        let a_seg_start = |i: u64| a_idx_end + 1 + i * 8;
+
+        let a_seg2_ump =
+            make_ump_segment(2, 140, a_seg_start(1) as i64, false, 2, 5_000, 5_000, b"AUD_0002");
+        let a_seg3_ump =
+            make_ump_segment(3, 140, a_seg_start(2) as i64, false, 3, 10_000, 5_000, b"AUD_0003");
+        let a_seg4_ump =
+            make_ump_segment(4, 140, a_seg_start(3) as i64, false, 4, 15_000, 5_000, b"AUD_0004");
+        let v_seg4_ump =
+            make_ump_segment(5, 401, v_seg_start(3) as i64, false, 4, 15_000, 5_000, b"VID_SEG_04");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let saw_audio_only_before_video = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_audio_only_before_video);
+
+        let server = tokio::spawn(async move {
+            let mut served_video_seg4 = false;
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut raw = vec![0u8; 8192];
+                let n = sock.read(&mut raw).await.unwrap_or(0);
+                let mut req_ms = 0i64;
+                let mut track_bits = 0i32;
+                if let Some(body_pos) = raw[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                    if let Ok(req) = VideoPlaybackAbrRequest::decode(&raw[body_pos + 4..n]) {
+                        if let Some(st) = req.client_abr_state {
+                            req_ms = st.player_time_ms.unwrap_or(0);
+                            track_bits = st.enabled_track_types_bitfield.unwrap_or(0);
+                        }
+                    }
+                }
+                let body = if track_bits == ENABLED_TRACK_AUDIO_ONLY {
+                    if !served_video_seg4 {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    let mut combined = Vec::new();
+                    if req_ms <= 6_000 {
+                        combined.extend_from_slice(&a_seg2_ump);
+                        combined.extend_from_slice(&a_seg3_ump);
+                    }
+                    combined.extend_from_slice(&a_seg4_ump);
+                    combined
+                } else {
+                    served_video_seg4 = true;
+                    v_seg4_ump.to_vec()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.yt-ump\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let mut v_fmt = sample_video_format(401, 1920, 1080, 4_000_000);
+        v_fmt.mime_type = "video/mp4; codecs=\"avc1.640028\"".into();
+        v_fmt.init_range = Some((0, (v_idx_start - 1) as u64));
+        v_fmt.index_range = Some((v_idx_start as u64, v_idx_end));
+        v_fmt.content_length = Some(v_seg_start(4));
+
+        let mut a_fmt = sample_audio_format(140, 128_000);
+        a_fmt.mime_type = "audio/mp4; codecs=\"mp4a.40.2\"".into();
+        a_fmt.init_range = Some((0, (a_idx_start - 1) as u64));
+        a_fmt.index_range = Some((a_idx_start as u64, a_idx_end));
+        a_fmt.content_length = Some(a_seg_start(4));
+
+        let state = SabrSessionState::with_options(
+            SabrSessionConfig {
+                server_abr_streaming_url: format!("http://{addr}/sabr"),
+                ustreamer_config: None,
+                po_token: None,
+                client_version: "2.20261216.00.00".into(),
+                duration_seconds: 20,
+                formats: vec![v_fmt.clone(), a_fmt.clone()],
+            },
+            SabrDvrOptions {
+                use_ram: true,
+                max_bytes: 512 * 1024 * 1024,
+                readahead_ms: 180_000,
+            },
+            None,
+        );
+
+        // Pre-seed: Video already has segs 1..3 (0..15s) cached, while Audio ONLY has seg 1 (0..5s)
+        // cached (leaving a 5..15s audio hole while video seg 4 at 15..20s is still uncached!).
+        {
+            let mut tracks = state.inner.tracks.write().await;
+            let vt = tracks.entry(v_fmt.track_cache_key()).or_default();
+            vt.insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(0),
+                    video_id: None,
+                    itag: Some(401),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(0),
+                    is_init_seg: Some(true),
+                    sequence_number: Some(0),
+                    start_ms: Some(0),
+                    duration_ms: Some(0),
+                    format_id: None,
+                    content_length: Some(v_hdr.len() as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(v_hdr),
+            });
+            for i in 0..3u64 {
+                vt.insert_segment(SabrMediaSegment {
+                    header: MediaHeader {
+                        header_id: Some((i + 1) as u32),
+                        video_id: None,
+                        itag: Some(401),
+                        lmt: None,
+                        xtags: None,
+                        start_range: Some(v_seg_start(i) as i64),
+                        is_init_seg: Some(false),
+                        sequence_number: Some((i + 1) as i64),
+                        start_ms: Some((i * 5_000) as i64),
+                        duration_ms: Some(5_000),
+                        format_id: None,
+                        content_length: Some(10),
+                        time_range: None,
+                    },
+                    data: Bytes::from_static(b"VID_CACHED"),
+                });
+            }
+            vt.ensure_segment_index(&v_fmt, 20);
+
+            let at = tracks.entry(a_fmt.track_cache_key()).or_default();
+            at.insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(0),
+                    video_id: None,
+                    itag: Some(140),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(0),
+                    is_init_seg: Some(true),
+                    sequence_number: Some(0),
+                    start_ms: Some(0),
+                    duration_ms: Some(0),
+                    format_id: None,
+                    content_length: Some(a_hdr.len() as i64),
+                    time_range: None,
+                },
+                data: Bytes::from(a_hdr),
+            });
+            at.insert_segment(SabrMediaSegment {
+                header: MediaHeader {
+                    header_id: Some(1),
+                    video_id: None,
+                    itag: Some(140),
+                    lmt: None,
+                    xtags: None,
+                    start_range: Some(a_seg_start(0) as i64),
+                    is_init_seg: Some(false),
+                    sequence_number: Some(1),
+                    start_ms: Some(0),
+                    duration_ms: Some(5_000),
+                    format_id: None,
+                    content_length: Some(8),
+                    time_range: None,
+                },
+                data: Bytes::from_static(b"AUD_0001"),
+            });
+            // Intentionally leave audio `segment_index` unparsed to verify DVR loop parses it.
+        }
+
+        let http = reqwest::Client::new();
+        // Register active audio & video keys via instant cache hits on seg 1.
+        let _ = state
+            .fetch_byte_range(&http, &a_fmt, Some((a_seg_start(0), Some(a_seg_start(0) + 7))), "OpenTube", None)
+            .await
+            .expect("audio seg1 hit");
+        let _ = state
+            .fetch_byte_range(&http, &v_fmt, Some((v_seg_start(0), Some(v_seg_start(0) + 9))), "OpenTube", None)
+            .await
+            .expect("video seg1 hit");
+
+        // Before backfill completes, dvr_status().ranges must intersect video (0..15s) & audio (0..5s).
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let status = state.dvr_status().await;
+            if status.ranges.first().is_some_and(|&(s, e)| s <= 0.1 && e >= 19.5) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        assert!(
+            saw_audio_only_before_video.load(Ordering::SeqCst),
+            "DVR worker must fill audio hole behind video frontier BEFORE fetching later video"
+        );
+        let status = state.dvr_status().await;
+        assert_eq!(
+            status.ranges,
+            vec![(0.0, 20.0)],
+            "DVR status must report full 0..20s once both video and audio are cached"
+        );
+
+        let a2 = state
+            .fetch_byte_range(&http, &a_fmt, Some((a_seg_start(1), Some(a_seg_start(1) + 7))), "OpenTube", None)
+            .await
+            .expect("audio seg2 hit");
+        assert_eq!(a2.bytes.as_ref(), b"AUD_0002");
         server.abort();
     }
 }
